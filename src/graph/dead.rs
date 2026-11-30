@@ -394,6 +394,11 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
             {
                 continue;
             }
+            // Do not flag a doc reference as stale if the target code symbol is actively called by tests
+            // (e.g. test-helper crates like cargo_bin or public library/SDK APIs exercised by test suites).
+            if opts.scope == DeadScope::Prod && has_test_caller_in_graph(graph, &dst_sym.id) {
+                continue;
+            }
             let conf = edge.confidence.min(Confidence::Resolved);
             if conf < opts.min_confidence {
                 continue;
@@ -483,6 +488,7 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
 
     let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut caller_counts: Vec<usize> = vec![0; n];
+    let mut has_test_caller: Vec<bool> = vec![false; n];
     for ce in &snap.edges {
         let from = ce.from as usize;
         let to = ce.to as usize;
@@ -496,6 +502,15 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
             || (from_is_md && matches!(ce.kind, EdgeKind::WireRpc | EdgeKind::CliExec));
         if !skip_for_liveness {
             outgoing[from].push(to);
+        }
+        if from != to
+            && !from_is_md
+            && !to_is_md
+            && ce.kind != EdgeKind::EnvRef
+            && ce.kind != EdgeKind::Implements
+            && snap.symbols[from].is_test
+        {
+            has_test_caller[to] = true;
         }
         if from != to
             && ce.kind != EdgeKind::EnvRef
@@ -685,6 +700,7 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
                 || is_virtual_kind(dst_sym.kind)
                 || dst_sym.is_entrypoint
                 || (opts.scope == DeadScope::Prod && dst_sym.is_test)
+                || (opts.scope == DeadScope::Prod && has_test_caller[dst_idx])
             {
                 continue;
             }
@@ -729,6 +745,25 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
         unreachable_clusters,
         symbols: dead_list,
     }
+}
+
+fn has_test_caller_in_graph(graph: &CodeGraph, target_id: &str) -> bool {
+    graph.incoming.get(target_id).is_some_and(|edges| {
+        edges.iter().any(|&eidx| {
+            let e = &graph.edges[eidx];
+            if e.from == target_id
+                || e.kind == EdgeKind::EnvRef
+                || e.kind == EdgeKind::Implements
+                || e.kind == EdgeKind::DocRef
+            {
+                return false;
+            }
+            graph
+                .symbols
+                .get(&e.from)
+                .is_some_and(|src| src.lang != Language::Markdown && src.is_test)
+        })
+    })
 }
 
 fn dead_reason_rank(reason: &str) -> u8 {

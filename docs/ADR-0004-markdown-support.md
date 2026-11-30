@@ -85,7 +85,7 @@ Existing language frontends emit deterministic `Imports` edges targeting the res
 - **Kind selection**: Add `DeadKinds::Docs` (`--kinds callables|types|docs|all`, default remains `callables` for full backwards compatibility). Passing `--lang md` automatically selects `DeadKinds::Docs` when `--kinds` is not explicitly provided.
 - **Live document roots (`is_entrypoint = true`)**:
   - Repository root files: `README.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `LICENSE.md`, `AGENTS.md`, `CLAUDE.md`.
-  - Conventions: `.github/**/*.md`, `**/SKILL.md`, package-root `README.md` (alongside `Cargo.toml`, `go.mod`, `package.json`), `docs/README.md`, `docs/index.md`.
+  - Conventions: `.github/**/*.md`, `**/SKILL.md`, `**/AGENTS.md`, `**/CLAUDE.md`, package-root `README.md` (alongside `Cargo.toml`, `go.mod`, `package.json`, `pyproject.toml`, `setup.py`), `docs/README.md`, `docs/index.md`.
   - User-configured `[markdown].roots` globs in `.kagami.toml` and `.deadcode-allowlist` entries.
 - **Reported Markdown pathologies**:
   1. **Orphaned documents (`unreferenced`, `unreachable_cluster`)**: Reachability over `Document` nodes via `DocLink` and Code→Markdown `Imports`. Reported at `Document` granularity only (sections inherit liveness from their parent `Document`).

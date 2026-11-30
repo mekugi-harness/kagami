@@ -63,6 +63,25 @@ fn line_of(line_starts: &[usize], byte_offset: usize) -> usize {
     line_starts.partition_point(|&s| s <= byte_offset).max(1)
 }
 
+fn is_test_markdown_path(rel_path: &str) -> bool {
+    let norm = rel_path.to_ascii_lowercase();
+    for seg in norm.split('/') {
+        if matches!(
+            seg,
+            "tests"
+                | "test"
+                | "fixtures"
+                | "testdata"
+                | "__fixtures__"
+                | "__snapshots__"
+                | "__tests__"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn extract(
     rel_path: &str,
     src: &str,
@@ -71,6 +90,7 @@ pub fn extract(
 ) -> Result<FileExtract> {
     let total_lines = src.lines().count().max(1);
     let line_starts = build_line_starts(src);
+    let is_test_doc = is_test_markdown_path(rel_path);
 
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
@@ -92,7 +112,7 @@ pub fn extract(
             end_line: total_lines,
         },
         visibility: Visibility::Public,
-        is_test: false,
+        is_test: is_test_doc,
         is_entrypoint: false,
         is_dynamic_candidate: false,
         package_or_module: rel_path.to_string(),
@@ -182,7 +202,7 @@ pub fn extract(
                 end_line: h.end_line,
             },
             visibility: Visibility::Public,
-            is_test: false,
+            is_test: is_test_doc,
             is_entrypoint: false,
             is_dynamic_candidate: false,
             package_or_module: rel_path.to_string(),
@@ -370,7 +390,7 @@ pub fn extract(
         lang: Language::Markdown,
         blake3: blake3_hex,
         package_or_module: rel_path.to_string(),
-        is_test_file: false,
+        is_test_file: is_test_doc,
         imports: Vec::new(),
         symbols,
         refs: Vec::new(),
