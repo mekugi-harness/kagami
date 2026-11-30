@@ -276,8 +276,18 @@ enum JustQuote {
     TripleBacktick,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JustFrame {
+    Quote { kind: JustQuote, is_format: bool },
+    Interp { brace_depth: usize },
+}
+
+fn is_just_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
 fn scan_assignment_end(lines: &[&str], start_idx: usize, rhs_first_line: &str) -> usize {
-    let mut quote: Option<JustQuote> = None;
+    let mut frames: Vec<JustFrame> = Vec::new();
     let mut paren_depth: usize = 0;
     let mut brace_depth: usize = 0;
     let mut idx = start_idx;
@@ -293,51 +303,88 @@ fn scan_assignment_end(lines: &[&str], start_idx: usize, rhs_first_line: &str) -
         let mut ends_with_backslash = false;
 
         while k < bytes.len() {
-            match quote {
-                Some(JustQuote::Double) => {
-                    if bytes[k] == b'\\' {
-                        k = (k + 2).min(bytes.len());
-                    } else if bytes[k] == b'"' {
-                        quote = None;
-                        k += 1;
+            match frames.last_mut() {
+                Some(JustFrame::Quote { kind, is_format }) => {
+                    let kind = *kind;
+                    let is_format = *is_format;
+                    if is_format && bytes[k..].starts_with(b"{{{{") {
+                        k += 4;
+                    } else if is_format && bytes[k..].starts_with(b"{{") {
+                        frames.push(JustFrame::Interp { brace_depth: 0 });
+                        k += 2;
                     } else {
+                        match kind {
+                            JustQuote::Double => {
+                                if bytes[k] == b'\\' {
+                                    k = (k + 2).min(bytes.len());
+                                } else if bytes[k] == b'"' {
+                                    frames.pop();
+                                    k += 1;
+                                } else {
+                                    k += 1;
+                                }
+                            }
+                            JustQuote::TripleDouble => {
+                                if bytes[k] == b'\\' {
+                                    k = (k + 2).min(bytes.len());
+                                } else if bytes[k..].starts_with(b"\"\"\"") {
+                                    frames.pop();
+                                    k += 3;
+                                } else {
+                                    k += 1;
+                                }
+                            }
+                            JustQuote::Single => {
+                                if bytes[k] == b'\'' {
+                                    frames.pop();
+                                }
+                                k += 1;
+                            }
+                            JustQuote::TripleSingle => {
+                                if bytes[k..].starts_with(b"'''") {
+                                    frames.pop();
+                                    k += 3;
+                                } else {
+                                    k += 1;
+                                }
+                            }
+                            JustQuote::Backtick => {
+                                if bytes[k] == b'`' {
+                                    frames.pop();
+                                }
+                                k += 1;
+                            }
+                            JustQuote::TripleBacktick => {
+                                if bytes[k..].starts_with(b"```") {
+                                    frames.pop();
+                                    k += 3;
+                                } else {
+                                    k += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(JustFrame::Interp {
+                    brace_depth: interp_braces,
+                }) => {
+                    if *interp_braces == 0 && bytes[k..].starts_with(b"}}") {
+                        frames.pop();
+                        k += 2;
+                    } else if bytes[k] == b'#' {
+                        break;
+                    } else if bytes[k] == b'{' {
+                        *interp_braces += 1;
                         k += 1;
-                    }
-                }
-                Some(JustQuote::TripleDouble) => {
-                    if bytes[k] == b'\\' {
-                        k = (k + 2).min(bytes.len());
-                    } else if bytes[k..].starts_with(b"\"\"\"") {
-                        quote = None;
-                        k += 3;
-                    } else {
+                    } else if bytes[k] == b'}' {
+                        *interp_braces = interp_braces.saturating_sub(1);
                         k += 1;
-                    }
-                }
-                Some(JustQuote::Single) => {
-                    if bytes[k] == b'\'' {
-                        quote = None;
-                    }
-                    k += 1;
-                }
-                Some(JustQuote::TripleSingle) => {
-                    if bytes[k..].starts_with(b"'''") {
-                        quote = None;
-                        k += 3;
-                    } else {
-                        k += 1;
-                    }
-                }
-                Some(JustQuote::Backtick) => {
-                    if bytes[k] == b'`' {
-                        quote = None;
-                    }
-                    k += 1;
-                }
-                Some(JustQuote::TripleBacktick) => {
-                    if bytes[k..].starts_with(b"```") {
-                        quote = None;
-                        k += 3;
+                    } else if let Some((qkind, is_fmt, advance)) = match_just_quote_open(bytes, k) {
+                        frames.push(JustFrame::Quote {
+                            kind: qkind,
+                            is_format: is_fmt,
+                        });
+                        k += advance;
                     } else {
                         k += 1;
                     }
@@ -346,30 +393,13 @@ fn scan_assignment_end(lines: &[&str], start_idx: usize, rhs_first_line: &str) -
                     if bytes[k] == b'#' {
                         ends_with_backslash = false;
                         break;
-                    } else if bytes[k..].starts_with(b"\"\"\"") {
-                        quote = Some(JustQuote::TripleDouble);
+                    } else if let Some((qkind, is_fmt, advance)) = match_just_quote_open(bytes, k) {
+                        frames.push(JustFrame::Quote {
+                            kind: qkind,
+                            is_format: is_fmt,
+                        });
                         ends_with_backslash = false;
-                        k += 3;
-                    } else if bytes[k] == b'"' {
-                        quote = Some(JustQuote::Double);
-                        ends_with_backslash = false;
-                        k += 1;
-                    } else if bytes[k..].starts_with(b"'''") {
-                        quote = Some(JustQuote::TripleSingle);
-                        ends_with_backslash = false;
-                        k += 3;
-                    } else if bytes[k] == b'\'' {
-                        quote = Some(JustQuote::Single);
-                        ends_with_backslash = false;
-                        k += 1;
-                    } else if bytes[k..].starts_with(b"```") {
-                        quote = Some(JustQuote::TripleBacktick);
-                        ends_with_backslash = false;
-                        k += 3;
-                    } else if bytes[k] == b'`' {
-                        quote = Some(JustQuote::Backtick);
-                        ends_with_backslash = false;
-                        k += 1;
+                        k += advance;
                     } else if bytes[k] == b'(' {
                         paren_depth += 1;
                         ends_with_backslash = false;
@@ -399,12 +429,56 @@ fn scan_assignment_end(lines: &[&str], start_idx: usize, rhs_first_line: &str) -
             }
         }
 
-        if quote.is_none() && paren_depth == 0 && brace_depth == 0 && !ends_with_backslash {
+        if frames.is_empty() && paren_depth == 0 && brace_depth == 0 && !ends_with_backslash {
             return idx;
         }
         if idx + 1 >= lines.len() {
             return idx;
         }
         idx += 1;
+    }
+}
+
+fn match_just_quote_open(bytes: &[u8], k: usize) -> Option<(JustQuote, bool, usize)> {
+    let at_ident_boundary = k == 0 || !is_just_ident_byte(bytes[k - 1]);
+    if at_ident_boundary {
+        let fmt_prefix_len = if bytes[k..].starts_with(b"fx") || bytes[k..].starts_with(b"xf") {
+            2
+        } else if bytes[k] == b'f' {
+            1
+        } else {
+            0
+        };
+        if fmt_prefix_len > 0 {
+            let rest = &bytes[k + fmt_prefix_len..];
+            if rest.starts_with(b"\"\"\"") {
+                return Some((JustQuote::TripleDouble, true, fmt_prefix_len + 3));
+            }
+            if rest.starts_with(b"\"") {
+                return Some((JustQuote::Double, true, fmt_prefix_len + 1));
+            }
+            if rest.starts_with(b"'''") {
+                return Some((JustQuote::TripleSingle, true, fmt_prefix_len + 3));
+            }
+            if rest.starts_with(b"'") {
+                return Some((JustQuote::Single, true, fmt_prefix_len + 1));
+            }
+        }
+    }
+    let rest = &bytes[k..];
+    if rest.starts_with(b"\"\"\"") {
+        Some((JustQuote::TripleDouble, false, 3))
+    } else if rest.starts_with(b"\"") {
+        Some((JustQuote::Double, false, 1))
+    } else if rest.starts_with(b"'''") {
+        Some((JustQuote::TripleSingle, false, 3))
+    } else if rest.starts_with(b"'") {
+        Some((JustQuote::Single, false, 1))
+    } else if rest.starts_with(b"```") {
+        Some((JustQuote::TripleBacktick, false, 3))
+    } else if rest.starts_with(b"`") {
+        Some((JustQuote::Backtick, false, 1))
+    } else {
+        None
     }
 }

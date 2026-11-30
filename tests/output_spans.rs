@@ -300,8 +300,9 @@ _unused_recipe:
         user_md
     );
 
-    // 6. Multiline Justfile export variables (backslash continuation & triple-quoted) should
-    //    report their full line ranges while single-line exports remain single-line.
+    // 6. Multiline Justfile export variables (valid '+' continuation, triple-quoted, and
+    //    format-string interpolation with quoted delimiters) should report exact ranges
+    //    without swallowing subsequent recipes.
     write_file(
         root,
         "deploy.just",
@@ -309,19 +310,26 @@ _unused_recipe:
 export SINGLE := \"one\"
 
 export FLAGS := \\
-    \"--release\" \\
+    \"--release \" + \\
     \"--locked\"
 
 export BANNER := '''
 line one
 key: not_a_recipe
 '''
+
+export LABEL := f\"{{ replace(\"build(test)\", \"(\", \"-\") }}\"
+
+ship:
+    echo shipping
 ",
     );
     for (sym, expected) in [
         ("SINGLE", "deploy.just:1"),
         ("FLAGS", "deploy.just:3-5"),
         ("BANNER", "deploy.just:7-10"),
+        ("LABEL", "deploy.just:12"),
+        ("ship", "deploy.just:14-15"),
     ] {
         let out = Command::new(bin)
             .args([
@@ -346,7 +354,7 @@ key: not_a_recipe
                 "## Blast Radius: `{}` (just — `{}`)",
                 sym, expected
             )),
-            "expected `{}` for export `{}`:\n{}",
+            "expected `{}` for `{}`:\n{}",
             expected,
             sym,
             md
