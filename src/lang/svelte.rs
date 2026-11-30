@@ -105,6 +105,7 @@ pub fn extract_with_control(
     let mut template_exprs = Vec::new();
     let mut bind_this_map: HashMap<String, String> = HashMap::new();
     scan_template(
+        rel_path,
         src,
         &skip_ranges,
         &comp_id,
@@ -276,6 +277,7 @@ fn flatten_scopes(scopes: &[(TemplateScopeKind, HashSet<String>)]) -> HashSet<St
 
 #[allow(clippy::too_many_arguments)]
 fn scan_template(
+    rel_path: &str,
     src: &str,
     skip_ranges: &[(usize, usize)],
     comp_id: &str,
@@ -348,7 +350,14 @@ fn scan_template(
                 let start_line = line_num;
                 if let Some(close_idx) = scan_balanced_braces(src, i) {
                     let inner = &src[i + 1..close_idx];
-                    push_mustache_exprs(inner, start_line, &mut template_scopes, exprs, control)?;
+                    push_mustache_exprs(
+                        rel_path,
+                        inner,
+                        start_line,
+                        &mut template_scopes,
+                        exprs,
+                        control,
+                    )?;
                     line_num += src[i..=close_idx].bytes().filter(|&b| b == b'\n').count();
                     i = close_idx + 1;
                 } else {
@@ -665,6 +674,7 @@ fn scan_opening_tag(
 }
 
 fn push_mustache_exprs(
+    rel_path: &str,
     raw_inner: &str,
     line: usize,
     template_scopes: &mut Vec<(TemplateScopeKind, HashSet<String>)>,
@@ -768,7 +778,7 @@ fn push_mustache_exprs(
             if let Some((lhs, _)) = split_top_level_char(rest, b'=')
                 && let Some((_, top)) = template_scopes.last_mut()
             {
-                top.extend(ts_js::extract_ts_binding_names(lhs, control)?);
+                top.extend(ts_js::extract_ts_binding_names(lhs, rel_path, control)?);
             }
         }
         return Ok(());
@@ -786,7 +796,7 @@ fn push_mustache_exprs(
                 });
             }
             let (pat_part, key_opt) = split_trailing_paren_expr(tail.trim());
-            let loop_bindings = ts_js::extract_ts_binding_names(pat_part, control)?;
+            let loop_bindings = ts_js::extract_ts_binding_names(pat_part, rel_path, control)?;
             template_scopes.push((TemplateScopeKind::Block, loop_bindings));
             if let Some(key_expr) = key_opt
                 && !key_expr.is_empty()
@@ -814,9 +824,15 @@ fn push_mustache_exprs(
     if let Some(rest) = strip_tag_keyword(inner, "#await") {
         let outer_shadowed = flatten_scopes(template_scopes);
         let (promise, bound) = if let Some((lhs, rhs)) = split_top_level_keyword(rest, "then") {
-            (lhs.trim(), ts_js::extract_ts_binding_names(rhs, control)?)
+            (
+                lhs.trim(),
+                ts_js::extract_ts_binding_names(rhs, rel_path, control)?,
+            )
         } else if let Some((lhs, rhs)) = split_top_level_keyword(rest, "catch") {
-            (lhs.trim(), ts_js::extract_ts_binding_names(rhs, control)?)
+            (
+                lhs.trim(),
+                ts_js::extract_ts_binding_names(rhs, rel_path, control)?,
+            )
         } else {
             (rest, HashSet::new())
         };
@@ -842,7 +858,7 @@ fn push_mustache_exprs(
         }
         template_scopes.push((
             TemplateScopeKind::Block,
-            ts_js::extract_ts_binding_names(rest, control)?,
+            ts_js::extract_ts_binding_names(rest, rel_path, control)?,
         ));
         return Ok(());
     }
@@ -852,7 +868,11 @@ fn push_mustache_exprs(
             && let Some(close) = rest.rfind(')')
             && close > open
         {
-            bound.extend(ts_js::extract_ts_binding_names(&rest[open + 1..close], control)?);
+            bound.extend(ts_js::extract_ts_binding_names(
+                &rest[open + 1..close],
+                rel_path,
+                control,
+            )?);
         }
         template_scopes.push((TemplateScopeKind::Block, bound));
         return Ok(());

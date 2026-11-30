@@ -59,7 +59,18 @@ pub fn discover_files(
     extra_ignores: &GlobSet,
     path_filter: Option<&GlobSet>,
 ) -> Result<Vec<DiscoveredFile>> {
-    discover_files_internal(root, extra_ignores, path_filter, None)
+    discover_files_internal(root, extra_ignores, path_filter, None, None)
+}
+
+/// Discover files matching a root-aware `ResolvedPathFilter` (supporting both globs and
+/// literal exact paths such as `[id]` routes).
+pub fn discover_files_with_filter(
+    root: &Path,
+    extra_ignores: &GlobSet,
+    resolved_filter: Option<&ResolvedPathFilter>,
+) -> Result<Vec<DiscoveredFile>> {
+    let active = resolved_filter.filter(|f| !f.is_empty());
+    discover_files_internal(root, extra_ignores, None, active, None)
 }
 
 /// Discover all repository files while allowing explicit `--path` focus targets under
@@ -70,13 +81,14 @@ pub fn discover_files_with_focus(
     focus_filter: Option<&ResolvedPathFilter>,
 ) -> Result<Vec<DiscoveredFile>> {
     let active_focus = focus_filter.filter(|f| !f.is_empty());
-    discover_files_internal(root, extra_ignores, None, active_focus)
+    discover_files_internal(root, extra_ignores, None, None, active_focus)
 }
 
 fn discover_files_internal(
     root: &Path,
     extra_ignores: &GlobSet,
     path_filter: Option<&GlobSet>,
+    resolved_filter: Option<&ResolvedPathFilter>,
     vendor_opt_in: Option<&ResolvedPathFilter>,
 ) -> Result<Vec<DiscoveredFile>> {
     let mut out = Vec::new();
@@ -101,6 +113,7 @@ fn discover_files_internal(
             true
         });
 
+    let has_explicit_scope = path_filter.is_some() || resolved_filter.is_some();
     for dent in builder.build() {
         let Ok(dent) = dent else { continue };
         if !dent.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
@@ -117,13 +130,18 @@ fn discover_files_internal(
             || rel_path.starts_with("vendor/")
             || rel_path.starts_with("third_party/");
         if is_vendored
-            && path_filter.is_none()
+            && !has_explicit_scope
             && !vendor_opt_in.is_some_and(|focus| focus.matches(&rel_path))
         {
             continue;
         }
         if let Some(filter) = path_filter
             && !filter.is_match(&rel_path)
+        {
+            continue;
+        }
+        if let Some(filter) = resolved_filter
+            && !filter.matches(&rel_path)
         {
             continue;
         }

@@ -500,6 +500,92 @@ When alert latency spikes above threshold, inspect recent container restarts, ga
     assert!(resolved_char_class.matches("src/a.rs"));
     assert!(resolved_char_class.matches("src/b.rs"));
     assert!(!resolved_char_class.matches("src/c.rs"));
+
+    // 4. Malformed wildcard filters (containing `*` or `?`) must error instead of silently matching nothing
+    assert!(
+        kagami::config::resolve_path_filters(None, &["src/[ab/*.ts".to_string()]).is_err(),
+        "malformed wildcard filter must return Err"
+    );
+    assert!(
+        build_path_filter(&["src/[ab/*.ts".to_string()]).is_err(),
+        "malformed wildcard in build_path_filter must return Err"
+    );
+
+    // 5. Focused similarity preserves all pairs in a 34-copy bucket (no premature 32-entry cap)
+    // and still finds matches in an oversized (>64) bucket where unfocused files dominate.
+    let mut bucket34_sources: Vec<(String, String)> = Vec::new();
+    for i in 0..34 {
+        bucket34_sources.push((
+            format!("src/dup_{i:02}.ts"),
+            duplicated_body.replace("computeScore", &format!("dupFn{i}")),
+        ));
+    }
+    let bucket34_refs: Vec<(&str, &[u8])> = bucket34_sources
+        .iter()
+        .map(|(p, s)| (p.as_str(), s.as_bytes()))
+        .collect();
+    let g34 =
+        CodeGraph::build_from_sources(&bucket34_refs, &SourceBuildOptions::default()).unwrap();
+    let funcs34: Vec<_> = g34
+        .extracts
+        .iter()
+        .flat_map(|e| e.ir_funcs.iter().cloned())
+        .collect();
+    let pairs34 = find_similar_all(
+        &funcs34,
+        &[],
+        &SimilarOptions {
+            min_nodes: 8,
+            min_similarity: 0.75,
+            limit: 0,
+            path_filter: build_path_filter(&["src/".to_string()]).unwrap(),
+            ..Default::default()
+        },
+    );
+    assert!(
+        pairs34.iter().any(|p| {
+            (p.file_a == "src/dup_32.ts" && p.file_b == "src/dup_33.ts")
+                || (p.file_b == "src/dup_32.ts" && p.file_a == "src/dup_33.ts")
+        }),
+        "34-copy focused bucket must retain pair between copies 33 and 34"
+    );
+
+    let mut bucket70_sources: Vec<(String, String)> = Vec::new();
+    for i in 0..70 {
+        let dir = if i == 69 { "focus" } else { "bg" };
+        bucket70_sources.push((
+            format!("{dir}/dup_{i:02}.ts"),
+            duplicated_body.replace("computeScore", &format!("dupBig{i}")),
+        ));
+    }
+    let bucket70_refs: Vec<(&str, &[u8])> = bucket70_sources
+        .iter()
+        .map(|(p, s)| (p.as_str(), s.as_bytes()))
+        .collect();
+    let g70 =
+        CodeGraph::build_from_sources(&bucket70_refs, &SourceBuildOptions::default()).unwrap();
+    let funcs70: Vec<_> = g70
+        .extracts
+        .iter()
+        .flat_map(|e| e.ir_funcs.iter().cloned())
+        .collect();
+    let pairs70 = find_similar_all(
+        &funcs70,
+        &[],
+        &SimilarOptions {
+            min_nodes: 8,
+            min_similarity: 0.75,
+            limit: 0,
+            focus_paths: Some(HashSet::from(["focus/dup_69.ts".to_string()])),
+            ..Default::default()
+        },
+    );
+    assert!(
+        pairs70
+            .iter()
+            .any(|p| p.file_a == "focus/dup_69.ts" || p.file_b == "focus/dup_69.ts"),
+        "focused file in oversized (>64) bucket must still match background peers"
+    );
 }
 
 #[test]
@@ -724,6 +810,10 @@ fn test_cli_similar_path_whole_repo_and_bracket_routes() {
     write("src/unrelated_a.ts", unrelated);
     write("src/unrelated_b.ts", unrelated);
     write(
+        "src/routes/[id]/+page.ts",
+        "export function loadById(): number { return 5; }\n",
+    );
+    write(
         "src/routes/[user-id]/+page.ts",
         &format!(
             "function deadBracketHelper(): number {{ return 7; }}\n{}",
@@ -884,7 +974,46 @@ fn test_cli_similar_path_whole_repo_and_bracket_routes() {
         vendor_pairs
     );
 
-    // 5. --no-cache must not create .kagami/
+    // 5. Scoped `blast-radius --path src/routes/[id]/+page.ts` analyzes the literal `[id]`
+    // bracket route (which is also valid glob character-class syntax) without matching decoy `i`.
+    let blast_out = Command::new(bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--no-cache",
+            "--path",
+            "src/routes/[id]/+page.ts",
+            "--format",
+            "json",
+            "blast-radius",
+            "src/routes/[id]/+page.ts",
+            "loadById",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        blast_out.status.success(),
+        "scoped blast-radius on literal [id] route failed: {}",
+        String::from_utf8_lossy(&blast_out.stderr)
+    );
+    let blast_json: serde_json::Value = serde_json::from_slice(&blast_out.stdout).unwrap();
+    assert_eq!(
+        blast_json["target"]["file"].as_str(),
+        Some("src/routes/[id]/+page.ts"),
+        "scoped blast-radius must resolve target in literal [id] route: {}",
+        blast_json
+    );
+    assert!(
+        !blast_json["impacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["file"].as_str() == Some("src/routes/i/+page.ts")),
+        "scoped blast-radius must not match decoy i route: {}",
+        blast_json
+    );
+
+    // 6. --no-cache must not create .kagami/
     assert!(
         !root.join(".kagami").exists(),
         ".kagami/ directory must not be created with --no-cache"

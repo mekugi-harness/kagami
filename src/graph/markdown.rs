@@ -25,6 +25,7 @@ pub(crate) enum PathExistence<'a> {
     Fs(&'a Path),
     Virtual {
         paths: &'a HashSet<String>,
+        files: &'a HashSet<String>,
         text_files: &'a HashMap<String, String>,
     },
 }
@@ -74,9 +75,11 @@ impl<'a> PathExistence<'a> {
                 }
                 ex
             }
-            Self::Virtual { paths, text_files } => {
+            Self::Virtual {
+                files, text_files, ..
+            } => {
                 let trimmed = rel_path.trim_end_matches('/');
-                text_files.contains_key(trimmed) || paths.contains(trimmed)
+                text_files.contains_key(trimmed) || files.contains(trimmed)
             }
         }
     }
@@ -365,7 +368,8 @@ pub(crate) fn resolve_markdown_graph_with_paths(
         }
     };
 
-    let go_modules = discover_go_modules(path_check, extracts, &mut watched_paths, &mut seen_watched);
+    let go_modules =
+        discover_go_modules(path_check, extracts, &mut watched_paths, &mut seen_watched);
 
     // 1. Forward linking for every Markdown file
     for ext in extracts {

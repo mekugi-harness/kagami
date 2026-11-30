@@ -366,11 +366,20 @@ impl CodeGraph {
                 + merged_manifests.len()
                 + opts.known_paths.map_or(0, HashSet::len),
         );
+        let mut virtual_files: HashSet<String> = HashSet::with_capacity(
+            sources.len()
+                + merged_manifests.len()
+                + opts.known_paths.map_or(0, HashSet::len),
+        );
         let mut insert_virtual_path = |raw: &str| {
             let norm = normalize_rel_path(raw);
+            let is_explicit_dir = norm.ends_with('/');
             let trimmed = norm.trim_end_matches('/');
             if trimmed.is_empty() {
                 return;
+            }
+            if !is_explicit_dir {
+                virtual_files.insert(trimmed.to_string());
             }
             virtual_paths.insert(trimmed.to_string());
             let mut parent = trimmed;
@@ -479,6 +488,7 @@ impl CodeGraph {
             crate_roots,
             PathExistence::Virtual {
                 paths: &virtual_paths,
+                files: &virtual_files,
                 text_files: &virtual_go_mods,
             },
             md_roots.as_ref(),

@@ -1,6 +1,6 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
-use kagami::config::{build_path_filter, load_allowlist, resolve_path_filters, KagamiConfig};
+use kagami::config::{load_allowlist, resolve_path_filters, KagamiConfig};
 use kagami::graph::blast::{analyze_blast_radius, BlastOptions, Direction};
 use kagami::graph::dead::{
     analyze_dead, analyze_dead_snapshot, DeadKinds, DeadOptions, DeadScope,
@@ -10,7 +10,7 @@ use kagami::graph::CodeGraph;
 use kagami::ir::similar::{find_similar_all, SimilarOptions};
 use kagami::model::{Confidence, Language};
 use kagami::output::{render_blast, render_dead, render_similar, Format};
-use kagami::walker::{discover_files, discover_files_with_focus};
+use kagami::walker::{discover_files, discover_files_with_filter, discover_files_with_focus};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -239,10 +239,9 @@ fn main() -> Result<()> {
                     std::process::exit(2);
                 }
             };
-            let path_filter = build_path_filter(&cli.paths)?;
-            // Always index whole repo for blast-radius so cross-file/cross-lang callers are visible
-            let files = discover_files(&root, &extra_ignores, path_filter.as_ref())?;
-            let mut graph = if path_filter.is_some() {
+            let blast_scope = (!resolved_paths.is_empty()).then_some(&resolved_paths);
+            let files = discover_files_with_filter(&root, &extra_ignores, blast_scope)?;
+            let mut graph = if blast_scope.is_some() {
                 CodeGraph::build_for_scoped_graph_with_config(
                     &root,
                     &files,

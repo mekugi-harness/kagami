@@ -1926,6 +1926,7 @@ fn collect_pattern_bindings(node: Node<'_>, src: &str, out: &mut HashSet<String>
 
 pub(crate) fn extract_ts_binding_names(
     pattern_src: &str,
+    rel_path: &str,
     control: ParseControl<'_>,
 ) -> Result<HashSet<String>> {
     if control.is_cancelled() {
@@ -1946,7 +1947,10 @@ pub(crate) fn extract_ts_binding_names(
     let tree = match parse_with_control(&mut parser, &wrapped, control) {
         Ok(tree) => tree,
         Err(crate::lang::ParseFailure::Cancelled) => return Err(CancelledError.into()),
-        Err(_) => return Ok(HashSet::new()),
+        Err(err @ crate::lang::ParseFailure::TimedOut) => {
+            return Err(parse_failure_to_anyhow(err, rel_path, "TypeScript", control));
+        }
+        Err(crate::lang::ParseFailure::Failed) => return Ok(HashSet::new()),
     };
     let mut out = HashSet::new();
     let mut stack = vec![tree.root_node()];

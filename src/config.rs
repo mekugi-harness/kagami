@@ -236,6 +236,9 @@ pub fn resolve_path_filters(
                 let escaped_dir = format!("{}/**", escape_glob_literal(trimmed));
                 glob_builder.add(Glob::new(&escaped_dir)?);
                 has_glob = true;
+            } else if norm.contains('*') || norm.contains('?') {
+                glob_builder.add(Glob::new(&format!("{}**", norm))?);
+                has_glob = true;
             } else if let Ok(g) = Glob::new(&format!("{}**", norm)) {
                 glob_builder.add(g);
                 has_glob = true;
@@ -251,12 +254,13 @@ pub fn resolve_path_filters(
                 glob_builder.add(Glob::new(&escaped_dir)?);
                 has_glob = true;
             }
+        } else if norm.contains('*') || norm.contains('?') {
+            glob_builder.add(Glob::new(&norm)?);
+            has_glob = true;
         } else if let Ok(g) = Glob::new(&norm) {
             glob_builder.add(g);
             has_glob = true;
-            if !norm.contains('*')
-                && !norm.contains('?')
-                && !trimmed.is_empty()
+            if !trimmed.is_empty()
                 && let Ok(gdir) = Glob::new(&format!("{}/**", trimmed))
             {
                 glob_builder.add(gdir);
@@ -290,15 +294,19 @@ pub fn build_path_filter(patterns: &[String]) -> Result<Option<GlobSet>> {
         let norm = normalize_rel_path(pat);
         let trimmed = norm.trim_end_matches('/');
         if norm.ends_with('/') {
-            match Glob::new(&format!("{}**", norm)) {
-                Ok(g) => {
-                    builder.add(g);
+            if norm.contains('*') || norm.contains('?') {
+                builder.add(Glob::new(&format!("{}**", norm))?);
+            } else {
+                match Glob::new(&format!("{}**", norm)) {
+                    Ok(g) => {
+                        builder.add(g);
+                    }
+                    Err(_) if !trimmed.is_empty() => {
+                        let escaped_dir = format!("{}/**", escape_glob_literal(trimmed));
+                        builder.add(Glob::new(&escaped_dir)?);
+                    }
+                    Err(err) => return Err(err.into()),
                 }
-                Err(_) if !trimmed.is_empty() => {
-                    let escaped_dir = format!("{}/**", escape_glob_literal(trimmed));
-                    builder.add(Glob::new(&escaped_dir)?);
-                }
-                Err(err) => return Err(err.into()),
             }
         } else if !norm.contains('*') && !norm.contains('?') {
             match Glob::new(&norm) {
