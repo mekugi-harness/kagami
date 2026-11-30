@@ -1,6 +1,7 @@
 use crate::graph::blast::BlastRadiusReport;
 use crate::graph::dead::DeadReport;
 use crate::ir::similar::SimilarPair;
+use crate::model::Span;
 use anyhow::Result;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9,18 +10,24 @@ pub enum Format {
     Json,
 }
 
+pub fn format_location(file: &str, span: Span) -> String {
+    if span.end_line > span.start_line {
+        format!("{}:{}-{}", file, span.start_line, span.end_line)
+    } else {
+        format!("{}:{}", file, span.start_line)
+    }
+}
+
 pub fn render_blast(report: &BlastRadiusReport, fmt: Format) -> Result<String> {
     match fmt {
         Format::Json => Ok(serde_json::to_string_pretty(report)?),
         Format::Md => {
             let mut out = String::new();
             out.push_str(&format!(
-                "## Blast Radius: `{}` ({} — `{}:{}-{}`)\n\n",
+                "## Blast Radius: `{}` ({} — `{}`)\n\n",
                 report.target.qualified_name,
                 report.target.lang.as_str(),
-                report.target.file,
-                report.target.span.start_line,
-                report.target.span.end_line
+                format_location(&report.target.file, report.target.span),
             ));
             out.push_str(&format!("Total impacted: **{}**", report.total_impacted));
             if !report.by_language.is_empty() {
@@ -41,13 +48,12 @@ pub fn render_blast(report: &BlastRadiusReport, fmt: Format) -> Result<String> {
             for item in &report.impacts {
                 let bridge = item.via_bridge.as_deref().unwrap_or("-");
                 out.push_str(&format!(
-                    "| {} | {} | {} | `{}` | `{}:{}` | {:?} | {:?} | {} |\n",
+                    "| {} | {} | {} | `{}` | `{}` | {:?} | {:?} | {} |\n",
                     item.hop,
                     item.direction,
                     item.lang.as_str(),
                     item.symbol,
-                    item.file,
-                    item.span.start_line,
+                    format_location(&item.file, item.span),
                     item.edge_kind,
                     item.confidence,
                     bridge
@@ -80,12 +86,11 @@ pub fn render_dead(report: &DeadReport, fmt: Format, limit: usize) -> Result<Str
             };
             for sym in iter {
                 out.push_str(&format!(
-                    "| {} | `{}` | {:?} | `{}:{}` | {} | {:?} |\n",
+                    "| {} | `{}` | {:?} | `{}` | {} | {:?} |\n",
                     sym.lang.as_str(),
                     sym.symbol,
                     sym.kind,
-                    sym.file,
-                    sym.span.start_line,
+                    format_location(&sym.file, sym.span),
                     sym.reason,
                     sym.confidence
                 ));
@@ -115,15 +120,13 @@ pub fn render_similar(pairs: &[SimilarPair], fmt: Format) -> Result<String> {
             out.push_str("| --- | --- | --- | --- | --- | --- |\n");
             for p in pairs {
                 out.push_str(&format!(
-                    "| {:.3} | {} | `{}` (`{}:{}`) | `{}` (`{}:{}`) | {}/{} | {} |\n",
+                    "| {:.3} | {} | `{}` (`{}`) | `{}` (`{}`) | {}/{} | {} |\n",
                     p.score,
                     p.match_kind,
                     p.symbol_a,
-                    p.file_a,
-                    p.span_a.start_line,
+                    format_location(&p.file_a, p.span_a),
                     p.symbol_b,
-                    p.file_b,
-                    p.span_b.start_line,
+                    format_location(&p.file_b, p.span_b),
                     p.ir_nodes_a,
                     p.ir_nodes_b,
                     p.reason
@@ -131,5 +134,190 @@ pub fn render_similar(pairs: &[SimilarPair], fmt: Format) -> Result<String> {
             }
             Ok(out)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::blast::ImpactItem;
+    use crate::graph::dead::DeadSymbol;
+    use crate::model::{Confidence, EdgeKind, Language, Symbol, SymbolKind, Visibility};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn format_location_handles_single_and_multiline_spans() {
+        assert_eq!(
+            format_location(
+                "src/lib.rs",
+                Span {
+                    start_line: 10,
+                    end_line: 10
+                }
+            ),
+            "src/lib.rs:10"
+        );
+        assert_eq!(
+            format_location(
+                "src/lib.rs",
+                Span {
+                    start_line: 10,
+                    end_line: 25
+                }
+            ),
+            "src/lib.rs:10-25"
+        );
+        assert_eq!(
+            format_location(
+                "src/lib.rs",
+                Span {
+                    start_line: 0,
+                    end_line: 0
+                }
+            ),
+            "src/lib.rs:0"
+        );
+        assert_eq!(
+            format_location(
+                "src/lib.rs",
+                Span {
+                    start_line: 12,
+                    end_line: 5
+                }
+            ),
+            "src/lib.rs:12"
+        );
+    }
+
+    #[test]
+    fn render_blast_md_uses_ranges_for_multiline_and_single_line_for_oneline() {
+        let report = BlastRadiusReport {
+            target: Symbol {
+                id: "src/lib.rs::CONST_VAL@3".to_string(),
+                name: "CONST_VAL".to_string(),
+                qualified_name: "CONST_VAL".to_string(),
+                kind: SymbolKind::Const,
+                lang: Language::Rust,
+                file: "src/lib.rs".to_string(),
+                span: Span {
+                    start_line: 3,
+                    end_line: 3,
+                },
+                visibility: Visibility::Public,
+                is_test: false,
+                is_entrypoint: false,
+                is_dynamic_candidate: false,
+                package_or_module: "lib".to_string(),
+            },
+            total_impacted: 2,
+            by_language: BTreeMap::from([("rust".to_string(), 2)]),
+            impacts: vec![
+                ImpactItem {
+                    hop: 1,
+                    direction: "caller".to_string(),
+                    symbol: "multi_fn".to_string(),
+                    file: "src/app.rs".to_string(),
+                    lang: Language::Rust,
+                    span: Span {
+                        start_line: 10,
+                        end_line: 24,
+                    },
+                    edge_kind: EdgeKind::Calls,
+                    confidence: Confidence::Resolved,
+                    cross_lang: false,
+                    via_bridge: None,
+                    is_test: false,
+                },
+                ImpactItem {
+                    hop: 1,
+                    direction: "caller".to_string(),
+                    symbol: "ONE_LINE".to_string(),
+                    file: "src/app.rs".to_string(),
+                    lang: Language::Rust,
+                    span: Span {
+                        start_line: 5,
+                        end_line: 5,
+                    },
+                    edge_kind: EdgeKind::TypeRef,
+                    confidence: Confidence::Resolved,
+                    cross_lang: false,
+                    via_bridge: None,
+                    is_test: false,
+                },
+            ],
+        };
+
+        let md = render_blast(&report, Format::Md).unwrap();
+        assert!(md.contains("## Blast Radius: `CONST_VAL` (rust — `src/lib.rs:3`)"));
+        assert!(md.contains("| 1 | caller | rust | `multi_fn` | `src/app.rs:10-24` |"));
+        assert!(md.contains("| 1 | caller | rust | `ONE_LINE` | `src/app.rs:5` |"));
+    }
+
+    #[test]
+    fn render_dead_md_uses_ranges_for_multiline_only() {
+        let report = DeadReport {
+            total_symbols: 2,
+            total_dead: 2,
+            unreferenced: 2,
+            unreachable_clusters: 0,
+            symbols: vec![
+                DeadSymbol {
+                    symbol: "unused_multi".to_string(),
+                    kind: SymbolKind::Function,
+                    lang: Language::Rust,
+                    file: "src/dead.rs".to_string(),
+                    span: Span {
+                        start_line: 14,
+                        end_line: 32,
+                    },
+                    reason: "unreferenced".to_string(),
+                    confidence: Confidence::Resolved,
+                },
+                DeadSymbol {
+                    symbol: "unused_one".to_string(),
+                    kind: SymbolKind::Const,
+                    lang: Language::Rust,
+                    file: "src/dead.rs".to_string(),
+                    span: Span {
+                        start_line: 2,
+                        end_line: 2,
+                    },
+                    reason: "unreferenced".to_string(),
+                    confidence: Confidence::Resolved,
+                },
+            ],
+        };
+
+        let md = render_dead(&report, Format::Md, 100).unwrap();
+        assert!(md.contains("| rust | `unused_multi` | Function | `src/dead.rs:14-32` |"));
+        assert!(md.contains("| rust | `unused_one` | Const | `src/dead.rs:2` |"));
+    }
+
+    #[test]
+    fn render_similar_md_uses_ranges_for_multiline_only() {
+        let pairs = vec![SimilarPair {
+            score: 0.95,
+            match_kind: "near-ir".to_string(),
+            symbol_a: "fn_a".to_string(),
+            file_a: "src/a.rs".to_string(),
+            lang_a: Language::Rust,
+            span_a: Span {
+                start_line: 1,
+                end_line: 18,
+            },
+            symbol_b: "fn_b".to_string(),
+            file_b: "src/b.rs".to_string(),
+            lang_b: Language::Rust,
+            span_b: Span {
+                start_line: 7,
+                end_line: 7,
+            },
+            ir_nodes_a: 15,
+            ir_nodes_b: 15,
+            reason: "structural IR match".to_string(),
+        }];
+
+        let md = render_similar(&pairs, Format::Md).unwrap();
+        assert!(md.contains("`fn_a` (`src/a.rs:1-18`) | `fn_b` (`src/b.rs:7`)"));
     }
 }

@@ -5,7 +5,7 @@
 - `--path <glob>`: Repeatable glob filter restricting reported results (or indexed scope) to matching relative paths.
 - `--no-cache`: Bypass `.kagami/` binary caches (`cache.bin`, `manifest.bin`, `graph.bin`).
 - `--scip <path>`: Repeatable path to SCIP index files (`.scip` protobuf or `.scip.json`) to overlay compiler-exact edges (`Confidence::Exact`).
-- `--format <md|json>`: Output format (command-specific default: `md`).
+- `--format <md|json>`: Output format (command-specific default: `md`). Markdown locations render `file:start-end` for multiline symbols and `file:line` for single-line symbols; JSON output includes `span: { start_line, end_line }` (`span_a`/`span_b` for `similar`).
 
 ## Commands
 

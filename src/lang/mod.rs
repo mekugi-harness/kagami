@@ -48,9 +48,16 @@ pub fn node_text<'a>(node: Node<'a>, src: &'a str) -> &'a str {
 }
 
 pub fn node_span(node: Node<'_>, line_offset: usize) -> Span {
+    let start = node.start_position();
+    let end = node.end_position();
+    let end_row = if end.column == 0 && end.row > start.row {
+        end.row - 1
+    } else {
+        end.row
+    };
     Span {
-        start_line: node.start_position().row + 1 + line_offset,
-        end_line: node.end_position().row + 1 + line_offset,
+        start_line: start.row + 1 + line_offset,
+        end_line: end_row + 1 + line_offset,
     }
 }
 
@@ -133,11 +140,29 @@ pub fn strip_quotes(s: &str) -> String {
 }
 
 fn extract_json_schema(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtract> {
+    let total_lines = src.lines().count().max(1);
+    let (sym_start, sym_end) = {
+        let mut first = None;
+        let mut last = None;
+        for (idx, line) in src.lines().enumerate() {
+            if !line.trim().is_empty() {
+                let ln = idx + 1;
+                if first.is_none() {
+                    first = Some(ln);
+                }
+                last = Some(ln);
+            }
+        }
+        match (first, last) {
+            (Some(s), Some(e)) => (s, e),
+            _ => (1, 1),
+        }
+    };
     let mut symbols = Vec::new();
     let mut bridges = Vec::new();
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(src) {
         if let Some(title) = val.get("title").and_then(|v| v.as_str()) {
-            let sym_id = make_symbol_id(rel_path, title, 1);
+            let sym_id = make_symbol_id(rel_path, title, sym_start);
             symbols.push(Symbol {
                 id: sym_id.clone(),
                 name: title.to_string(),
@@ -145,7 +170,10 @@ fn extract_json_schema(rel_path: &str, src: &str, blake3_hex: String) -> Result<
                 kind: SymbolKind::WireContract,
                 lang: Language::JsonSchema,
                 file: rel_path.to_string(),
-                span: Span { start_line: 1, end_line: 1 },
+                span: Span {
+                    start_line: sym_start,
+                    end_line: sym_end,
+                },
                 visibility: Visibility::Public,
                 is_test: false,
                 is_entrypoint: true,
@@ -157,7 +185,7 @@ fn extract_json_schema(rel_path: &str, src: &str, blake3_hex: String) -> Result<
                 bridge_kind: BridgeKind::WireContract,
                 key: format!("type:{}", title),
                 role: BridgeRole::Producer,
-                line: 1,
+                line: sym_start,
                 confidence: Confidence::Resolved,
             });
             // Collect any const method strings in JSON schema
@@ -190,7 +218,7 @@ fn extract_json_schema(rel_path: &str, src: &str, blake3_hex: String) -> Result<
         symbol_mod_scopes: std::collections::HashMap::new(),
         func_callback_params: std::collections::HashMap::new(),
         ts_star_reexports: Vec::new(),
-        total_lines: src.lines().count().max(1),
+        total_lines,
         doc_refs: Vec::new(),
         doc_units: Vec::new(),
         md_imports: Vec::new(),
@@ -322,5 +350,77 @@ fn collect_json_wire_methods(val: &serde_json::Value, sym_id: &str, out: &mut Ve
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_span_trims_exclusive_column_zero_end_row() {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_bash::LANGUAGE.into())
+            .unwrap();
+        let src = "echo hello\n";
+        let tree = parser.parse(src, None).unwrap();
+        let root = tree.root_node();
+        assert_eq!(root.start_position().row, 0);
+        assert_eq!(root.end_position().row, 1);
+        assert_eq!(root.end_position().column, 0);
+        assert_eq!(
+            node_span(root, 0),
+            Span {
+                start_line: 1,
+                end_line: 1
+            }
+        );
+        assert_eq!(
+            node_span(root, 10),
+            Span {
+                start_line: 11,
+                end_line: 11
+            }
+        );
+
+        let multi_src = "echo one\necho two\n";
+        let multi_tree = parser.parse(multi_src, None).unwrap();
+        let multi_root = multi_tree.root_node();
+        assert_eq!(multi_root.end_position().row, 2);
+        assert_eq!(multi_root.end_position().column, 0);
+        assert_eq!(
+            node_span(multi_root, 0),
+            Span {
+                start_line: 1,
+                end_line: 2
+            }
+        );
+    }
+
+    #[test]
+    fn extract_json_schema_ignores_leading_and_trailing_blank_lines() {
+        let one_line = "{\"title\":\"Order\",\"type\":\"object\"}\n\n";
+        let ext = extract_json_schema("order.schema.json", one_line, String::new()).unwrap();
+        assert_eq!(ext.total_lines, 2);
+        assert_eq!(ext.symbols.len(), 1);
+        assert_eq!(
+            ext.symbols[0].span,
+            Span {
+                start_line: 1,
+                end_line: 1
+            }
+        );
+
+        let padded = "\n{\n  \"title\": \"User\",\n  \"type\": \"object\"\n}\n\n";
+        let ext2 = extract_json_schema("user.schema.json", padded, String::new()).unwrap();
+        assert_eq!(ext2.total_lines, 6);
+        assert_eq!(
+            ext2.symbols[0].span,
+            Span {
+                start_line: 2,
+                end_line: 5
+            }
+        );
     }
 }
