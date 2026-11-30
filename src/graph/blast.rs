@@ -1,7 +1,7 @@
 use crate::graph::CodeGraph;
 use crate::lang::markdown::github_slug;
 use crate::model::{Confidence, EdgeKind, Language, Span, Symbol, SymbolKind};
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
@@ -124,11 +124,7 @@ pub fn analyze_blast_radius(
     }
 
     if matches.is_empty() {
-        bail!(
-            "symbol '{}' not found in '{}'",
-            effective_query,
-            norm_file
-        );
+        bail!("symbol '{}' not found in '{}'", effective_query, norm_file);
     }
     matches.sort_by_key(|s| s.span.start_line);
     let target = matches[0].clone();
@@ -230,21 +226,16 @@ pub fn analyze_blast_radius(
         if let Some(curr_sym) = graph.symbols.get(&curr_id)
             && curr_sym.lang == Language::Markdown
         {
-            if dir == "caller" && curr_sym.kind == SymbolKind::Section {
+            if dir == "caller" && dist > 0 && curr_sym.kind == SymbolKind::Section {
                 for s in graph.symbols.values() {
-                    if s.file == curr_sym.file
-                        && s.kind == SymbolKind::Document
-                        && s.id != curr_id
+                    if s.file == curr_sym.file && s.kind == SymbolKind::Document && s.id != curr_id
                     {
                         expanded_ids.push(s.id.clone());
                     }
                 }
             } else if dir == "callee" && curr_sym.kind == SymbolKind::Document {
                 for s in graph.symbols.values() {
-                    if s.file == curr_sym.file
-                        && s.kind == SymbolKind::Section
-                        && s.id != curr_id
-                    {
+                    if s.file == curr_sym.file && s.kind == SymbolKind::Section && s.id != curr_id {
                         expanded_ids.push(s.id.clone());
                     }
                 }
@@ -288,41 +279,49 @@ pub fn analyze_blast_radius(
             } else {
                 graph.outgoing.get(eid)
             };
-            let Some(edge_indices) = edge_indices else { continue };
+            let Some(edge_indices) = edge_indices else {
+                continue;
+            };
 
             for &eidx in edge_indices {
-            let edge = &graph.edges[eidx];
-            if !opts.cross_lang && edge.cross_lang {
-                continue;
+                let edge = &graph.edges[eidx];
+                if !opts.cross_lang && edge.cross_lang {
+                    continue;
+                }
+                if !opts.include_env && edge.kind == EdgeKind::EnvRef {
+                    continue;
+                }
+                let next_id = if dir == "caller" {
+                    &edge.from
+                } else {
+                    &edge.to
+                };
+                let Some(next_sym) = graph.symbols.get(next_id) else {
+                    continue;
+                };
+                if !opts.include_docs && next_sym.lang == Language::Markdown {
+                    continue;
+                }
+                if !opts.include_tests && next_sym.is_test {
+                    continue;
+                }
+                if visited.insert((next_id.clone(), dir)) {
+                    impacts.push(ImpactItem {
+                        hop: dist + 1,
+                        direction: dir.to_string(),
+                        symbol: next_sym.qualified_name.clone(),
+                        file: next_sym.file.clone(),
+                        lang: next_sym.lang,
+                        span: next_sym.span,
+                        edge_kind: edge.kind,
+                        confidence: edge.confidence,
+                        cross_lang: edge.cross_lang || next_sym.lang != target.lang,
+                        via_bridge: edge.via_bridge.clone(),
+                        is_test: next_sym.is_test,
+                    });
+                    queue.push_back((next_id.clone(), dist + 1, dir));
+                }
             }
-            if !opts.include_env && edge.kind == EdgeKind::EnvRef {
-                continue;
-            }
-            let next_id = if dir == "caller" { &edge.from } else { &edge.to };
-            let Some(next_sym) = graph.symbols.get(next_id) else { continue };
-            if !opts.include_docs && next_sym.lang == Language::Markdown {
-                continue;
-            }
-            if !opts.include_tests && next_sym.is_test {
-                continue;
-            }
-            if visited.insert((next_id.clone(), dir)) {
-                impacts.push(ImpactItem {
-                    hop: dist + 1,
-                    direction: dir.to_string(),
-                    symbol: next_sym.qualified_name.clone(),
-                    file: next_sym.file.clone(),
-                    lang: next_sym.lang,
-                    span: next_sym.span,
-                    edge_kind: edge.kind,
-                    confidence: edge.confidence,
-                    cross_lang: edge.cross_lang || next_sym.lang != target.lang,
-                    via_bridge: edge.via_bridge.clone(),
-                    is_test: next_sym.is_test,
-                });
-                queue.push_back((next_id.clone(), dist + 1, dir));
-            }
-        }
         }
     }
 

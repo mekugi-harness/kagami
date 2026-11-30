@@ -859,46 +859,56 @@ fn resolve_fence_import_target(
     known_files: &HashSet<&str>,
     by_file_name: &HashMap<(&str, &str), String>,
 ) -> Option<String> {
-    let clean = import_spec
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(import_spec)
-        .trim_end_matches(".js")
-        .trim_end_matches(".ts");
-    let base_candidates = [
-        resolve_lexical_path(current_file, clean),
-        clean
-            .trim_start_matches("./")
-            .trim_start_matches('/')
-            .to_string(),
-    ];
-    let exts = ["", ".ts", ".tsx", ".js", ".jsx", "/index.ts", "/index.js"];
-    for base in &base_candidates {
-        for ext in exts {
-            let cand = format!("{}{}", base, ext);
-            if known_files.contains(cand.as_str())
-                && let Some(sym_id) = by_file_name.get(&(cand.as_str(), target_name))
-            {
-                return Some(sym_id.clone());
-            }
+    // collect_ts_imports already normalizes relative imports to repo-relative paths;
+    // resolve the module file first (preserving explicit extensions before TS fallback),
+    // never rebasing an already-normalized repo path onto current_file's directory.
+    let clean = import_spec.split(['?', '#']).next().unwrap_or(import_spec);
+    let is_relative = clean.starts_with("./") || clean.starts_with("../");
+    let normalized = if is_relative {
+        resolve_lexical_path(current_file, clean)
+    } else {
+        clean.trim_start_matches('/').to_string()
+    };
+
+    if let Some(mod_file) = resolve_ts_fence_module_file(&normalized, known_files) {
+        return by_file_name.get(&(mod_file.as_str(), target_name)).cloned();
+    }
+    None
+}
+
+fn resolve_ts_fence_module_file(base: &str, known_files: &HashSet<&str>) -> Option<String> {
+    if known_files.contains(base) {
+        return Some(base.to_string());
+    }
+    for ext in [
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        "/index.ts",
+        "/index.tsx",
+        "/index.js",
+        "/index.jsx",
+    ] {
+        let cand = format!("{}{}", base, ext);
+        if known_files.contains(cand.as_str()) {
+            return Some(cand);
         }
     }
-    let leaf = clean.trim_start_matches("./").trim_start_matches("../");
-    let mut matched_id: Option<String> = None;
-    for ext in exts {
-        let suffix = format!("/{}{}", leaf, ext);
-        for &kf in known_files {
-            if (kf == format!("{}{}", leaf, ext) || kf.ends_with(&suffix))
-                && let Some(sym_id) = by_file_name.get(&(kf, target_name))
-            {
-                if matched_id.is_some() {
-                    return None;
+    // Only substitute .js/.mjs/.cjs -> .ts/.tsx when the explicit JS file is absent
+    for js_ext in [".js", ".mjs", ".cjs"] {
+        if let Some(stem) = base.strip_suffix(js_ext) {
+            for ts_ext in [".ts", ".tsx", ".mts", ".cts"] {
+                let cand = format!("{}{}", stem, ts_ext);
+                if known_files.contains(cand.as_str()) {
+                    return Some(cand);
                 }
-                matched_id = Some(sym_id.clone());
             }
         }
     }
-    matched_id
+    None
 }
 
 fn narrow_unique_candidate<'a>(

@@ -1247,24 +1247,37 @@ fn test_warm_cache_invalidation_on_unindexed_asset_and_package_marker() {
             .any(|s| s.symbol == "packages/ui/README.md" && s.reason == "unreferenced")
     );
 
-    // Create diagram.svg and packages/ui/package.json WITHOUT modifying any .md file!
+    // 1. Create diagram.svg alone -> warm cache MUST invalidate and broken_link disappears,
+    //    while packages/ui/README.md is still orphaned.
     write_file(root, "diagram.svg", "<svg/>");
-    write_file(root, "packages/ui/package.json", "{}");
-
-    // Warm cache MUST invalidate!
     assert!(
         CodeGraph::try_load_cached_snapshot_with_config(root, &files, &cfg.markdown).is_none(),
-        "snapshot cache must invalidate when unindexed asset or package marker is created"
+        "snapshot cache must invalidate when unindexed asset is created"
     );
     let g2 = CodeGraph::build_for_graph_with_config(root, &files, true, &cfg.markdown).unwrap();
     let r2 = analyze_dead(&g2, &doc_opts);
-    assert_eq!(
-        r2.total_dead, 0,
-        "expected 0 dead after asset and package.json created: {:?}",
+    assert!(!r2.symbols.iter().any(|s| s.symbol == "diagram.svg"));
+    assert!(
         r2.symbols
+            .iter()
+            .any(|s| s.symbol == "packages/ui/README.md" && s.reason == "unreferenced")
     );
 
-    // Delete diagram.svg -> warm cache MUST invalidate again!
+    // 2. Create packages/ui/package.json independently -> warm cache MUST invalidate on its own!
+    write_file(root, "packages/ui/package.json", "{}");
+    assert!(
+        CodeGraph::try_load_cached_snapshot_with_config(root, &files, &cfg.markdown).is_none(),
+        "snapshot cache must invalidate when package marker is created"
+    );
+    let g3 = CodeGraph::build_for_graph_with_config(root, &files, true, &cfg.markdown).unwrap();
+    let r3 = analyze_dead(&g3, &doc_opts);
+    assert_eq!(
+        r3.total_dead, 0,
+        "expected 0 dead after package.json created: {:?}",
+        r3.symbols
+    );
+
+    // 3. Delete diagram.svg -> warm cache MUST invalidate again!
     fs::remove_file(root.join("diagram.svg")).unwrap();
     assert!(
         CodeGraph::try_load_cached_snapshot_with_config(root, &files, &cfg.markdown).is_none(),
