@@ -233,9 +233,11 @@ pub fn apply_scip_overlay(graph: &mut CodeGraph, index: &ScipIndex, analysis_roo
     // 1. Resolve non-local SCIP symbols -> CodeGraph symbol IDs via definition occurrences
     let mut scip_to_graph_id: HashMap<String, String> = HashMap::new();
     for doc in &index.documents {
-        let Some(rel) =
-            rebase_doc_path(&doc.relative_path, index.project_root.as_deref(), analysis_root)
-        else {
+        let Some(rel) = rebase_doc_path(
+            &doc.relative_path,
+            index.project_root.as_deref(),
+            analysis_root,
+        ) else {
             continue;
         };
         let Some(file_syms) = by_file_syms.get(rel.as_str()) else {
@@ -277,9 +279,11 @@ pub fn apply_scip_overlay(graph: &mut CodeGraph, index: &ScipIndex, analysis_roo
 
     // 2. Process non-local reference occurrences
     for doc in &index.documents {
-        let Some(rel) =
-            rebase_doc_path(&doc.relative_path, index.project_root.as_deref(), analysis_root)
-        else {
+        let Some(rel) = rebase_doc_path(
+            &doc.relative_path,
+            index.project_root.as_deref(),
+            analysis_root,
+        ) else {
             continue;
         };
         let Some(file_syms) = by_file_syms.get(rel.as_str()) else {

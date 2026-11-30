@@ -1237,7 +1237,7 @@ fn main() {
     let dep_src = dir.path().join("dep_src");
     fs::create_dir_all(&dep_src).unwrap();
     git(&dep_src, &["init", "-b", "main"]);
-    write_file(&dep_src, "src/lib.rs", "pub fn dep_fn() -> i32 { 5 }\n");
+    write_file(&dep_src, "src/dep.rs", "pub fn dep_fn() -> i32 { 5 }\n");
     git(&dep_src, &["add", "."]);
     git(&dep_src, &["commit", "-m", "init dep"]);
     git(
@@ -1320,7 +1320,7 @@ fn main() {
             "--path",
             ".worktrees/pr-1",
             "blast-radius",
-            "modules/dep/src/lib.rs",
+            "modules/dep/src/dep.rs",
             "dep_fn",
         ])
         .output()
@@ -1461,5 +1461,207 @@ fn main() {
             }),
         "worktree-rooted SCIP index must apply Exact edges to re-rooted worktree: {}",
         blast_wt_json
+    );
+}
+
+#[test]
+fn test_review_round2_wildcard_full_path_recursive_submodules_and_trailing_slash() {
+    let dir = TempDir::new().unwrap();
+    let parent = dir.path().join("repo");
+    fs::create_dir_all(&parent).unwrap();
+    git(&parent, &["init", "-b", "main"]);
+    write_file(&parent, ".gitignore", ".worktrees/\n");
+    write_file(&parent, "src/main.rs", "fn main() {}\n");
+    // Parent file matched by `libs/*/src/lib.rs` ONLY when `*` spans `/`
+    write_file(
+        &parent,
+        "libs/app/packages/src/lib.rs",
+        "pub fn parent_nested_pkg() -> i32 { 1 }\n",
+    );
+    // Parent regular file beside submodule `libs/pkg-dep/` for trailing-slash `libs/pkg-*/` test
+    write_file(
+        &parent,
+        "libs/pkg-config.rs",
+        "pub fn parent_pkg_cfg() -> i32 { 2 }\n",
+    );
+    git(&parent, &["add", "."]);
+    git(&parent, &["commit", "-m", "init parent"]);
+
+    // Add submodule `libs/dep` and `libs/pkg-dep`
+    let dep_src = dir.path().join("sub_dep_src");
+    fs::create_dir_all(&dep_src).unwrap();
+    git(&dep_src, &["init", "-b", "main"]);
+    write_file(
+        &dep_src,
+        "src/lib.rs",
+        "pub fn dep_dead_fn() -> i32 { 10 }\n",
+    );
+    write_file(
+        &dep_src,
+        "src/only_in_dep.rs",
+        "pub fn only_in_dep_dead() -> i32 { 11 }\n",
+    );
+    git(&dep_src, &["add", "."]);
+    git(&dep_src, &["commit", "-m", "init dep"]);
+
+    git(
+        &parent,
+        &["submodule", "add", dep_src.to_str().unwrap(), "libs/dep"],
+    );
+    git(
+        &parent,
+        &[
+            "submodule",
+            "add",
+            dep_src.to_str().unwrap(),
+            "libs/pkg-dep",
+        ],
+    );
+    git(&parent, &["commit", "-m", "add libs submodules"]);
+
+    // Single worktree `.worktrees/pr-1` containing an enclosed submodule `modules/dep`
+    git(
+        &parent,
+        &["worktree", "add", "-b", "pr-1", ".worktrees/pr-1"],
+    );
+    let wt1 = parent.join(".worktrees/pr-1");
+    write_file(&wt1, "src/lib.rs", "pub fn wt1_dead_fn() -> i32 { 20 }\n");
+    git(
+        &wt1,
+        &["submodule", "add", dep_src.to_str().unwrap(), "modules/dep"],
+    );
+
+    let bin = env!("CARGO_BIN_EXE_kagami");
+
+    // 1. `*` spanning `/` matches parent `libs/app/packages/src/lib.rs` AND submodule `libs/dep/src/lib.rs` -> multi-root conflict!
+    let span_sep = Command::new(bin)
+        .current_dir(&parent)
+        .args(["--no-cache", "dead", "--path", "libs/*/src/lib.rs"])
+        .output()
+        .unwrap();
+    assert!(
+        !span_sep.status.success(),
+        "libs/*/src/lib.rs spanning parent + submodule must fail with multi-root error"
+    );
+    assert!(
+        String::from_utf8_lossy(&span_sep.stderr).contains("multiple git roots"),
+        "expected multi-root conflict stderr, got: {}",
+        String::from_utf8_lossy(&span_sep.stderr)
+    );
+
+    // 2. Trailing slash `libs/pkg-*/` must NOT count regular file `libs/pkg-config.rs` as a base conflict -> selects `libs/pkg-dep`!
+    let trailing_dir = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "dead",
+            "--path",
+            "libs/pkg-*/",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        trailing_dir.status.success(),
+        "libs/pkg-*/ must select libs/pkg-dep without conflicting with libs/pkg-config.rs: {}",
+        String::from_utf8_lossy(&trailing_dir.stderr)
+    );
+    let trailing_json: serde_json::Value = serde_json::from_slice(&trailing_dir.stdout).unwrap();
+    assert!(
+        trailing_json["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("dep_dead_fn")
+                && s["file"].as_str() == Some("src/lib.rs")),
+        "libs/pkg-*/ must report dep_dead_fn from libs/pkg-dep: {}",
+        trailing_json
+    );
+
+    // 3. Recursive glob `.worktrees/**/src/lib.rs` matches BOTH `pr-1/src/lib.rs` and `pr-1/modules/dep/src/lib.rs` -> multi-root conflict!
+    let rec_both = Command::new(bin)
+        .current_dir(&parent)
+        .args(["--no-cache", "dead", "--path", ".worktrees/**/src/lib.rs"])
+        .output()
+        .unwrap();
+    assert!(
+        !rec_both.status.success(),
+        ".worktrees/**/src/lib.rs matching worktree + enclosed submodule must fail with multi-root error"
+    );
+    assert!(
+        String::from_utf8_lossy(&rec_both.stderr).contains("multiple git roots"),
+        "expected multi-root conflict stderr, got: {}",
+        String::from_utf8_lossy(&rec_both.stderr)
+    );
+
+    // 4. Recursive glob `.worktrees/**/only_in_dep.rs` matching ONLY the enclosed submodule -> re-roots directly to `modules/dep`!
+    let rec_sub_only = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "dead",
+            "--path",
+            ".worktrees/**/only_in_dep.rs",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rec_sub_only.status.success(),
+        ".worktrees/**/only_in_dep.rs should re-root directly to enclosed submodule: {}",
+        String::from_utf8_lossy(&rec_sub_only.stderr)
+    );
+    let rec_sub_json: serde_json::Value = serde_json::from_slice(&rec_sub_only.stdout).unwrap();
+    assert!(
+        rec_sub_json["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("only_in_dep_dead")
+                && s["file"].as_str() == Some("src/only_in_dep.rs")),
+        "expected only_in_dep_dead from re-rooted submodule: {}",
+        rec_sub_json
+    );
+
+    // 5. Terminal recursive scope `.worktrees/**` on a single worktree without submodules must NOT falsely conflict with parent!
+    git(
+        &parent,
+        &["worktree", "add", "-b", "solo", ".worktrees_solo/pr-solo"],
+    );
+    let wt_solo = parent.join(".worktrees_solo/pr-solo");
+    write_file(
+        &wt_solo,
+        "src/solo.rs",
+        "pub fn solo_dead_fn() -> i32 { 30 }\n",
+    );
+    let rec_solo = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "dead",
+            "--path",
+            ".worktrees_solo/**",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rec_solo.status.success(),
+        ".worktrees_solo/** with single worktree must not falsely conflict with parent: {}",
+        String::from_utf8_lossy(&rec_solo.stderr)
+    );
+    let rec_solo_json: serde_json::Value = serde_json::from_slice(&rec_solo.stdout).unwrap();
+    assert!(
+        rec_solo_json["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("solo_dead_fn")
+                && s["file"].as_str() == Some("src/solo.rs")),
+        "expected solo_dead_fn from .worktrees_solo/**: {}",
+        rec_solo_json
     );
 }
