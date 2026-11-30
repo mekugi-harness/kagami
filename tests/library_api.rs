@@ -1,12 +1,12 @@
-use kagami::config::{KagamiConfig, MarkdownConfig, build_path_filter, parse_allowlist};
-use kagami::graph::dead::{DeadKinds, DeadOptions, DeadScope, analyze_dead};
+use kagami::config::{build_path_filter, parse_allowlist, KagamiConfig, MarkdownConfig};
+use kagami::graph::dead::{analyze_dead, DeadKinds, DeadOptions, DeadScope};
 use kagami::graph::{CodeGraph, SourceBuildOptions};
-use kagami::ir::similar::{SimilarOptions, find_similar_all, find_similar_all_cancellable};
-use kagami::lang::{CancelledError, ParseControl, ParseTimeoutError, extract_file_with_options};
+use kagami::ir::similar::{find_similar_all, find_similar_all_cancellable, SimilarOptions};
+use kagami::lang::{extract_file_with_options, CancelledError, ParseControl, ParseTimeoutError};
 use kagami::model::Language;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 
 #[test]
@@ -58,8 +58,23 @@ See [License](LICENSE), [Diagram](assets/arch.svg), and [Missing](assets/missing
 "#;
     let helper_readme = r#"# Helper Crate
 
-Package-root README beside crates/helper/Cargo.toml.
+Package-root README beside crates/helper/Cargo.toml. See [Workspace Root](../..).
 "#;
+    let go_mod = "module example.com/demo\n\ngo 1.22\n";
+    let nested_go_mod = "module example.com/demo/submod\n\ngo 1.22\n";
+    let embed_go = r#"package demo
+
+import _ "embed"
+
+//go:embed guides/*.md submod/*.md
+var embeddedDocs string
+
+func main() {
+    _ = embeddedDocs
+}
+"#;
+    let embedded_doc = "# Embedded Guide\n\nLoaded via go:embed.\n";
+    let submod_doc = "# Submod Orphan\n\nSkipped by go:embed due to nested go.mod.\n";
     let orphan_doc = r#"# Orphan Note
 
 No incoming links.
@@ -72,9 +87,17 @@ No incoming links.
         ("crates/helper/src/lib.rs", helper_lib.as_bytes()),
         ("README.md", root_readme.as_bytes()),
         ("crates/helper/README.md", helper_readme.as_bytes()),
+        ("go.mod", go_mod.as_bytes()),
+        ("submod/go.mod", nested_go_mod.as_bytes()),
+        ("embed.go", embed_go.as_bytes()),
+        ("guides/embedded.md", embedded_doc.as_bytes()),
+        ("submod/subdoc.md", submod_doc.as_bytes()),
         ("docs/orphan.md", orphan_doc.as_bytes()),
         ("generated/ignored.rs", b"fn ignored_dead() {}"),
-        ("crates/app/src/custom_tests.rs", b"fn custom_test_dead() {}"),
+        (
+            "crates/app/src/custom_tests.rs",
+            b"fn custom_test_dead() {}",
+        ),
     ];
 
     let cfg = KagamiConfig::parse(
@@ -89,7 +112,10 @@ test_paths = ["**/custom_tests.rs"]
     let allowlist = parse_allowlist("# comment\nallowlisted_fn\n");
 
     let mut cargo_manifests = HashMap::new();
-    cargo_manifests.insert("crates/helper/Cargo.toml".to_string(), cargo_helper.to_string());
+    cargo_manifests.insert(
+        "crates/helper/Cargo.toml".to_string(),
+        cargo_helper.to_string(),
+    );
 
     let known_paths: HashSet<String> = ["LICENSE".to_string(), "assets/arch.svg".to_string()]
         .into_iter()
@@ -109,7 +135,10 @@ test_paths = ["**/custom_tests.rs"]
 
     // Ignored file must not be indexed
     assert!(
-        !graph.extracts.iter().any(|e| e.file == "generated/ignored.rs"),
+        !graph
+            .extracts
+            .iter()
+            .any(|e| e.file == "generated/ignored.rs"),
         "extra_ignores must exclude generated/ignored.rs"
     );
 
@@ -124,7 +153,11 @@ test_paths = ["**/custom_tests.rs"]
             ..Default::default()
         },
     );
-    let dead_names: HashSet<&str> = code_dead.symbols.iter().map(|s| s.symbol.as_str()).collect();
+    let dead_names: HashSet<&str> = code_dead
+        .symbols
+        .iter()
+        .map(|s| s.symbol.as_str())
+        .collect();
     assert!(dead_names.contains("dead_app_fn"), "got {:?}", dead_names);
     assert!(
         dead_names.contains("unused_helper_fn"),
@@ -164,7 +197,9 @@ test_paths = ["**/custom_tests.rs"]
         .map(|s| (s.symbol.as_str(), s.reason.as_str()))
         .collect();
     assert!(
-        !doc_pairs.iter().any(|(s, _)| *s == "crates/helper/README.md"),
+        !doc_pairs
+            .iter()
+            .any(|(s, _)| *s == "crates/helper/README.md"),
         "package-root README beside Cargo.toml must be live: {:?}",
         doc_pairs
     );
@@ -190,12 +225,56 @@ test_paths = ["**/custom_tests.rs"]
         doc_pairs
     );
 
-    // Reversed input order must yield identical graph symbols and edges
+    assert!(
+        !doc_pairs
+            .iter()
+            .any(|(s, r)| *s == "guides/embedded.md" && *r == "unreferenced"),
+        "in-memory go:embed must keep guides/embedded.md live: {:?}",
+        doc_pairs
+    );
+    assert!(
+        doc_pairs
+            .iter()
+            .any(|(s, r)| *s == "submod/subdoc.md" && *r == "unreferenced"),
+        "nested in-memory submod/go.mod boundary must prevent embedding submod/subdoc.md: {:?}",
+        doc_pairs
+    );
+
+    assert!(
+        !doc_pairs
+            .iter()
+            .any(|(s, r)| (*s == "../.." || *s == "") && *r == "broken_link"),
+        "virtual link to repo root must not be broken_link: {:?}",
+        doc_pairs
+    );
+
+    // Reversed input order must yield identical graph symbols and edges (contents, not just counts)
     let mut rev_sources = sources.clone();
     rev_sources.reverse();
     let rev_graph = CodeGraph::build_from_sources(&rev_sources, &opts).unwrap();
-    assert_eq!(graph.symbols.len(), rev_graph.symbols.len());
-    assert_eq!(graph.edges.len(), rev_graph.edges.len());
+    let mut syms_a: Vec<&str> = graph.symbols.keys().map(String::as_str).collect();
+    let mut syms_b: Vec<&str> = rev_graph.symbols.keys().map(String::as_str).collect();
+    syms_a.sort_unstable();
+    syms_b.sort_unstable();
+    assert_eq!(syms_a, syms_b);
+
+    fn edge_tuples(g: &CodeGraph) -> Vec<(String, String, String, String)> {
+        let mut v: Vec<(String, String, String, String)> = g
+            .edges
+            .iter()
+            .map(|e| {
+                (
+                    e.from.clone(),
+                    e.to.clone(),
+                    format!("{:?}", e.kind),
+                    format!("{:?}", e.confidence),
+                )
+            })
+            .collect();
+        v.sort();
+        v
+    }
+    assert_eq!(edge_tuples(&graph), edge_tuples(&rev_graph));
 }
 
 #[test]
@@ -400,12 +479,27 @@ When alert latency spikes above threshold, inspect recent container restarts, ga
     );
     assert!(empty_pairs.is_empty());
 
-    // 3. build_path_filter must handle literal bracket routes including invalid glob ranges like [user-id]
+    // 3. build_path_filter & resolve_path_filters preserve valid character-class globs when no
+    // literal file exists, while escaping invalid ranges like [user-id] and matching existing
+    // literal bracket paths.
     let gs = build_path_filter(&["src/routes/[user-id]/+page.ts".to_string()])
         .unwrap()
         .unwrap();
     assert!(gs.is_match("src/routes/[user-id]/+page.ts"));
     assert!(!gs.is_match("src/routes/i/+page.ts"));
+
+    let char_class_gs = build_path_filter(&["src/[ab].rs".to_string()])
+        .unwrap()
+        .unwrap();
+    assert!(char_class_gs.is_match("src/a.rs"));
+    assert!(char_class_gs.is_match("src/b.rs"));
+    assert!(!char_class_gs.is_match("src/c.rs"));
+
+    let resolved_char_class =
+        kagami::config::resolve_path_filters(None, &["src/[ab].rs".to_string()]).unwrap();
+    assert!(resolved_char_class.matches("src/a.rs"));
+    assert!(resolved_char_class.matches("src/b.rs"));
+    assert!(!resolved_char_class.matches("src/c.rs"));
 }
 
 #[test]
@@ -455,13 +549,9 @@ fn test_cooperative_cancellation_and_parse_timeout() {
     .expect("pre-cancelled build_from_sources must fail");
     assert!(build_err.is::<CancelledError>());
 
-    let sim_err = find_similar_all_cancellable(
-        &[],
-        &[],
-        &SimilarOptions::default(),
-        Some(&pre_cancelled),
-    )
-    .unwrap_err();
+    let sim_err =
+        find_similar_all_cancellable(&[], &[], &SimilarOptions::default(), Some(&pre_cancelled))
+            .unwrap_err();
     assert!(sim_err.is::<CancelledError>());
 
     // 2. Per-file parse_timeout_micros triggers ParseTimeoutError on a large generated file
@@ -546,6 +636,35 @@ fn test_cooperative_cancellation_and_parse_timeout() {
         "expected CancelledError, got {:?}",
         mid_err
     );
+
+    // 4. Svelte template parser resets cleanly after timeout so subsequent expressions still parse
+    let long_expr = (0..1200)
+        .map(|i| format!("(x{i} + 1)"))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let svelte_src = format!(
+        "<script lang=\"ts\">\nfunction renderLabel() {{ return 'ok'; }}\n</script>\n{{{long_expr}}}\n{{renderLabel()}}\n"
+    );
+    let svelte_ext = extract_file_with_options(
+        "src/App.svelte",
+        Language::Svelte,
+        &svelte_src,
+        String::new(),
+        &MarkdownConfig::default(),
+        ParseControl {
+            cancel: None,
+            parse_timeout_micros: Some(500),
+        },
+    )
+    .expect("svelte extraction with per-expr timeout should not error");
+    assert!(
+        svelte_ext
+            .refs
+            .iter()
+            .any(|r| r.target_name == "renderLabel"),
+        "later template expression renderLabel() must still be extracted after earlier timeout: {:?}",
+        svelte_ext.refs
+    );
 }
 
 #[cfg(feature = "cli")]
@@ -606,12 +725,17 @@ fn test_cli_similar_path_whole_repo_and_bracket_routes() {
     write("src/unrelated_b.ts", unrelated);
     write(
         "src/routes/[user-id]/+page.ts",
-        &format!("function deadBracketHelper(): number {{ return 7; }}\n{}", duplicated),
+        &format!(
+            "function deadBracketHelper(): number {{ return 7; }}\n{}",
+            duplicated
+        ),
     );
     write(
         "src/routes/i/+page.ts",
         "function decoyDeadI(): number { return 9; }\n",
     );
+    write("vendor/lib/a.ts", unrelated);
+    write("vendor/lib/b.ts", unrelated);
 
     let bin = env!("CARGO_BIN_EXE_kagami");
 
@@ -715,8 +839,7 @@ fn test_cli_similar_path_whole_repo_and_bracket_routes() {
         "stderr: {}",
         String::from_utf8_lossy(&bracket_sim_out.stderr)
     );
-    let bracket_pairs: serde_json::Value =
-        serde_json::from_slice(&bracket_sim_out.stdout).unwrap();
+    let bracket_pairs: serde_json::Value = serde_json::from_slice(&bracket_sim_out.stdout).unwrap();
     assert!(
         bracket_pairs.as_array().unwrap().iter().any(|p| {
             let a = p["file_a"].as_str().unwrap();
@@ -728,7 +851,40 @@ fn test_cli_similar_path_whole_repo_and_bracket_routes() {
         bracket_pairs
     );
 
-    // 4. --no-cache must not create .kagami/
+    // 4. Explicit --path vendor/lib/ opts vendored files back into similarity analysis
+    let vendor_sim_out = Command::new(bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--no-cache",
+            "--path",
+            "vendor/lib/",
+            "--format",
+            "json",
+            "similar",
+            "--min-nodes",
+            "8",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        vendor_sim_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&vendor_sim_out.stderr)
+    );
+    let vendor_pairs: serde_json::Value = serde_json::from_slice(&vendor_sim_out.stdout).unwrap();
+    assert!(
+        vendor_pairs.as_array().unwrap().iter().any(|p| {
+            let a = p["file_a"].as_str().unwrap();
+            let b = p["file_b"].as_str().unwrap();
+            (a == "vendor/lib/a.ts" && b == "vendor/lib/b.ts")
+                || (b == "vendor/lib/a.ts" && a == "vendor/lib/b.ts")
+        }),
+        "explicit --path vendor/lib/ must include vendored similarity targets: {}",
+        vendor_pairs
+    );
+
+    // 5. --no-cache must not create .kagami/
     assert!(
         !root.join(".kagami").exists(),
         ".kagami/ directory must not be created with --no-cache"

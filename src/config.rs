@@ -167,6 +167,10 @@ pub fn escape_glob_literal(path: &str) -> String {
     out
 }
 
+fn has_glob_meta(s: &str) -> bool {
+    s.contains(['*', '?', '[', ']', '{', '}'])
+}
+
 pub fn matches_path_scope(
     path: &str,
     glob: Option<&GlobSet>,
@@ -220,41 +224,50 @@ pub fn resolve_path_filters(
                 continue;
             }
             if candidate.is_dir() {
-                glob_builder.add(Glob::new(&format!("{}/**", escape_glob_literal(trimmed)))?);
+                let escaped_dir = format!("{}/**", escape_glob_literal(trimmed));
+                glob_builder.add(Glob::new(&escaped_dir)?);
                 has_glob = true;
                 continue;
             }
         }
 
         if norm.ends_with('/') {
-            if !norm.contains('*') && !norm.contains('?') {
+            if !has_glob_meta(&norm) {
                 let escaped_dir = format!("{}/**", escape_glob_literal(trimmed));
                 glob_builder.add(Glob::new(&escaped_dir)?);
                 has_glob = true;
-                if norm.contains('{') && norm.contains(',')
-                    && let Ok(g) = Glob::new(&format!("{}**", norm))
-                {
-                    glob_builder.add(g);
-                }
-            } else {
-                glob_builder.add(Glob::new(&format!("{}**", norm))?);
+            } else if let Ok(g) = Glob::new(&format!("{}**", norm)) {
+                glob_builder.add(g);
+                has_glob = true;
+            } else if !trimmed.is_empty() {
+                let escaped_dir = format!("{}/**", escape_glob_literal(trimmed));
+                glob_builder.add(Glob::new(&escaped_dir)?);
                 has_glob = true;
             }
-        } else if !norm.contains('*') && !norm.contains('?') {
-            if norm.contains('{') && norm.contains(',') {
-                glob_builder.add(Glob::new(&norm)?);
-                glob_builder.add(Glob::new(&format!("{}/**", trimmed))?);
+        } else if !has_glob_meta(&norm) {
+            exact.insert(norm.clone());
+            if !trimmed.is_empty() {
+                let escaped_dir = format!("{}/**", escape_glob_literal(trimmed));
+                glob_builder.add(Glob::new(&escaped_dir)?);
                 has_glob = true;
-            } else {
-                exact.insert(norm.clone());
-                if !trimmed.is_empty() {
-                    glob_builder.add(Glob::new(&format!("{}/**", escape_glob_literal(trimmed)))?);
-                    has_glob = true;
-                }
+            }
+        } else if let Ok(g) = Glob::new(&norm) {
+            glob_builder.add(g);
+            has_glob = true;
+            if !norm.contains('*')
+                && !norm.contains('?')
+                && !trimmed.is_empty()
+                && let Ok(gdir) = Glob::new(&format!("{}/**", trimmed))
+            {
+                glob_builder.add(gdir);
             }
         } else {
-            glob_builder.add(Glob::new(&norm)?);
-            has_glob = true;
+            exact.insert(norm.clone());
+            if !trimmed.is_empty() {
+                let escaped_dir = format!("{}/**", escape_glob_literal(trimmed));
+                glob_builder.add(Glob::new(&escaped_dir)?);
+                has_glob = true;
+            }
         }
     }
 
@@ -277,28 +290,33 @@ pub fn build_path_filter(patterns: &[String]) -> Result<Option<GlobSet>> {
         let norm = normalize_rel_path(pat);
         let trimmed = norm.trim_end_matches('/');
         if norm.ends_with('/') {
-            if !norm.contains('*') && !norm.contains('?') {
-                builder.add(Glob::new(&format!("{}/**", escape_glob_literal(trimmed)))?);
-                if norm.contains('{') && norm.contains(',')
-                    && let Ok(g) = Glob::new(&format!("{}**", norm))
-                {
+            match Glob::new(&format!("{}**", norm)) {
+                Ok(g) => {
                     builder.add(g);
                 }
-            } else {
-                builder.add(Glob::new(&format!("{}**", norm))?);
+                Err(_) if !trimmed.is_empty() => {
+                    let escaped_dir = format!("{}/**", escape_glob_literal(trimmed));
+                    builder.add(Glob::new(&escaped_dir)?);
+                }
+                Err(err) => return Err(err.into()),
             }
         } else if !norm.contains('*') && !norm.contains('?') {
-            let escaped = escape_glob_literal(&norm);
-            builder.add(Glob::new(&escaped)?);
-            if !trimmed.is_empty() {
-                builder.add(Glob::new(&format!("{}/**", escape_glob_literal(trimmed)))?);
-            }
-            if norm.contains('{') && norm.contains(',')
-                && let Ok(g) = Glob::new(&norm)
-            {
-                builder.add(g);
-                if let Ok(gdir) = Glob::new(&format!("{}/**", trimmed)) {
-                    builder.add(gdir);
+            match Glob::new(&norm) {
+                Ok(g) => {
+                    builder.add(g);
+                    if !trimmed.is_empty()
+                        && let Ok(gdir) = Glob::new(&format!("{}/**", trimmed))
+                    {
+                        builder.add(gdir);
+                    }
+                }
+                Err(_) => {
+                    let escaped = escape_glob_literal(&norm);
+                    builder.add(Glob::new(&escaped)?);
+                    if !trimmed.is_empty() {
+                        let escaped_dir = format!("{}/**", escape_glob_literal(trimmed));
+                        builder.add(Glob::new(&escaped_dir)?);
+                    }
                 }
             }
         } else {

@@ -10,7 +10,7 @@ use kagami::graph::CodeGraph;
 use kagami::ir::similar::{find_similar_all, SimilarOptions};
 use kagami::model::{Confidence, Language};
 use kagami::output::{render_blast, render_dead, render_similar, Format};
-use kagami::walker::discover_files;
+use kagami::walker::{discover_files, discover_files_with_focus};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -379,8 +379,9 @@ fn main() -> Result<()> {
             strict_literals,
             limit,
         } => {
-            // Index the full repository so --path targets are compared against unchanged code/docs elsewhere
-            let files = discover_files(&root, &extra_ignores, None)?;
+            // Index the full repository so --path targets are compared against unchanged code/docs
+            // elsewhere, while still admitting vendored/third_party files explicitly selected by --path.
+            let files = discover_files_with_focus(&root, &extra_ignores, Some(&resolved_paths))?;
             let graph =
                 CodeGraph::build_with_config(&root, &files, !cli.no_cache, &cfg.markdown)?;
             let langs = lang.map(|l| {

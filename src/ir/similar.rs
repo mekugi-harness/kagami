@@ -225,21 +225,46 @@ pub fn find_similar_cancellable(
             buckets.entry((lang_key, fence_key, key)).or_default().push(idx);
         }
         for indices in buckets.values() {
-            if indices.len() < 2 || indices.len() > 64 {
+            if indices.len() < 2 {
                 continue;
             }
-            for (i, &idx_i) in indices.iter().enumerate() {
-                let foc_i = !has_focus || is_focused[idx_i];
-                for &idx_j in &indices[(i + 1)..] {
-                    if !foc_i && !is_focused[idx_j] {
-                        continue;
+            if has_focus {
+                let focused_in_bucket: Vec<usize> = indices
+                    .iter()
+                    .copied()
+                    .filter(|&i| is_focused[i])
+                    .take(32)
+                    .collect();
+                if focused_in_bucket.is_empty() {
+                    continue;
+                }
+                for &fi in &focused_in_bucket {
+                    let mut paired = 0usize;
+                    for &other in indices {
+                        if other == fi {
+                            continue;
+                        }
+                        let pair = if fi < other { (fi, other) } else { (other, fi) };
+                        candidate_pairs.insert(pair);
+                        paired += 1;
+                        if paired >= 64 {
+                            break;
+                        }
                     }
-                    let (a, b) = if idx_i < idx_j {
-                        (idx_i, idx_j)
-                    } else {
-                        (idx_j, idx_i)
-                    };
-                    candidate_pairs.insert((a, b));
+                }
+            } else {
+                if indices.len() > 64 {
+                    continue;
+                }
+                for (i, &idx_i) in indices.iter().enumerate() {
+                    for &idx_j in &indices[(i + 1)..] {
+                        let (a, b) = if idx_i < idx_j {
+                            (idx_i, idx_j)
+                        } else {
+                            (idx_j, idx_i)
+                        };
+                        candidate_pairs.insert((a, b));
+                    }
                 }
             }
         }
@@ -520,21 +545,46 @@ pub fn find_similar_docs_cancellable(
             buckets.entry(key).or_default().push(idx);
         }
         for indices in buckets.values() {
-            if indices.len() < 2 || indices.len() > 64 {
+            if indices.len() < 2 {
                 continue;
             }
-            for (i, &idx_i) in indices.iter().enumerate() {
-                let foc_i = !has_focus || is_focused[idx_i];
-                for &idx_j in &indices[(i + 1)..] {
-                    if !foc_i && !is_focused[idx_j] {
-                        continue;
+            if has_focus {
+                let focused_in_bucket: Vec<usize> = indices
+                    .iter()
+                    .copied()
+                    .filter(|&i| is_focused[i])
+                    .take(32)
+                    .collect();
+                if focused_in_bucket.is_empty() {
+                    continue;
+                }
+                for &fi in &focused_in_bucket {
+                    let mut paired = 0usize;
+                    for &other in indices {
+                        if other == fi {
+                            continue;
+                        }
+                        let pair = if fi < other { (fi, other) } else { (other, fi) };
+                        candidate_pairs.insert(pair);
+                        paired += 1;
+                        if paired >= 64 {
+                            break;
+                        }
                     }
-                    let (a, b) = if idx_i < idx_j {
-                        (idx_i, idx_j)
-                    } else {
-                        (idx_j, idx_i)
-                    };
-                    candidate_pairs.insert((a, b));
+                }
+            } else {
+                if indices.len() > 64 {
+                    continue;
+                }
+                for (i, &idx_i) in indices.iter().enumerate() {
+                    for &idx_j in &indices[(i + 1)..] {
+                        let (a, b) = if idx_i < idx_j {
+                            (idx_i, idx_j)
+                        } else {
+                            (idx_j, idx_i)
+                        };
+                        candidate_pairs.insert((a, b));
+                    }
                 }
             }
         }

@@ -106,13 +106,16 @@ pub(crate) fn parse_with_control(
     };
     match parser.parse_with_options(&mut input, None, Some(opts)) {
         Some(tree) => Ok(tree),
-        None => Err(reason.unwrap_or_else(|| {
-            if control.is_cancelled() {
-                ParseFailure::Cancelled
-            } else {
-                ParseFailure::Failed
-            }
-        })),
+        None => {
+            parser.reset();
+            Err(reason.unwrap_or_else(|| {
+                if control.is_cancelled() {
+                    ParseFailure::Cancelled
+                } else {
+                    ParseFailure::Failed
+                }
+            }))
+        }
     }
 }
 

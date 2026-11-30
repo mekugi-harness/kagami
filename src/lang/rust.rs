@@ -1,7 +1,8 @@
 use crate::ir::{IrFunc, IrNode, LitClass, LoopKind, OpClass};
 use crate::lang::{
-    ParseControl, literal_node, looks_like_wire_method, make_symbol_id, map_binop, map_unop,
-    node_span, node_text, parse_failure_to_anyhow, parse_with_control, strip_quotes,
+    CancelledError, ParseControl, ParseFailure, literal_node, looks_like_wire_method,
+    make_symbol_id, map_binop, map_unop, node_span, node_text, parse_failure_to_anyhow,
+    parse_with_control, strip_quotes,
 };
 use crate::model::{
     BridgeHint, BridgeKind, BridgeRole, Confidence, EdgeKind, FileExtract, Language, RawRef,
@@ -35,18 +36,25 @@ struct RustExtractCtx<'a> {
     rust_top_level_macros: Vec<(String, String)>,
     symbol_mod_scopes: HashMap<String, String>,
     mod_dir_scopes: Vec<(String, bool)>,
+    control: ParseControl<'a>,
 }
 
 /// Lexical scope stack for Rust local variables and inferred receiver chains.
 #[derive(Clone)]
-struct RustLocalEnv {
+struct RustLocalEnv<'a> {
     scopes: Vec<HashMap<String, Option<Vec<ReceiverStep>>>>,
+    control: ParseControl<'a>,
 }
 
-impl RustLocalEnv {
+impl<'a> RustLocalEnv<'a> {
     fn new() -> Self {
+        Self::with_control(ParseControl::default())
+    }
+
+    fn with_control(control: ParseControl<'a>) -> Self {
         Self {
             scopes: vec![HashMap::new()],
+            control,
         }
     }
 
@@ -132,6 +140,7 @@ pub fn extract_with_control(
         rust_top_level_macros: Vec::new(),
         symbol_mod_scopes: HashMap::new(),
         mod_dir_scopes: Vec::new(),
+        control,
     };
 
     let mut top_methods = Vec::new();
@@ -145,6 +154,9 @@ pub fn extract_with_control(
         false,
         &mut top_methods,
     );
+    if control.is_cancelled() {
+        return Err(CancelledError.into());
+    }
 
     let md_imports = crate::lang::extract_rust_md_imports(src, &ctx.symbols);
     Ok(FileExtract {
@@ -594,7 +606,7 @@ fn extract_rust_attr_args_refs(
     src: &str,
     from_id: &str,
     impl_type: Option<&str>,
-    env: &RustLocalEnv,
+    env: &RustLocalEnv<'_>,
     refs: &mut Vec<RawRef>,
     bridges: &mut Vec<BridgeHint>,
 ) {
@@ -778,7 +790,7 @@ fn extract_rust_attr_node_refs(
     src: &str,
     from_id: &str,
     impl_type: Option<&str>,
-    env: &RustLocalEnv,
+    env: &RustLocalEnv<'_>,
     refs: &mut Vec<RawRef>,
     bridges: &mut Vec<BridgeHint>,
 ) {
@@ -812,7 +824,7 @@ fn extract_rust_attr_nodes_refs(
     src: &str,
     from_id: &str,
     impl_type: Option<&str>,
-    env: &RustLocalEnv,
+    env: &RustLocalEnv<'_>,
     refs: &mut Vec<RawRef>,
     bridges: &mut Vec<BridgeHint>,
 ) {
@@ -1470,7 +1482,7 @@ fn walk_rust_items(
                             is_dynamic_candidate: false,
                             package_or_module: ctx.pkg.to_string(),
                         });
-                        let mut env = RustLocalEnv::new();
+                        let mut env = RustLocalEnv::with_control(ctx.control);
                         extract_rust_attr_nodes_refs(
                             &attrs,
                             ctx.src,
@@ -1612,7 +1624,7 @@ fn walk_rust_items(
                         ctx.func_callback_params.insert(id.clone(), cb_params);
                     }
 
-                    let mut env = RustLocalEnv::new();
+                    let mut env = RustLocalEnv::with_control(ctx.control);
                     let params = extract_rust_params_into_env(
                         child,
                         ctx.src,
@@ -1746,6 +1758,7 @@ fn walk_rust_items(
                             child,
                             ctx.src,
                             &id,
+                            ctx.control,
                             &mut ctx.refs,
                             &mut ctx.bridges,
                         );
@@ -2120,6 +2133,7 @@ fn extract_rust_trait_methods(
     trait_node: Node<'_>,
     src: &str,
     trait_id: &str,
+    control: ParseControl<'_>,
     refs: &mut Vec<RawRef>,
     bridges: &mut Vec<BridgeHint>,
 ) -> Vec<String> {
@@ -2140,7 +2154,7 @@ fn extract_rust_trait_methods(
                     methods.push(node_text(n, src).to_string());
                 }
                 if let Some(fbody) = ch.child_by_field_name("body") {
-                    let mut env = RustLocalEnv::new();
+                    let mut env = RustLocalEnv::with_control(control);
                     let _ = extract_rust_params_into_env(
                         ch, src, None, trait_id, &mut env, refs, bridges,
                     );
@@ -2171,7 +2185,7 @@ fn extract_rust_params_into_env(
     src: &str,
     impl_type: Option<&str>,
     from_id: &str,
-    env: &mut RustLocalEnv,
+    env: &mut RustLocalEnv<'_>,
     refs: &mut Vec<RawRef>,
     bridges: &mut Vec<BridgeHint>,
 ) -> Vec<String> {
@@ -2330,7 +2344,7 @@ fn bind_rust_pattern(
     src: &str,
     inferred_chain: Option<Vec<ReceiverStep>>,
     impl_type: Option<&str>,
-    env: &mut RustLocalEnv,
+    env: &mut RustLocalEnv<'_>,
 ) {
     match pat.kind() {
         "match_pattern" => {
@@ -2526,7 +2540,7 @@ fn bind_rust_tuple_pattern_elements(
     src: &str,
     elem_chains: &[Option<Vec<ReceiverStep>>],
     impl_type: Option<&str>,
-    env: &mut RustLocalEnv,
+    env: &mut RustLocalEnv<'_>,
 ) -> bool {
     match pat.kind() {
         "match_pattern" => {
@@ -2586,7 +2600,7 @@ fn bind_rust_tuple_pattern_elements(
 fn extract_rust_tuple_expr_chains(
     expr: Node<'_>,
     src: &str,
-    env: &RustLocalEnv,
+    env: &RustLocalEnv<'_>,
     impl_type: Option<&str>,
 ) -> Option<Vec<Option<Vec<ReceiverStep>>>> {
     let mut inner = expr;
@@ -3055,7 +3069,7 @@ fn is_transparent_wrapper_ctor(ftxt: &str) -> bool {
 fn extract_rust_receiver_chain(
     expr: Node<'_>,
     src: &str,
-    env: &RustLocalEnv,
+    env: &RustLocalEnv<'_>,
     impl_type: Option<&str>,
 ) -> Option<Vec<ReceiverStep>> {
     match expr.kind() {
@@ -3443,7 +3457,7 @@ fn walk_rust_expr(
     src: &str,
     from_id: &str,
     impl_type: Option<&str>,
-    env: &mut RustLocalEnv,
+    env: &mut RustLocalEnv<'_>,
     refs: &mut Vec<RawRef>,
     bridges: &mut Vec<BridgeHint>,
 ) {
@@ -3851,7 +3865,7 @@ fn bind_rust_condition_patterns(
     cond: Node<'_>,
     src: &str,
     impl_type: Option<&str>,
-    env: &mut RustLocalEnv,
+    env: &mut RustLocalEnv<'_>,
 ) {
     match cond.kind() {
         "let_condition" => {
@@ -3889,7 +3903,7 @@ fn walk_rust_condition(
     src: &str,
     from_id: &str,
     impl_type: Option<&str>,
-    env: &mut RustLocalEnv,
+    env: &mut RustLocalEnv<'_>,
     refs: &mut Vec<RawRef>,
     bridges: &mut Vec<BridgeHint>,
 ) {
@@ -4276,7 +4290,7 @@ fn walk_rust_match_arm(
     impl_type: Option<&str>,
     scrutinee: Option<Vec<ReceiverStep>>,
     tuple_scrutinee: Option<&[Option<Vec<ReceiverStep>>]>,
-    env: &mut RustLocalEnv,
+    env: &mut RustLocalEnv<'_>,
     refs: &mut Vec<RawRef>,
     bridges: &mut Vec<BridgeHint>,
 ) {
@@ -4326,7 +4340,7 @@ fn walk_rust_closure(
     src: &str,
     from_id: &str,
     impl_type: Option<&str>,
-    env: &mut RustLocalEnv,
+    env: &mut RustLocalEnv<'_>,
     refs: &mut Vec<RawRef>,
     bridges: &mut Vec<BridgeHint>,
     param_hints: &ClosureParamHints,
@@ -4481,34 +4495,46 @@ fn extract_rust_macro_defined_items(tree: Node<'_>, src: &str, out: &mut Vec<Str
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReparseOutcome {
+    Parsed,
+    Fallback,
+    Aborted,
+}
+
 fn walk_rust_reparsed_snippet(
     snippet: &str,
     base_line: usize,
     from_id: &str,
     impl_type: Option<&str>,
-    env: &RustLocalEnv,
+    env: &RustLocalEnv<'_>,
     refs: &mut Vec<RawRef>,
     bridges: &mut Vec<BridgeHint>,
-) -> bool {
+) -> ReparseOutcome {
+    if env.control.is_cancelled() {
+        return ReparseOutcome::Aborted;
+    }
     let mut parser = Parser::new();
     if parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())
         .is_err()
     {
-        return false;
+        return ReparseOutcome::Fallback;
     }
-    let Some(tree) = parser.parse(snippet, None) else {
-        return false;
+    let tree = match parse_with_control(&mut parser, snippet, env.control) {
+        Ok(tree) => tree,
+        Err(ParseFailure::Cancelled | ParseFailure::TimedOut) => return ReparseOutcome::Aborted,
+        Err(ParseFailure::Failed) => return ReparseOutcome::Fallback,
     };
     let root = tree.root_node();
     if root.has_error() {
-        return false;
+        return ReparseOutcome::Fallback;
     }
     let Some(fn_node) = root.named_child(0) else {
-        return false;
+        return ReparseOutcome::Fallback;
     };
     let Some(body) = fn_node.child_by_field_name("body") else {
-        return false;
+        return ReparseOutcome::Fallback;
     };
     let refs_before = refs.len();
     let bridges_before = bridges.len();
@@ -4529,7 +4555,7 @@ fn walk_rust_reparsed_snippet(
     for b in &mut bridges[bridges_before..] {
         b.line = b.line.saturating_add(line_offset);
     }
-    true
+    ReparseOutcome::Parsed
 }
 
 fn walk_rust_select_macro(
@@ -4537,7 +4563,7 @@ fn walk_rust_select_macro(
     src: &str,
     from_id: &str,
     impl_type: Option<&str>,
-    env: &RustLocalEnv,
+    env: &RustLocalEnv<'_>,
     refs: &mut Vec<RawRef>,
     bridges: &mut Vec<BridgeHint>,
 ) {
@@ -4628,19 +4654,30 @@ fn walk_rust_select_macro(
                 };
                 let snippet = format!("fn _k() {{ if let {pat_src} = {fut_src} {wrapped_body} }}");
                 let hdr_line = hdr[0].start_position().row + 1;
-                parsed_full = walk_rust_reparsed_snippet(
+                match walk_rust_reparsed_snippet(
                     &snippet, hdr_line, from_id, impl_type, env, refs, bridges,
-                );
-                if parsed_full && fut_end_idx + 2 < hdr.len() {
-                    scan_rust_token_slice(
-                        &hdr[fut_end_idx + 2..],
-                        src,
-                        from_id,
-                        impl_type,
-                        env,
-                        refs,
-                        bridges,
-                    );
+                ) {
+                    ReparseOutcome::Parsed => {
+                        parsed_full = true;
+                        if fut_end_idx + 2 < hdr.len() {
+                            scan_rust_token_slice(
+                                &hdr[fut_end_idx + 2..],
+                                src,
+                                from_id,
+                                impl_type,
+                                env,
+                                refs,
+                                bridges,
+                            );
+                        }
+                    }
+                    ReparseOutcome::Aborted => {
+                        if env.control.is_cancelled() {
+                            return;
+                        }
+                        parsed_full = true;
+                    }
+                    ReparseOutcome::Fallback => {}
                 }
             }
         }
@@ -4651,18 +4688,26 @@ fn walk_rust_select_macro(
             } else {
                 format!("fn _k() {{ {body_src} }}")
             };
-            if !walk_rust_reparsed_snippet(
+            match walk_rust_reparsed_snippet(
                 &wrapped, body_line, from_id, impl_type, env, refs, bridges,
             ) {
-                scan_rust_token_slice(
-                    &tokens[body_start..=body_end],
-                    src,
-                    from_id,
-                    impl_type,
-                    env,
-                    refs,
-                    bridges,
-                );
+                ReparseOutcome::Parsed => {}
+                ReparseOutcome::Aborted => {
+                    if env.control.is_cancelled() {
+                        return;
+                    }
+                }
+                ReparseOutcome::Fallback => {
+                    scan_rust_token_slice(
+                        &tokens[body_start..=body_end],
+                        src,
+                        from_id,
+                        impl_type,
+                        env,
+                        refs,
+                        bridges,
+                    );
+                }
             }
         }
 
@@ -4690,7 +4735,7 @@ fn scan_rust_token_tree(
     src: &str,
     from_id: &str,
     impl_type: Option<&str>,
-    env: &RustLocalEnv,
+    env: &RustLocalEnv<'_>,
     refs: &mut Vec<RawRef>,
     bridges: &mut Vec<BridgeHint>,
 ) {
@@ -4710,7 +4755,7 @@ fn reconstruct_token_slice_chain(
     dot_idx: usize,
     src: &str,
     impl_type: Option<&str>,
-    env: &RustLocalEnv,
+    env: &RustLocalEnv<'_>,
 ) -> (Option<String>, Option<Vec<ReceiverStep>>) {
     let mut rev_steps: Vec<ReceiverStep> = Vec::new();
     let mut prev_ident: Option<&str> = None;
@@ -4818,7 +4863,7 @@ fn scan_rust_token_slice(
     src: &str,
     from_id: &str,
     impl_type: Option<&str>,
-    env: &RustLocalEnv,
+    env: &RustLocalEnv<'_>,
     refs: &mut Vec<RawRef>,
     bridges: &mut Vec<BridgeHint>,
 ) {

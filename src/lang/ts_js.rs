@@ -1924,21 +1924,29 @@ fn collect_pattern_bindings(node: Node<'_>, src: &str, out: &mut HashSet<String>
     }
 }
 
-pub(crate) fn extract_ts_binding_names(pattern_src: &str) -> HashSet<String> {
+pub(crate) fn extract_ts_binding_names(
+    pattern_src: &str,
+    control: ParseControl<'_>,
+) -> Result<HashSet<String>> {
+    if control.is_cancelled() {
+        return Err(CancelledError.into());
+    }
     let trimmed = pattern_src.trim();
     if trimmed.is_empty() {
-        return HashSet::new();
+        return Ok(HashSet::new());
     }
     let mut parser = Parser::new();
     if parser
         .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
         .is_err()
     {
-        return HashSet::new();
+        return Ok(HashSet::new());
     }
     let wrapped = format!("({}) => {{}};", trimmed);
-    let Some(tree) = parser.parse(&wrapped, None) else {
-        return HashSet::new();
+    let tree = match parse_with_control(&mut parser, &wrapped, control) {
+        Ok(tree) => tree,
+        Err(crate::lang::ParseFailure::Cancelled) => return Err(CancelledError.into()),
+        Err(_) => return Ok(HashSet::new()),
     };
     let mut out = HashSet::new();
     let mut stack = vec![tree.root_node()];
@@ -1957,7 +1965,7 @@ pub(crate) fn extract_ts_binding_names(pattern_src: &str) -> HashSet<String> {
             stack.push(ch);
         }
     }
-    out
+    Ok(out)
 }
 
 fn collect_ts_param_bindings(plist: Node<'_>, src: &str, out: &mut HashSet<String>) {
