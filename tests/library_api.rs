@@ -751,6 +751,30 @@ fn test_cooperative_cancellation_and_parse_timeout() {
         "later template expression renderLabel() must still be extracted after earlier timeout: {:?}",
         svelte_ext.refs
     );
+
+    // 5. Svelte template binding timeout surfaces ParseTimeoutError with the component path (not language name)
+    let huge_destructure = (0..1500)
+        .map(|i| format!("field_{i}: alias_{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let svelte_binding_src =
+        format!("{{#each rows as {{ {huge_destructure} }}}}\n{{alias_0}}\n{{/each}}\n");
+    let binding_err = extract_file_with_options(
+        "src/BigBinding.svelte",
+        Language::Svelte,
+        &svelte_binding_src,
+        String::new(),
+        &MarkdownConfig::default(),
+        ParseControl {
+            cancel: None,
+            parse_timeout_micros: Some(1),
+        },
+    )
+    .expect_err("oversized svelte binding parse under 1us budget must time out");
+    let timeout = binding_err
+        .downcast_ref::<ParseTimeoutError>()
+        .unwrap_or_else(|| panic!("expected ParseTimeoutError, got {:?}", binding_err));
+    assert_eq!(timeout.file, "src/BigBinding.svelte");
 }
 
 #[cfg(feature = "cli")]
