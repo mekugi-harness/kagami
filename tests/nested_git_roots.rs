@@ -2517,13 +2517,88 @@ fn test_review_round7_dir_glob_parent_agreement_symlink_prefix_and_whole_checkou
         );
     }
 
-    // 3. Whole-checkout glob `.worktrees/pr-*` produces empty unrestricted `paths` so
-    //    `blast-radius` can reuse the full `.kagami/graph.bin` snapshot cache.
+    // 3. Whole-checkout glob `.worktrees/pr-*` produces empty unrestricted `paths` and
+    //    `blast-radius` reuses `.kagami/graph.bin` on repeated invocations.
     let whole_res = resolve_target_root(&parent, &[".worktrees/pr-*".to_string()], None).unwrap();
     assert_eq!(whole_res.root, wt1.canonicalize().unwrap());
     assert!(
         whole_res.paths.is_empty(),
         "whole-checkout glob should yield unrestricted paths for snapshot cache reuse, got {:?}",
         whole_res.paths
+    );
+    let blast_warm_1 = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--path",
+            ".worktrees/pr-*",
+            "blast-radius",
+            ".worktrees/pr-1/src/lib.rs",
+            "wt_target_dead",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        blast_warm_1.status.success(),
+        "first whole-checkout blast-radius failed: {}",
+        String::from_utf8_lossy(&blast_warm_1.stderr)
+    );
+    let graph_bin = wt1.join(".kagami/graph.bin");
+    assert!(
+        graph_bin.exists(),
+        "expected whole-checkout blast-radius to create .kagami/graph.bin"
+    );
+    let mtime_1 = fs::metadata(&graph_bin).unwrap().modified().unwrap();
+    let blast_warm_2 = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--path",
+            ".worktrees/pr-*",
+            "blast-radius",
+            ".worktrees/pr-1/src/lib.rs",
+            "wt_target_dead",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(blast_warm_2.status.success());
+    let mtime_2 = fs::metadata(&graph_bin).unwrap().modified().unwrap();
+    assert_eq!(
+        mtime_1, mtime_2,
+        "repeated whole-checkout blast-radius should reuse .kagami/graph.bin without rewriting it"
+    );
+
+    // 4. When a whole-checkout glob matches vendored files inside the checkout, preserve explicit
+    //    file scope so `blast-radius` can resolve vendored targets.
+    write_file(
+        &wt1,
+        "vendor/lib/parser.rs",
+        "pub fn parse_vendored() -> i32 { 42 }\n",
+    );
+    let blast_vendored = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "--path",
+            ".worktrees/pr-*",
+            "blast-radius",
+            ".worktrees/pr-1/vendor/lib/parser.rs",
+            "parse_vendored",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        blast_vendored.status.success(),
+        "whole-checkout glob with vendored blast-radius target failed: {}",
+        String::from_utf8_lossy(&blast_vendored.stderr)
+    );
+    let blast_v_json: serde_json::Value = serde_json::from_slice(&blast_vendored.stdout).unwrap();
+    assert_eq!(
+        blast_v_json["target"]["file"].as_str(),
+        Some("vendor/lib/parser.rs")
     );
 }

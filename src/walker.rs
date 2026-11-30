@@ -84,6 +84,12 @@ pub fn discover_files_with_focus(
     discover_files_internal(root, extra_ignores, None, None, active_focus)
 }
 
+pub fn is_vendored_rel_path(rel_path: &str) -> bool {
+    rel_path.contains("/vendor/")
+        || rel_path.starts_with("vendor/")
+        || rel_path.starts_with("third_party/")
+}
+
 fn discover_files_internal(
     root: &Path,
     extra_ignores: &GlobSet,
@@ -126,10 +132,7 @@ fn discover_files_internal(
         if extra_ignores.is_match(&rel_path) {
             continue;
         }
-        let is_vendored = rel_path.contains("/vendor/")
-            || rel_path.starts_with("vendor/")
-            || rel_path.starts_with("third_party/");
-        if is_vendored
+        if is_vendored_rel_path(&rel_path)
             && !has_explicit_scope
             && !vendor_opt_in.is_some_and(|focus| focus.matches(&rel_path))
         {

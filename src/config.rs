@@ -709,6 +709,10 @@ fn resolve_target_entries(base_root: &Path, raw: &str) -> Vec<SingleTarget> {
                 if file_matches.len() == 1
                     && !used_literal_brackets
                     && scan.dir_roots.contains(&file_matches[0].root)
+                    && !file_matches[0]
+                        .files
+                        .iter()
+                        .any(|f| crate::walker::is_vendored_rel_path(f))
                 {
                     return vec![SingleTarget {
                         root: file_matches[0].root.clone(),
