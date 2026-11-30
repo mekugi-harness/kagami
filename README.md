@@ -102,7 +102,13 @@ per-parse `parse_timeout_micros`). Run `analyze_blast_radius`, `analyze_dead`
 - `--path <path-or-glob>`: Repeatable relative path or glob filter restricting
   reported results (or indexed scope for `blast-radius`). Literal paths with
   glob metacharacters (such as `[id]` routes) match literally when present;
-  `dead` and `similar` index the full repository and post-filter results.
+  `dead` and `similar` index the full repository and post-filter results. When
+  `--path` (or `blast-radius <file_path>`) targets a nested git worktree or
+  submodule under `--root` (including gitignored worktrees or submodules under
+  `vendor/` / `third_party/`), `kagami` automatically re-roots analysis,
+  configuration, allowlists, and `.kagami/` cache to that worktree/submodule
+  and rebases output paths relative to it. Combining targets across multiple
+  git roots exits with an error.
 - `--no-cache`: Bypass the incremental binary caches under `.kagami/`
   (`cache.bin`, `manifest.bin`, `graph.bin`).
 - `--scip <path>`: Repeatable SCIP index file (`.scip` or `.scip.json`).

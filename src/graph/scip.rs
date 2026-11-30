@@ -120,30 +120,39 @@ pub fn load_scip_file(path: &Path) -> Result<ScipIndex> {
     decode_scip_protobuf(&bytes)
 }
 
-fn rebase_doc_path(doc_rel: &str, project_root: Option<&str>, analysis_root: &Path) -> String {
+fn rebase_doc_path(
+    doc_rel: &str,
+    project_root: Option<&str>,
+    analysis_root: &Path,
+) -> Option<String> {
     let clean_rel = doc_rel.trim_start_matches("./").replace('\\', "/");
     let Some(pr) = project_root else {
-        return clean_rel;
+        return Some(clean_rel);
     };
     let pr_path_str = pr.strip_prefix("file://").unwrap_or(pr);
     let pr_path = PathBuf::from(pr_path_str);
+    let norm_root = analysis_root
+        .canonicalize()
+        .unwrap_or_else(|_| analysis_root.to_path_buf());
     let abs_doc = if pr_path.is_absolute() {
         pr_path.join(&clean_rel)
     } else {
-        analysis_root.join(&pr_path).join(&clean_rel)
+        norm_root.join(&pr_path).join(&clean_rel)
     };
-    let norm_root = analysis_root.canonicalize().unwrap_or_else(|_| analysis_root.to_path_buf());
     let norm_doc = abs_doc.canonicalize().unwrap_or(abs_doc);
     if let Ok(stripped) = norm_doc.strip_prefix(&norm_root) {
-        return stripped.to_string_lossy().replace('\\', "/");
+        return Some(stripped.to_string_lossy().replace('\\', "/"));
     }
     if let Ok(stripped) = Path::new(pr_path_str).strip_prefix(analysis_root) {
         let prefix = stripped.to_string_lossy().replace('\\', "/");
         if !prefix.is_empty() {
-            return format!("{}/{}", prefix.trim_end_matches('/'), clean_rel);
+            return Some(format!("{}/{}", prefix.trim_end_matches('/'), clean_rel));
         }
     }
-    clean_rel
+    if pr_path.is_absolute() && pr_path.exists() {
+        return None;
+    }
+    Some(clean_rel)
 }
 
 fn scip_symbol_matches_name(scip_sym: &str, name: &str) -> bool {
@@ -224,7 +233,13 @@ pub fn apply_scip_overlay(graph: &mut CodeGraph, index: &ScipIndex, analysis_roo
     // 1. Resolve non-local SCIP symbols -> CodeGraph symbol IDs via definition occurrences
     let mut scip_to_graph_id: HashMap<String, String> = HashMap::new();
     for doc in &index.documents {
-        let rel = rebase_doc_path(&doc.relative_path, index.project_root.as_deref(), analysis_root);
+        let Some(rel) = rebase_doc_path(
+            &doc.relative_path,
+            index.project_root.as_deref(),
+            analysis_root,
+        ) else {
+            continue;
+        };
         let Some(file_syms) = by_file_syms.get(rel.as_str()) else {
             continue;
         };
@@ -264,7 +279,13 @@ pub fn apply_scip_overlay(graph: &mut CodeGraph, index: &ScipIndex, analysis_roo
 
     // 2. Process non-local reference occurrences
     for doc in &index.documents {
-        let rel = rebase_doc_path(&doc.relative_path, index.project_root.as_deref(), analysis_root);
+        let Some(rel) = rebase_doc_path(
+            &doc.relative_path,
+            index.project_root.as_deref(),
+            analysis_root,
+        ) else {
+            continue;
+        };
         let Some(file_syms) = by_file_syms.get(rel.as_str()) else {
             continue;
         };
