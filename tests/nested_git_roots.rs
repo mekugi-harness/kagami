@@ -1176,3 +1176,290 @@ fn test_multi_root_conflict_errors_and_nested_precedence() {
     assert_eq!(missing_in_wt.root, wt_a.canonicalize().unwrap());
     assert_eq!(missing_in_wt.paths, vec!["src/does_not_exist.rs"]);
 }
+
+#[test]
+fn test_review_fixes_checkout_globs_symlinks_nested_fallback_and_scip_isolation() {
+    let dir = TempDir::new().unwrap();
+    let parent = dir.path().join("repo");
+    fs::create_dir_all(&parent).unwrap();
+    git(&parent, &["init", "-b", "main"]);
+    write_file(&parent, ".gitignore", ".worktrees/\n");
+    write_file(
+        &parent,
+        "src/main.rs",
+        r#"mod lib;
+fn main() {
+    lib::helper();
+}
+"#,
+    );
+    write_file(
+        &parent,
+        "src/lib.rs",
+        r#"pub fn helper() -> i32 {
+    1
+}
+"#,
+    );
+    write_file(
+        &parent,
+        "libs/plain/src/lib.rs",
+        "pub fn plain_lib_fn() -> i32 { 1 }\n",
+    );
+    git(&parent, &["add", "."]);
+    git(&parent, &["commit", "-m", "init"]);
+
+    git(
+        &parent,
+        &["worktree", "add", "-b", "pr-1", ".worktrees/pr-1"],
+    );
+    let wt1 = parent.join(".worktrees/pr-1");
+    // In pr-1, main.rs NO LONGER calls lib::helper() (same paths and spans!)
+    write_file(
+        &wt1,
+        "src/main.rs",
+        r#"mod lib;
+fn main() {
+    let _ = 0;
+}
+"#,
+    );
+    write_file(
+        &wt1,
+        "src/lib.rs",
+        r#"pub fn helper() -> i32 {
+    1
+}
+"#,
+    );
+
+    // Add a non-vendored submodule inside pr-1 at modules/dep (does not exist in parent!)
+    let dep_src = dir.path().join("dep_src");
+    fs::create_dir_all(&dep_src).unwrap();
+    git(&dep_src, &["init", "-b", "main"]);
+    write_file(&dep_src, "src/lib.rs", "pub fn dep_fn() -> i32 { 5 }\n");
+    git(&dep_src, &["add", "."]);
+    git(&dep_src, &["commit", "-m", "init dep"]);
+    git(
+        &wt1,
+        &["submodule", "add", dep_src.to_str().unwrap(), "modules/dep"],
+    );
+
+    // Add a sibling external repo + symlink `linked -> sibling` (Unix)
+    let sibling = dir.path().join("sibling");
+    fs::create_dir_all(&sibling).unwrap();
+    git(&sibling, &["init", "-b", "main"]);
+    write_file(&sibling, "src/sib.rs", "pub fn sib_dead() -> i32 { 9 }\n");
+    git(&sibling, &["add", "."]);
+    git(&sibling, &["commit", "-m", "init sibling"]);
+
+    let bin = env!("CARGO_BIN_EXE_kagami");
+
+    // 1. Checkout wildcard matching ONE checkout (`.worktrees/pr-*/src/lib.rs`) re-roots to pr-1!
+    let glob_one = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "dead",
+            "--path",
+            ".worktrees/pr-*/src/lib.rs",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        glob_one.status.success(),
+        "wildcard matching single checkout failed: {}",
+        String::from_utf8_lossy(&glob_one.stderr)
+    );
+    let glob_one_json: serde_json::Value = serde_json::from_slice(&glob_one.stdout).unwrap();
+    assert!(
+        glob_one_json["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("helper")
+                && s["file"].as_str() == Some("src/lib.rs")),
+        "wildcard matching single worktree must report helper at src/lib.rs: {}",
+        glob_one_json
+    );
+
+    // 2. Add a second worktree `.worktrees/pr-2`: now `.worktrees/pr-*/src/lib.rs` spans 2 roots -> error!
+    git(
+        &parent,
+        &["worktree", "add", "-b", "pr-2", ".worktrees/pr-2"],
+    );
+    let glob_two = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "dead",
+            "--path",
+            ".worktrees/pr-*/src/lib.rs",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !glob_two.status.success(),
+        "wildcard matching two worktrees must fail with multi-root conflict"
+    );
+    assert!(
+        String::from_utf8_lossy(&glob_two.stderr).contains("multiple git roots"),
+        "expected multi-root conflict stderr, got: {}",
+        String::from_utf8_lossy(&glob_two.stderr)
+    );
+
+    // 3. Nested-relative blast-radius query crossing into submodule inside worktree must fail!
+    let nested_sub_blast = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "--path",
+            ".worktrees/pr-1",
+            "blast-radius",
+            "modules/dep/src/lib.rs",
+            "dep_fn",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !nested_sub_blast.status.success(),
+        "worktree-relative blast-radius crossing into submodule must fail with multi-root error"
+    );
+    assert!(
+        String::from_utf8_lossy(&nested_sub_blast.stderr).contains("multiple git roots"),
+        "expected multi-root conflict stderr, got: {}",
+        String::from_utf8_lossy(&nested_sub_blast.stderr)
+    );
+
+    // 4. Symlink pointing to an external sibling checkout must NOT escape base_root or write cache there!
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&sibling, parent.join("linked")).unwrap();
+        let sym_res = resolve_target_root(&parent, &["linked".to_string()], None).unwrap();
+        assert_eq!(
+            sym_res.root,
+            parent.canonicalize().unwrap(),
+            "symlink to external checkout must not re-root outside base_root"
+        );
+        let sym_cmd = Command::new(bin)
+            .current_dir(&parent)
+            .args(["dead", "--path", "linked", "--format", "json"])
+            .output()
+            .unwrap();
+        assert!(sym_cmd.status.success());
+        assert!(
+            !sibling.join(".kagami").exists(),
+            "external symlinked checkout must not receive .kagami/ cache writes"
+        );
+    }
+
+    // 5. SCIP overlay isolation: parent SCIP index must NOT leak Exact edges onto same-path worktree files,
+    //    while a worktree-rooted SCIP index DOES apply Exact edges!
+    let canon_parent = parent.canonicalize().unwrap();
+    let canon_wt1 = wt1.canonicalize().unwrap();
+
+    let make_scip = |proj_root: &Path| {
+        serde_json::json!({
+            "metadata": {
+                "project_root": format!("file://{}", proj_root.display())
+            },
+            "documents": [
+                {
+                    "relative_path": "src/main.rs",
+                    "occurrences": [
+                        { "range": [1, 3, 7], "symbol": "scip rust main().", "symbol_roles": 1 },
+                        { "range": [2, 9, 15], "symbol": "scip rust helper().", "symbol_roles": 0 }
+                    ]
+                },
+                {
+                    "relative_path": "src/lib.rs",
+                    "occurrences": [
+                        { "range": [0, 7, 13], "symbol": "scip rust helper().", "symbol_roles": 1 }
+                    ]
+                }
+            ]
+        })
+    };
+
+    let parent_scip = dir.path().join("parent.scip.json");
+    fs::write(
+        &parent_scip,
+        serde_json::to_string(&make_scip(&canon_parent)).unwrap(),
+    )
+    .unwrap();
+    let wt_scip = dir.path().join("wt1.scip.json");
+    fs::write(
+        &wt_scip,
+        serde_json::to_string(&make_scip(&canon_wt1)).unwrap(),
+    )
+    .unwrap();
+
+    // Parent SCIP passed while querying worktree pr-1 -> must NOT attach parent's `main -> helper` Exact caller!
+    let blast_parent_scip = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "--scip",
+            parent_scip.to_str().unwrap(),
+            "blast-radius",
+            ".worktrees/pr-1/src/lib.rs",
+            "helper",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        blast_parent_scip.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&blast_parent_scip.stderr)
+    );
+    let blast_parent_json: serde_json::Value =
+        serde_json::from_slice(&blast_parent_scip.stdout).unwrap();
+    assert!(
+        !blast_parent_json["impacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["symbol"].as_str() == Some("main")),
+        "parent SCIP index must not leak Exact edges into re-rooted worktree: {}",
+        blast_parent_json
+    );
+
+    // Worktree-rooted SCIP passed while querying worktree pr-1 -> DOES attach `main -> helper` Exact caller!
+    let blast_wt_scip = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "--scip",
+            wt_scip.to_str().unwrap(),
+            "blast-radius",
+            ".worktrees/pr-1/src/lib.rs",
+            "helper",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        blast_wt_scip.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&blast_wt_scip.stderr)
+    );
+    let blast_wt_json: serde_json::Value = serde_json::from_slice(&blast_wt_scip.stdout).unwrap();
+    assert!(
+        blast_wt_json["impacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| {
+                i["symbol"].as_str() == Some("main") && i["confidence"].as_str() == Some("exact")
+            }),
+        "worktree-rooted SCIP index must apply Exact edges to re-rooted worktree: {}",
+        blast_wt_json
+    );
+}

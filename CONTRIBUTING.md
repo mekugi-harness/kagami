@@ -5,6 +5,7 @@ Thank you for your interest in contributing to `kagami`.
 ## Prerequisites
 
 - **Rust (stable toolchain)** — `kagami` uses Rust edition 2024 (`rustup toolchain install stable`).
+- **`git`** — required on `PATH` for running integration tests that exercise worktree and submodule fixtures.
 - **`just`** — optional task runner for local workflows (`just --list`).
 
 ## Development Workflow

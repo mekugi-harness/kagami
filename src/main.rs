@@ -1,6 +1,6 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
-use kagami::config::{load_allowlist, resolve_path_filters, resolve_target_root, KagamiConfig};
+use kagami::config::{KagamiConfig, load_allowlist, resolve_path_filters, resolve_target_root};
 use kagami::graph::blast::{analyze_blast_radius, BlastOptions, Direction};
 use kagami::graph::dead::{
     analyze_dead, analyze_dead_snapshot, DeadKinds, DeadOptions, DeadScope,
