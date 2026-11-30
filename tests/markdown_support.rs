@@ -1457,9 +1457,24 @@ pub fn wasm_tested_api() -> i32 {
     4
 }
 
+pub fn cfg_attr_tested_api() -> i32 {
+    5
+}
+
 #[cfg(test)]
 fn unused_cfg_test_fn() -> i32 {
     gated_only_api()
+}
+
+#[wasm_bindgen_test]
+fn top_level_wasm_test() {
+    assert_eq!(wasm_tested_api(), 4);
+}
+
+#[cfg(test)]
+#[cfg_attr(feature = "slow-tests", test)]
+fn slow_cfg_attr_test() {
+    assert_eq!(cfg_attr_tested_api(), 5);
 }
 
 #[cfg(test)]
@@ -1478,18 +1493,13 @@ mod tests {
     fn real_test() {
         assert_eq!(helper_used_by_test(), 1);
     }
-
-    #[wasm_bindgen_test]
-    fn wasm_test() {
-        assert_eq!(wasm_tested_api(), 4);
-    }
 }
 "#,
     );
     write_file(
         root,
         "README.md",
-        "# Home\n\nMentions `exercised_via_helper`, `only_in_unused_test_helper`, `gated_only_api`, and `wasm_tested_api`.\n",
+        "# Home\n\nMentions `exercised_via_helper`, `only_in_unused_test_helper`, `gated_only_api`, `wasm_tested_api`, and `cfg_attr_tested_api`.\n",
     );
 
     let cfg = KagamiConfig::default();
@@ -1547,6 +1557,13 @@ mod tests {
                 .iter()
                 .any(|(s, r)| s.contains("wasm_tested_api") && *r == "stale_ref"),
             "#[wasm_bindgen_test] must suppress stale_ref: {:?}",
+            syms
+        );
+        assert!(
+            !syms
+                .iter()
+                .any(|(s, r)| s.contains("cfg_attr_tested_api") && *r == "stale_ref"),
+            "#[cfg_attr(..., test)] must suppress stale_ref: {:?}",
             syms
         );
     }

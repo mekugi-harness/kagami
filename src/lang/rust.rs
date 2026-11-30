@@ -198,11 +198,54 @@ fn attr_path(attr: &str) -> &str {
 fn attr_is_runnable_test(attr: &str) -> bool {
     let path = attr_path(attr);
     let last = path.rsplit("::").next().unwrap_or(path);
-    matches!(
+    if matches!(
         last,
         "test" | "bench" | "rstest" | "test_case" | "traced_test" | "wasm_bindgen_test"
     ) || path == "criterion"
         || path.starts_with("criterion::")
+    {
+        return true;
+    }
+    if (path == "cfg_attr" || path.ends_with("::cfg_attr"))
+        && let Some(idx) = attr.find("cfg_attr(")
+        && let Some(inner) = extract_balanced_parens(&attr[idx + 9..])
+    {
+        let mut depth = 0usize;
+        let mut first_comma = None;
+        for (i, ch) in inner.char_indices() {
+            match ch {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    first_comma = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if let Some(comma) = first_comma {
+            let rest = &inner[comma + 1..];
+            let mut start = 0usize;
+            let mut d = 0usize;
+            for (i, ch) in rest.char_indices() {
+                match ch {
+                    '(' | '[' | '{' => d += 1,
+                    ')' | ']' | '}' => d = d.saturating_sub(1),
+                    ',' if d == 0 => {
+                        if attr_is_runnable_test(&format!("#[{}]", rest[start..i].trim())) {
+                            return true;
+                        }
+                        start = i + 1;
+                    }
+                    _ => {}
+                }
+            }
+            if attr_is_runnable_test(&format!("#[{}]", rest[start..].trim())) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn attr_is_test(attr: &str) -> bool {
