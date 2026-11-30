@@ -1,0 +1,1069 @@
+use crate::graph::bridges::is_virtual_kind;
+use crate::model::{
+    Confidence, Edge, EdgeKind, FileDocRef, FileExtract, Language, RawDocRef, Symbol, SymbolKind,
+    UnresolvedDocLink,
+};
+use globset::GlobSet;
+use rustc_hash::FxHashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+const ROOT_DOC_NAMES: &[&str] = &[
+    "readme.md",
+    "contributing.md",
+    "changelog.md",
+    "security.md",
+    "code_of_conduct.md",
+    "license.md",
+    "agents.md",
+    "claude.md",
+];
+
+/// Mark live Markdown document roots (is_entrypoint = true) according to ADR-0004 §3.B,
+/// returning any package-marker paths checked on disk so cache validation can track them.
+pub fn mark_markdown_roots(
+    root: Option<&Path>,
+    symbols: &mut HashMap<String, Symbol>,
+    extra_roots: Option<&GlobSet>,
+) -> Vec<(String, bool)> {
+    let mut watched: Vec<(String, bool)> = Vec::new();
+    let mut seen_watched: HashSet<String> = HashSet::new();
+    for sym in symbols.values_mut() {
+        if sym.lang != Language::Markdown || sym.kind != SymbolKind::Document {
+            continue;
+        }
+        if is_markdown_root(
+            &sym.file,
+            root,
+            extra_roots,
+            &mut watched,
+            &mut seen_watched,
+        ) {
+            sym.is_entrypoint = true;
+        }
+    }
+    watched
+}
+
+fn is_markdown_root(
+    rel_path: &str,
+    root: Option<&Path>,
+    extra_roots: Option<&GlobSet>,
+    watched: &mut Vec<(String, bool)>,
+    seen_watched: &mut HashSet<String>,
+) -> bool {
+    if let Some(gs) = extra_roots
+        && gs.is_match(rel_path)
+    {
+        return true;
+    }
+    let lower = rel_path.to_ascii_lowercase();
+    // 1. Repository root files
+    if !rel_path.contains('/') && ROOT_DOC_NAMES.contains(&lower.as_str()) {
+        return true;
+    }
+    // 2. .github/**/*.md
+    if lower.starts_with(".github/") && (lower.ends_with(".md") || lower.ends_with(".markdown")) {
+        return true;
+    }
+    // 3. **/SKILL.md
+    let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    if file_name.eq_ignore_ascii_case("SKILL.md") {
+        return true;
+    }
+    // 4. docs/README.md, docs/index.md
+    if matches!(lower.as_str(), "docs/readme.md" | "docs/index.md") {
+        return true;
+    }
+    // 5. Package-root README.md (alongside Cargo.toml, go.mod, or package.json)
+    if file_name.eq_ignore_ascii_case("README.md")
+        && let Some((dir, _)) = rel_path.rsplit_once('/')
+        && let Some(repo_root) = root
+    {
+        let mut found = false;
+        for marker in ["Cargo.toml", "go.mod", "package.json"] {
+            let rel_marker = format!("{}/{}", dir, marker);
+            let exists = repo_root.join(&rel_marker).exists();
+            if seen_watched.insert(rel_marker.clone()) {
+                watched.push((rel_marker, exists));
+            }
+            if exists {
+                found = true;
+            }
+        }
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+pub struct MarkdownResolutionResult {
+    pub unresolved_doc_links: Vec<UnresolvedDocLink>,
+    pub file_doc_refs: Vec<FileDocRef>,
+    pub watched_paths: Vec<(String, bool)>,
+}
+
+/// Resolve Markdown forward links (Tiers 1, 2, 3, 5) and Code -> Markdown reverse imports.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_markdown_graph(
+    root: Option<&Path>,
+    extracts: &[FileExtract],
+    known_files: &HashSet<&str>,
+    symbols: &HashMap<String, Symbol>,
+    by_file_name: &HashMap<(&str, &str), String>,
+    by_lang_name: &HashMap<(Language, &str), Vec<String>>,
+    by_lang_qname: &HashMap<(Language, &str), Vec<String>>,
+    edges: &mut Vec<Edge>,
+    seen: &mut FxHashSet<(String, String, EdgeKind)>,
+) -> MarkdownResolutionResult {
+    let mut doc_by_file: HashMap<&str, &str> = HashMap::new();
+    let mut section_by_file_slug: HashMap<(&str, String), &str> = HashMap::new();
+    let mut file_lang: HashMap<&str, Language> = HashMap::with_capacity(extracts.len());
+    let mut file_line_counts: HashMap<&str, usize> = HashMap::with_capacity(extracts.len());
+    let mut symbols_by_file: HashMap<&str, Vec<&Symbol>> = HashMap::new();
+    let mut basename_to_files: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut global_code_by_name: HashMap<&str, Vec<&Symbol>> = HashMap::new();
+    let mut global_code_by_qname: HashMap<&str, Vec<&Symbol>> = HashMap::new();
+
+    for ext in extracts {
+        file_lang.insert(ext.file.as_str(), ext.lang);
+        file_line_counts.insert(ext.file.as_str(), ext.total_lines.max(1));
+        let base = ext.file.rsplit('/').next().unwrap_or(ext.file.as_str());
+        basename_to_files
+            .entry(base)
+            .or_default()
+            .push(ext.file.as_str());
+    }
+
+    for sym in symbols.values() {
+        if sym.lang == Language::Markdown {
+            match sym.kind {
+                SymbolKind::Document => {
+                    doc_by_file.insert(sym.file.as_str(), sym.id.as_str());
+                }
+                SymbolKind::Section => {
+                    section_by_file_slug.insert(
+                        (sym.file.as_str(), sym.name.to_ascii_lowercase()),
+                        sym.id.as_str(),
+                    );
+                }
+                _ => {}
+            }
+        } else if !is_virtual_kind(sym.kind) {
+            symbols_by_file
+                .entry(sym.file.as_str())
+                .or_default()
+                .push(sym);
+            global_code_by_name
+                .entry(sym.name.as_str())
+                .or_default()
+                .push(sym);
+            global_code_by_qname
+                .entry(sym.qualified_name.as_str())
+                .or_default()
+                .push(sym);
+        }
+    }
+
+    let mut unresolved_doc_links: Vec<UnresolvedDocLink> = Vec::new();
+    let mut seen_unresolved: HashSet<(String, usize, String, String)> = HashSet::new();
+    let mut file_doc_refs: Vec<FileDocRef> = Vec::new();
+    let mut seen_file_refs: HashSet<(String, String)> = HashSet::new();
+    let mut watched_paths: Vec<(String, bool)> = Vec::new();
+    let mut seen_watched: HashSet<String> = HashSet::new();
+
+    let mut push_edge = |from: String,
+                         to: String,
+                         kind: EdgeKind,
+                         confidence: Confidence,
+                         file: &str,
+                         line: usize,
+                         cross_lang: bool| {
+        if from == to {
+            return;
+        }
+        if seen.insert((from.clone(), to.clone(), kind)) {
+            edges.push(Edge {
+                from,
+                to,
+                kind,
+                confidence,
+                file: file.to_string(),
+                line,
+                cross_lang,
+                via_bridge: None,
+            });
+        }
+    };
+
+    let mut push_file_ref = |from: &str, target_file: &str, line: usize, confidence: Confidence| {
+        if let Some(&tlang) = file_lang.get(target_file)
+            && seen_file_refs.insert((from.to_string(), target_file.to_string()))
+        {
+            file_doc_refs.push(FileDocRef {
+                from_symbol_id: from.to_string(),
+                target_file: target_file.to_string(),
+                target_lang: tlang,
+                line,
+                confidence,
+            });
+        }
+    };
+
+    let mut push_unresolved = |from: &str,
+                               file: &str,
+                               line: usize,
+                               target: String,
+                               reason: &str,
+                               confidence: Confidence| {
+        let key = (file.to_string(), line, target.clone(), reason.to_string());
+        if seen_unresolved.insert(key) {
+            unresolved_doc_links.push(UnresolvedDocLink {
+                from_symbol_id: from.to_string(),
+                file: file.to_string(),
+                line,
+                target,
+                reason: reason.to_string(),
+                confidence,
+            });
+        }
+    };
+
+    // 1. Forward linking for every Markdown file
+    for ext in extracts {
+        if ext.lang != Language::Markdown {
+            continue;
+        }
+        let mut section_files: HashMap<&str, HashSet<String>> = HashMap::new();
+        let mut doc_files: HashSet<String> = HashSet::new();
+
+        // Pass 1: Tier 1 ExplicitLink
+        for r in &ext.doc_refs {
+            let RawDocRef::ExplicitLink {
+                from_symbol_id,
+                target_path,
+                fragment,
+                line,
+            } = r
+            else {
+                continue;
+            };
+            let resolved_file = if target_path.is_empty() {
+                ext.file.clone()
+            } else {
+                resolve_lexical_path(&ext.file, target_path)
+            };
+            let display_target = match fragment {
+                Some(f) => format!("{}#{}", target_path, f),
+                None => target_path.clone(),
+            };
+
+            if let Some(&doc_id) = doc_by_file.get(resolved_file.as_str()) {
+                if let Some(frag) = fragment {
+                    let slug = frag.trim().to_ascii_lowercase();
+                    if let Some(&sec_id) = section_by_file_slug.get(&(resolved_file.as_str(), slug))
+                    {
+                        push_edge(
+                            from_symbol_id.clone(),
+                            sec_id.to_string(),
+                            EdgeKind::DocLink,
+                            Confidence::Exact,
+                            &ext.file,
+                            *line,
+                            false,
+                        );
+                    } else {
+                        push_unresolved(
+                            from_symbol_id,
+                            &ext.file,
+                            *line,
+                            display_target,
+                            "broken_anchor",
+                            Confidence::Exact,
+                        );
+                    }
+                } else {
+                    push_edge(
+                        from_symbol_id.clone(),
+                        doc_id.to_string(),
+                        EdgeKind::DocLink,
+                        Confidence::Exact,
+                        &ext.file,
+                        *line,
+                        false,
+                    );
+                }
+            } else if known_files.contains(resolved_file.as_str()) {
+                section_files
+                    .entry(from_symbol_id.as_str())
+                    .or_default()
+                    .insert(resolved_file.clone());
+                doc_files.insert(resolved_file.clone());
+                if let Some(frag) = fragment
+                    && let Some((start_l, end_l)) = parse_line_fragment(frag)
+                {
+                    let max_lines = file_line_counts
+                        .get(resolved_file.as_str())
+                        .copied()
+                        .unwrap_or(1);
+                    if start_l == 0 || start_l > max_lines || end_l > max_lines {
+                        push_unresolved(
+                            from_symbol_id,
+                            &ext.file,
+                            *line,
+                            display_target,
+                            "broken_anchor",
+                            Confidence::Exact,
+                        );
+                    } else if let Some(sym) =
+                        find_innermost_symbol(&symbols_by_file, &resolved_file, start_l)
+                    {
+                        push_edge(
+                            from_symbol_id.clone(),
+                            sym.id.clone(),
+                            EdgeKind::DocRef,
+                            Confidence::Exact,
+                            &ext.file,
+                            *line,
+                            true,
+                        );
+                    } else {
+                        push_file_ref(from_symbol_id, &resolved_file, *line, Confidence::Exact);
+                    }
+                } else {
+                    push_file_ref(from_symbol_id, &resolved_file, *line, Confidence::Exact);
+                }
+            } else {
+                let exists_on_disk = if let Some(r) = root {
+                    let ex = r.join(&resolved_file).exists();
+                    if seen_watched.insert(resolved_file.clone()) {
+                        watched_paths.push((resolved_file.clone(), ex));
+                    }
+                    ex
+                } else {
+                    false
+                };
+                if !exists_on_disk {
+                    push_unresolved(
+                        from_symbol_id,
+                        &ext.file,
+                        *line,
+                        display_target,
+                        "broken_link",
+                        Confidence::Exact,
+                    );
+                }
+            }
+        }
+
+        // Pass 2: Tier 2 Frontmatter & HTML Directives
+        for r in &ext.doc_refs {
+            let RawDocRef::FrontmatterOrDirective {
+                from_symbol_id,
+                raw_target,
+                line,
+            } = r
+            else {
+                continue;
+            };
+            if let Some((p, slug)) = raw_target.split_once('#') {
+                let resolved = if p.is_empty() {
+                    ext.file.clone()
+                } else {
+                    resolve_doc_or_repo_path(&ext.file, p, known_files)
+                };
+                if doc_by_file.contains_key(resolved.as_str()) {
+                    if let Some(&sec_id) = section_by_file_slug
+                        .get(&(resolved.as_str(), slug.trim().to_ascii_lowercase()))
+                    {
+                        push_edge(
+                            from_symbol_id.clone(),
+                            sec_id.to_string(),
+                            EdgeKind::DocLink,
+                            Confidence::Exact,
+                            &ext.file,
+                            *line,
+                            false,
+                        );
+                    } else {
+                        push_unresolved(
+                            from_symbol_id,
+                            &ext.file,
+                            *line,
+                            raw_target.clone(),
+                            "broken_anchor",
+                            Confidence::Exact,
+                        );
+                    }
+                } else {
+                    push_unresolved(
+                        from_symbol_id,
+                        &ext.file,
+                        *line,
+                        raw_target.clone(),
+                        "broken_link",
+                        Confidence::Exact,
+                    );
+                }
+                continue;
+            }
+            if let Some((lhs, rhs)) = raw_target.split_once("::")
+                && (lhs.contains('/') || lhs.contains('.'))
+            {
+                let resolved = resolve_doc_or_repo_path(&ext.file, lhs, known_files);
+                if known_files.contains(resolved.as_str()) {
+                    section_files
+                        .entry(from_symbol_id.as_str())
+                        .or_default()
+                        .insert(resolved.clone());
+                    doc_files.insert(resolved.clone());
+                    if let Some(sym_id) = by_file_name.get(&(resolved.as_str(), rhs)) {
+                        push_edge(
+                            from_symbol_id.clone(),
+                            sym_id.clone(),
+                            EdgeKind::DocRef,
+                            Confidence::Exact,
+                            &ext.file,
+                            *line,
+                            true,
+                        );
+                    } else {
+                        push_unresolved(
+                            from_symbol_id,
+                            &ext.file,
+                            *line,
+                            raw_target.clone(),
+                            "broken_anchor",
+                            Confidence::Exact,
+                        );
+                    }
+                } else {
+                    push_unresolved(
+                        from_symbol_id,
+                        &ext.file,
+                        *line,
+                        raw_target.clone(),
+                        "broken_link",
+                        Confidence::Exact,
+                    );
+                }
+                continue;
+            }
+            let resolved = resolve_doc_or_repo_path(&ext.file, raw_target, known_files);
+            if let Some(&doc_id) = doc_by_file.get(resolved.as_str()) {
+                push_edge(
+                    from_symbol_id.clone(),
+                    doc_id.to_string(),
+                    EdgeKind::DocLink,
+                    Confidence::Exact,
+                    &ext.file,
+                    *line,
+                    false,
+                );
+                continue;
+            }
+            if known_files.contains(resolved.as_str()) {
+                section_files
+                    .entry(from_symbol_id.as_str())
+                    .or_default()
+                    .insert(resolved.clone());
+                doc_files.insert(resolved.clone());
+                push_file_ref(from_symbol_id, &resolved, *line, Confidence::Exact);
+                continue;
+            }
+            if let Some(cands) = global_code_by_qname.get(raw_target.as_str())
+                && cands.len() == 1
+            {
+                push_edge(
+                    from_symbol_id.clone(),
+                    cands[0].id.clone(),
+                    EdgeKind::DocRef,
+                    Confidence::Exact,
+                    &ext.file,
+                    *line,
+                    true,
+                );
+                continue;
+            }
+            if let Some(cands) = global_code_by_name.get(raw_target.as_str())
+                && cands.len() == 1
+            {
+                push_edge(
+                    from_symbol_id.clone(),
+                    cands[0].id.clone(),
+                    EdgeKind::DocRef,
+                    Confidence::Exact,
+                    &ext.file,
+                    *line,
+                    true,
+                );
+                continue;
+            }
+            let exists_on_disk = if let Some(r) = root {
+                let ex = r.join(&resolved).exists();
+                if seen_watched.insert(resolved.clone()) {
+                    watched_paths.push((resolved.clone(), ex));
+                }
+                ex
+            } else {
+                false
+            };
+            if !exists_on_disk {
+                push_unresolved(
+                    from_symbol_id,
+                    &ext.file,
+                    *line,
+                    raw_target.clone(),
+                    "broken_link",
+                    Confidence::Exact,
+                );
+            }
+        }
+
+        // Pass 3: Tier 3 Inline Backtick Code Spans
+        for r in &ext.doc_refs {
+            let RawDocRef::InlineCode {
+                from_symbol_id,
+                text,
+                line,
+            } = r
+            else {
+                continue;
+            };
+            let trimmed = text.trim();
+            if trimmed.contains(' ') {
+                continue;
+            }
+
+            // 3a. Path / path:line / path::Symbol
+            if let Some((lhs, rhs)) = trimmed.split_once("::")
+                && (lhs.contains('/') || lhs.contains('.'))
+                && let Some(resolved) =
+                    match_repo_file(&ext.file, lhs, known_files, &basename_to_files)
+            {
+                section_files
+                    .entry(from_symbol_id.as_str())
+                    .or_default()
+                    .insert(resolved.clone());
+                doc_files.insert(resolved.clone());
+                let sym_name = rhs.strip_suffix("()").unwrap_or(rhs);
+                if let Some(sym_id) = by_file_name.get(&(resolved.as_str(), sym_name)) {
+                    let conf = if known_files.contains(lhs.trim_start_matches("./")) {
+                        Confidence::Exact
+                    } else {
+                        Confidence::Resolved
+                    };
+                    push_edge(
+                        from_symbol_id.clone(),
+                        sym_id.clone(),
+                        EdgeKind::DocRef,
+                        conf,
+                        &ext.file,
+                        *line,
+                        true,
+                    );
+                }
+                continue;
+            }
+            if let Some((lhs, line_str)) = trimmed.rsplit_once(':')
+                && !lhs.ends_with(':')
+                && let Ok(target_line) = line_str.parse::<usize>()
+                && (lhs.contains('/') || lhs.contains('.'))
+                && let Some(resolved) =
+                    match_repo_file(&ext.file, lhs, known_files, &basename_to_files)
+            {
+                section_files
+                    .entry(from_symbol_id.as_str())
+                    .or_default()
+                    .insert(resolved.clone());
+                doc_files.insert(resolved.clone());
+                if let Some(sym) = find_innermost_symbol(&symbols_by_file, &resolved, target_line) {
+                    let conf = if known_files.contains(lhs.trim_start_matches("./")) {
+                        Confidence::Exact
+                    } else {
+                        Confidence::Resolved
+                    };
+                    push_edge(
+                        from_symbol_id.clone(),
+                        sym.id.clone(),
+                        EdgeKind::DocRef,
+                        conf,
+                        &ext.file,
+                        *line,
+                        true,
+                    );
+                } else {
+                    push_file_ref(from_symbol_id, &resolved, *line, Confidence::Resolved);
+                }
+                continue;
+            }
+            if (trimmed.contains('/') || trimmed.contains('.'))
+                && let Some(resolved) =
+                    match_repo_file(&ext.file, trimmed, known_files, &basename_to_files)
+            {
+                if let Some(&doc_id) = doc_by_file.get(resolved.as_str()) {
+                    push_edge(
+                        from_symbol_id.clone(),
+                        doc_id.to_string(),
+                        EdgeKind::DocLink,
+                        Confidence::Resolved,
+                        &ext.file,
+                        *line,
+                        false,
+                    );
+                } else {
+                    section_files
+                        .entry(from_symbol_id.as_str())
+                        .or_default()
+                        .insert(resolved.clone());
+                    doc_files.insert(resolved.clone());
+                    push_file_ref(from_symbol_id, &resolved, *line, Confidence::Resolved);
+                }
+                continue;
+            }
+
+            // 3b. Qualified symbol (Type::method, Type.Method, pkg.Func)
+            let stripped = trimmed.strip_suffix("()").unwrap_or(trimmed);
+            if stripped.contains("::") || stripped.contains('.') {
+                let mut cands: Vec<&Symbol> = Vec::new();
+                if let Some(v) = global_code_by_qname.get(stripped) {
+                    cands.extend(v.iter().copied());
+                }
+                if cands.is_empty() && stripped.contains("::") {
+                    let dotted = stripped.replace("::", ".");
+                    if let Some(v) = global_code_by_qname.get(dotted.as_str()) {
+                        cands.extend(v.iter().copied());
+                    }
+                }
+                if cands.is_empty() && stripped.contains('.') {
+                    let coloned = stripped.replace('.', "::");
+                    if let Some(v) = global_code_by_qname.get(coloned.as_str()) {
+                        cands.extend(v.iter().copied());
+                    }
+                }
+                if let Some(target) = narrow_unique_candidate(
+                    &cands,
+                    section_files.get(from_symbol_id.as_str()),
+                    &doc_files,
+                ) {
+                    push_edge(
+                        from_symbol_id.clone(),
+                        target.id.clone(),
+                        EdgeKind::DocRef,
+                        Confidence::Resolved,
+                        &ext.file,
+                        *line,
+                        true,
+                    );
+                }
+                continue;
+            }
+
+            // 3c. Code-shaped bare identifier
+            let has_parens = trimmed.ends_with("()");
+            if !passes_code_shaped_gate(stripped, has_parens) {
+                continue;
+            }
+            if let Some(cands) = global_code_by_name.get(stripped) {
+                if let Some(sec_set) = section_files.get(from_symbol_id.as_str()) {
+                    let scoped: Vec<&Symbol> = cands
+                        .iter()
+                        .copied()
+                        .filter(|s| sec_set.contains(&s.file))
+                        .collect();
+                    if scoped.len() == 1 {
+                        push_edge(
+                            from_symbol_id.clone(),
+                            scoped[0].id.clone(),
+                            EdgeKind::DocRef,
+                            Confidence::Resolved,
+                            &ext.file,
+                            *line,
+                            true,
+                        );
+                        continue;
+                    } else if scoped.len() > 1 {
+                        continue;
+                    }
+                }
+                if !doc_files.is_empty() {
+                    let scoped: Vec<&Symbol> = cands
+                        .iter()
+                        .copied()
+                        .filter(|s| doc_files.contains(&s.file))
+                        .collect();
+                    if scoped.len() == 1 {
+                        push_edge(
+                            from_symbol_id.clone(),
+                            scoped[0].id.clone(),
+                            EdgeKind::DocRef,
+                            Confidence::Resolved,
+                            &ext.file,
+                            *line,
+                            true,
+                        );
+                        continue;
+                    } else if scoped.len() > 1 {
+                        continue;
+                    }
+                }
+                if cands.len() == 1 {
+                    push_edge(
+                        from_symbol_id.clone(),
+                        cands[0].id.clone(),
+                        EdgeKind::DocRef,
+                        Confidence::Heuristic,
+                        &ext.file,
+                        *line,
+                        true,
+                    );
+                }
+            }
+        }
+
+        // Pass 4: Tier 5 Fenced code block refs (reference-only mode)
+        for r in &ext.doc_refs {
+            let RawDocRef::FenceRef {
+                from_symbol_id,
+                lang,
+                target_name,
+                qualifier,
+                line,
+            } = r
+            else {
+                continue;
+            };
+            if let Some(q) = qualifier {
+                // For TS/JS fenced imports, qualifier may be a module path (e.g. "./engine" or "../api/client").
+                if matches!(*lang, Language::TypeScript | Language::JavaScript)
+                    && (q.starts_with('.') || q.starts_with('/') || q.contains('/'))
+                    && let Some(sym_id) = resolve_fence_import_target(
+                        &ext.file,
+                        q,
+                        target_name,
+                        known_files,
+                        by_file_name,
+                    )
+                {
+                    push_edge(
+                        from_symbol_id.clone(),
+                        sym_id,
+                        EdgeKind::DocRef,
+                        Confidence::Resolved,
+                        &ext.file,
+                        *line,
+                        true,
+                    );
+                    continue;
+                }
+                let sep = if *lang == Language::Rust { "::" } else { "." };
+                let qname = format!("{}{}{}", q, sep, target_name);
+                if let Some(ids) = by_lang_qname.get(&(*lang, qname.as_str())) {
+                    let cands: Vec<&Symbol> = ids.iter().filter_map(|id| symbols.get(id)).collect();
+                    if let Some(target) = narrow_unique_candidate(
+                        &cands,
+                        section_files.get(from_symbol_id.as_str()),
+                        &doc_files,
+                    ) {
+                        push_edge(
+                            from_symbol_id.clone(),
+                            target.id.clone(),
+                            EdgeKind::DocRef,
+                            Confidence::Resolved,
+                            &ext.file,
+                            *line,
+                            true,
+                        );
+                    }
+                }
+            } else if let Some(ids) = by_lang_name.get(&(*lang, target_name.as_str())) {
+                let cands: Vec<&Symbol> = ids.iter().filter_map(|id| symbols.get(id)).collect();
+                if cands.len() == 1 {
+                    push_edge(
+                        from_symbol_id.clone(),
+                        cands[0].id.clone(),
+                        EdgeKind::DocRef,
+                        Confidence::Heuristic,
+                        &ext.file,
+                        *line,
+                        true,
+                    );
+                } else if let Some(target) = narrow_unique_candidate(
+                    &cands,
+                    section_files.get(from_symbol_id.as_str()),
+                    &doc_files,
+                ) {
+                    push_edge(
+                        from_symbol_id.clone(),
+                        target.id.clone(),
+                        EdgeKind::DocRef,
+                        Confidence::Resolved,
+                        &ext.file,
+                        *line,
+                        true,
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Reverse linking: Code -> Markdown Imports
+    for ext in extracts {
+        if ext.lang == Language::Markdown || ext.md_imports.is_empty() {
+            continue;
+        }
+        let fallback_owner = ext
+            .symbols
+            .iter()
+            .find(|s| s.is_entrypoint)
+            .or_else(|| ext.symbols.first())
+            .map(|s| s.id.clone());
+        for imp in &ext.md_imports {
+            let resolved = resolve_doc_or_repo_path(&ext.file, &imp.raw_path, known_files);
+            let Some(&doc_id) = doc_by_file.get(resolved.as_str()) else {
+                continue;
+            };
+            let from_id = imp
+                .from_symbol_id
+                .as_ref()
+                .filter(|id| symbols.contains_key(id.as_str()))
+                .cloned()
+                .or_else(|| fallback_owner.clone());
+            let Some(from_id) = from_id else {
+                continue;
+            };
+            push_edge(
+                from_id,
+                doc_id.to_string(),
+                EdgeKind::Imports,
+                imp.confidence,
+                &ext.file,
+                imp.line,
+                true,
+            );
+        }
+    }
+
+    MarkdownResolutionResult {
+        unresolved_doc_links,
+        file_doc_refs,
+        watched_paths,
+    }
+}
+
+fn resolve_fence_import_target(
+    current_file: &str,
+    import_spec: &str,
+    target_name: &str,
+    known_files: &HashSet<&str>,
+    by_file_name: &HashMap<(&str, &str), String>,
+) -> Option<String> {
+    // collect_ts_imports already normalizes relative imports to repo-relative paths;
+    // resolve the module file first (preserving explicit extensions before TS fallback),
+    // never rebasing an already-normalized repo path onto current_file's directory.
+    let clean = import_spec.split(['?', '#']).next().unwrap_or(import_spec);
+    let is_relative = clean.starts_with("./") || clean.starts_with("../");
+    let normalized = if is_relative {
+        resolve_lexical_path(current_file, clean)
+    } else {
+        clean.trim_start_matches('/').to_string()
+    };
+
+    if let Some(mod_file) = resolve_ts_fence_module_file(&normalized, known_files) {
+        return by_file_name.get(&(mod_file.as_str(), target_name)).cloned();
+    }
+    None
+}
+
+fn resolve_ts_fence_module_file(base: &str, known_files: &HashSet<&str>) -> Option<String> {
+    if known_files.contains(base) {
+        return Some(base.to_string());
+    }
+    for ext in [
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        "/index.ts",
+        "/index.tsx",
+        "/index.js",
+        "/index.jsx",
+    ] {
+        let cand = format!("{}{}", base, ext);
+        if known_files.contains(cand.as_str()) {
+            return Some(cand);
+        }
+    }
+    // Only substitute .js/.mjs/.cjs -> .ts/.tsx when the explicit JS file is absent
+    for js_ext in [".js", ".mjs", ".cjs"] {
+        if let Some(stem) = base.strip_suffix(js_ext) {
+            for ts_ext in [".ts", ".tsx", ".mts", ".cts"] {
+                let cand = format!("{}{}", stem, ts_ext);
+                if known_files.contains(cand.as_str()) {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn narrow_unique_candidate<'a>(
+    cands: &[&'a Symbol],
+    sec_files: Option<&HashSet<String>>,
+    doc_files: &HashSet<String>,
+) -> Option<&'a Symbol> {
+    if cands.len() == 1 {
+        return Some(cands[0]);
+    }
+    if cands.is_empty() {
+        return None;
+    }
+    if let Some(sec_set) = sec_files {
+        let scoped: Vec<&Symbol> = cands
+            .iter()
+            .copied()
+            .filter(|s| sec_set.contains(&s.file))
+            .collect();
+        if scoped.len() == 1 {
+            return Some(scoped[0]);
+        }
+    }
+    if !doc_files.is_empty() {
+        let scoped: Vec<&Symbol> = cands
+            .iter()
+            .copied()
+            .filter(|s| doc_files.contains(&s.file))
+            .collect();
+        if scoped.len() == 1 {
+            return Some(scoped[0]);
+        }
+    }
+    None
+}
+
+fn passes_code_shaped_gate(ident: &str, has_parens: bool) -> bool {
+    if ident.len() < 2 {
+        return false;
+    }
+    let mut chars = ident.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return false;
+    }
+    if has_parens {
+        return true;
+    }
+    if ident.contains('_') {
+        return true;
+    }
+    let has_upper = ident.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = ident.bytes().any(|b| b.is_ascii_lowercase());
+    has_upper && has_lower
+}
+
+fn parse_line_fragment(frag: &str) -> Option<(usize, usize)> {
+    let rest = frag.strip_prefix('L')?;
+    if let Some((a, b)) = rest.split_once("-L") {
+        let start = a.parse::<usize>().ok()?;
+        let end = b.parse::<usize>().ok()?;
+        Some((start, end.max(start)))
+    } else {
+        let line = rest.parse::<usize>().ok()?;
+        Some((line, line))
+    }
+}
+
+fn find_innermost_symbol<'a>(
+    symbols_by_file: &HashMap<&str, Vec<&'a Symbol>>,
+    file: &str,
+    line: usize,
+) -> Option<&'a Symbol> {
+    let syms = symbols_by_file.get(file)?;
+    syms.iter()
+        .copied()
+        .filter(|s| s.span.start_line <= line && line <= s.span.end_line)
+        .min_by_key(|s| s.span.end_line.saturating_sub(s.span.start_line))
+}
+
+fn match_repo_file(
+    current_file: &str,
+    raw: &str,
+    known_files: &HashSet<&str>,
+    basename_to_files: &HashMap<&str, Vec<&str>>,
+) -> Option<String> {
+    let clean = raw.trim_start_matches("./").replace('\\', "/");
+    if known_files.contains(clean.as_str()) {
+        return Some(clean);
+    }
+    let lexical = resolve_lexical_path(current_file, raw);
+    if known_files.contains(lexical.as_str()) {
+        return Some(lexical);
+    }
+    if !clean.contains('/') {
+        if let Some(matches) = basename_to_files.get(clean.as_str())
+            && matches.len() == 1
+        {
+            return Some(matches[0].to_string());
+        }
+    } else {
+        let suffix = format!("/{}", clean);
+        let mut found: Option<&str> = None;
+        for &kf in known_files {
+            if kf.ends_with(&suffix) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(kf);
+            }
+        }
+        if let Some(f) = found {
+            return Some(f.to_string());
+        }
+    }
+    None
+}
+
+fn resolve_doc_or_repo_path(current_file: &str, raw: &str, known_files: &HashSet<&str>) -> String {
+    let clean = raw.trim_start_matches("./").replace('\\', "/");
+    if raw.starts_with("./") || raw.starts_with("../") {
+        return resolve_lexical_path(current_file, raw);
+    }
+    let lexical = resolve_lexical_path(current_file, raw);
+    if known_files.contains(lexical.as_str()) {
+        return lexical;
+    }
+    if known_files.contains(clean.as_str()) {
+        return clean;
+    }
+    lexical
+}
+
+pub(crate) fn resolve_lexical_path(current_file: &str, target: &str) -> String {
+    let target_norm = target.replace('\\', "/");
+    let mut parts: Vec<&str> = if target_norm.starts_with('/') {
+        Vec::new()
+    } else if let Some((dir, _)) = current_file.rsplit_once('/') {
+        dir.split('/').filter(|s| !s.is_empty()).collect()
+    } else {
+        Vec::new()
+    };
+    for seg in target_norm.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}

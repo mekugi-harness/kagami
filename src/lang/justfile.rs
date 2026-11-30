@@ -12,6 +12,7 @@ pub fn extract(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtr
     let mut refs = Vec::new();
     let mut bridges = Vec::new();
     let mut ir_funcs = Vec::new();
+    let mut md_imports = Vec::new();
 
     let mut i = 0;
     let mut pending_private = false;
@@ -184,6 +185,7 @@ pub fn extract(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtr
                             if let Ok(sub) = bash::extract(rel_path, &body_src, String::new(), start_line, Some(&id)) {
                                 refs.extend(sub.refs);
                                 bridges.extend(sub.bridges);
+                                md_imports.extend(sub.md_imports);
                             }
                             let mut parser = tree_sitter::Parser::new();
                             if parser.set_language(&tree_sitter_bash::LANGUAGE.into()).is_ok() {
@@ -196,6 +198,7 @@ pub fn extract(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtr
                                         span: Span { start_line, end_line },
                                         params: Vec::new(),
                                         body: bash::lower_bash_node(tree.root_node(), &body_src),
+                                        is_doc_fence: false,
                                     });
                                 }
                             }
@@ -239,6 +242,10 @@ pub fn extract(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtr
         symbol_mod_scopes: std::collections::HashMap::new(),
         func_callback_params: std::collections::HashMap::new(),
         ts_star_reexports: Vec::new(),
+        total_lines: src.lines().count().max(1),
+        doc_refs: Vec::new(),
+        doc_units: Vec::new(),
+        md_imports,
     })
 }
 

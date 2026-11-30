@@ -188,4 +188,6 @@ pub struct IrFunc {
     pub span: Span,
     pub params: Vec<String>,
     pub body: IrNode,
+    #[serde(default)]
+    pub is_doc_fence: bool,
 }

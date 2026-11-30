@@ -72,8 +72,18 @@ pub fn materialize_bridges(
 
     let mut seen: HashSet<(String, String, EdgeKind)> = HashSet::new();
 
-    for ((kind, key), members) in groups {
-        if members.len() < 2 || members.len() > 64 {
+    for ((kind, key), mut members) in groups {
+        // Count non-Markdown (code) members separately so heavy documentation mentions
+        // never push a bridge group past the cutoff and suppress code-to-code edges.
+        let code_members = members.iter().filter(|(_, l, _)| *l != Language::Markdown).count();
+        if code_members > 64 {
+            continue;
+        }
+        // Drop capped Markdown consumers BEFORE the nested pair loop to avoid O(M^2) scans.
+        if members.len() - code_members > 64 {
+            members.retain(|(_, l, _)| *l != Language::Markdown);
+        }
+        if members.len() < 2 {
             continue;
         }
         // Only link across distinct files (and primarily cross-language or exec/wire contracts)

@@ -1,12 +1,14 @@
 use crate::graph::InterfaceImpl;
-use crate::model::{Confidence, Edge, EdgeKind, FileExtract, Language, Symbol};
+use crate::model::{
+    Confidence, Edge, EdgeKind, FileDocRef, FileExtract, Language, Symbol, UnresolvedDocLink,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-pub const PARSER_VERSION: u32 = 14;
+pub const PARSER_VERSION: u32 = 15;
 
 const CACHE_MAGIC: &[u8; 8] = b"KAGAMI01";
 const MANIFEST_MAGIC: &[u8; 8] = b"KAGAMIM1";
@@ -86,6 +88,10 @@ pub struct GraphManifest {
     pub fingerprint: [u8; 32],
     pub files: Vec<ManifestEntry>,
     pub cargo_manifests: Vec<CargoManifestEntry>,
+    /// Non-indexed paths whose filesystem existence influenced Markdown graph resolution
+    /// (unindexed link targets and package-root marker candidates beside READMEs).
+    #[serde(default)]
+    pub watched_paths: Vec<(String, bool)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,6 +114,15 @@ pub struct CompactInterfaceImpl {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactFileDocRef {
+    pub from: u32,
+    pub target_file_idx: u32,
+    pub target_lang: Language,
+    pub line: u32,
+    pub confidence: Confidence,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphSnapshot {
     pub version: u32,
     pub fingerprint: [u8; 32],
@@ -116,6 +131,10 @@ pub struct GraphSnapshot {
     pub bridges: Vec<String>,
     pub edges: Vec<CompactEdge>,
     pub interface_impls: Vec<CompactInterfaceImpl>,
+    #[serde(default)]
+    pub unresolved_doc_links: Vec<UnresolvedDocLink>,
+    #[serde(default)]
+    pub file_doc_refs: Vec<CompactFileDocRef>,
 }
 
 pub struct GraphParts {
@@ -124,6 +143,8 @@ pub struct GraphParts {
     pub outgoing: HashMap<String, Vec<usize>>,
     pub incoming: HashMap<String, Vec<usize>>,
     pub interface_impls: Vec<InterfaceImpl>,
+    pub unresolved_doc_links: Vec<UnresolvedDocLink>,
+    pub file_doc_refs: Vec<FileDocRef>,
 }
 
 impl GraphSnapshot {
@@ -132,6 +153,8 @@ impl GraphSnapshot {
         symbols: &HashMap<String, Symbol>,
         edges: &[Edge],
         interface_impls: &[InterfaceImpl],
+        unresolved_doc_links: &[UnresolvedDocLink],
+        file_doc_refs: &[FileDocRef],
     ) -> Option<Self> {
         let mut sym_vec: Vec<Symbol> = symbols.values().cloned().collect();
         sym_vec.sort_by(|a, b| a.id.cmp(&b.id));
@@ -195,6 +218,27 @@ impl GraphSnapshot {
             });
         }
 
+        let mut compact_file_doc_refs = Vec::with_capacity(file_doc_refs.len());
+        for fdr in file_doc_refs {
+            let &from = sym_idx.get(fdr.from_symbol_id.as_str())?;
+            let target_file_idx = match file_map.get(fdr.target_file.as_str()) {
+                Some(&idx) => idx,
+                None => {
+                    let idx = files.len() as u32;
+                    file_map.insert(fdr.target_file.as_str(), idx);
+                    files.push(fdr.target_file.clone());
+                    idx
+                }
+            };
+            compact_file_doc_refs.push(CompactFileDocRef {
+                from,
+                target_file_idx,
+                target_lang: fdr.target_lang,
+                line: fdr.line as u32,
+                confidence: fdr.confidence,
+            });
+        }
+
         Some(Self {
             version: PARSER_VERSION,
             fingerprint,
@@ -203,6 +247,8 @@ impl GraphSnapshot {
             bridges,
             edges: compact_edges,
             interface_impls: compact_ifaces,
+            unresolved_doc_links: unresolved_doc_links.to_vec(),
+            file_doc_refs: compact_file_doc_refs,
         })
     }
 
@@ -251,6 +297,19 @@ impl GraphSnapshot {
             });
         }
 
+        let mut file_doc_refs = Vec::with_capacity(self.file_doc_refs.len());
+        for cf in self.file_doc_refs {
+            let from_symbol_id = sym_ids.get(cf.from as usize)?.clone();
+            let target_file = self.files.get(cf.target_file_idx as usize)?.clone();
+            file_doc_refs.push(FileDocRef {
+                from_symbol_id,
+                target_file,
+                target_lang: cf.target_lang,
+                line: cf.line as usize,
+                confidence: cf.confidence,
+            });
+        }
+
         let mut symbols = HashMap::with_capacity(self.symbols.len());
         for sym in self.symbols {
             symbols.insert(sym.id.clone(), sym);
@@ -273,6 +332,8 @@ impl GraphSnapshot {
             outgoing,
             incoming,
             interface_impls,
+            unresolved_doc_links: self.unresolved_doc_links,
+            file_doc_refs,
         })
     }
 }

@@ -766,6 +766,34 @@ pub(crate) fn extract_with_context(
         &mut ts_star_reexports,
     );
 
+    let mut md_imports = crate::lang::extract_ts_md_imports(&imports, src, line_offset, None);
+    if !md_imports.is_empty() && lang != Language::Svelte {
+        let mod_sym_id = make_symbol_id(rel_path, "<module>", 1 + line_offset);
+        if !symbols.iter().any(|s| s.id == mod_sym_id) {
+            symbols.push(Symbol {
+                id: mod_sym_id.clone(),
+                name: "<module>".to_string(),
+                qualified_name: "<module>".to_string(),
+                kind: SymbolKind::Script,
+                lang,
+                file: rel_path.to_string(),
+                span: crate::model::Span {
+                    start_line: 1 + line_offset,
+                    end_line: src.lines().count().max(1) + line_offset,
+                },
+                visibility: Visibility::Public,
+                is_test: is_test_file,
+                is_entrypoint: !is_test_file,
+                is_dynamic_candidate: false,
+                package_or_module: rel_path.to_string(),
+            });
+        }
+        for imp in &mut md_imports {
+            if imp.from_symbol_id.is_none() {
+                imp.from_symbol_id = Some(mod_sym_id.clone());
+            }
+        }
+    }
     Ok(FileExtract {
         file: rel_path.to_string(),
         lang,
@@ -792,6 +820,10 @@ pub(crate) fn extract_with_context(
         symbol_mod_scopes: std::collections::HashMap::new(),
         func_callback_params: std::collections::HashMap::new(),
         ts_star_reexports,
+        total_lines: src.lines().count().max(1),
+        doc_refs: Vec::new(),
+        doc_units: Vec::new(),
+        md_imports,
     })
 }
 
@@ -1384,6 +1416,7 @@ fn walk_ts_nodes(
                             span,
                             params,
                             body: lower_ts_node(body, src),
+                            is_doc_fence: false,
                         });
                     }
                 }
@@ -1448,6 +1481,7 @@ fn walk_ts_nodes(
                                         span,
                                         params,
                                         body: lower_ts_node(body, src),
+                                        is_doc_fence: false,
                                     });
                                 }
                             } else if lang != Language::Svelte && name_node.kind() == "identifier" {
@@ -1668,6 +1702,7 @@ fn walk_ts_nodes(
                                             span: mspan,
                                             params,
                                             body: lower_ts_node(mbody, src),
+                                            is_doc_fence: false,
                                         });
                                     }
                                 }

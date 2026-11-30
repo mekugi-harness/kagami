@@ -13,6 +13,7 @@ pub enum Language {
     Just,
     Bash,
     JsonSchema,
+    Markdown,
 }
 
 impl Language {
@@ -26,6 +27,7 @@ impl Language {
             Language::Just => "just",
             Language::Bash => "sh",
             Language::JsonSchema => "json-schema",
+            Language::Markdown => "md",
         }
     }
 
@@ -39,6 +41,7 @@ impl Language {
             "just" | "justfile" => Some(Language::Just),
             "sh" | "bash" | "shell" => Some(Language::Bash),
             "json" | "json-schema" => Some(Language::JsonSchema),
+            "md" | "markdown" => Some(Language::Markdown),
             _ => None,
         }
     }
@@ -62,6 +65,8 @@ pub enum SymbolKind {
     WireContract,
     ExecTarget,
     EnvKey,
+    Document,
+    Section,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -105,6 +110,8 @@ pub enum EdgeKind {
     CliExec,
     EnvRef,
     RecipeDep,
+    DocLink,
+    DocRef,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -282,6 +289,85 @@ pub struct FileExtract {
     /// Resolved relative file paths re-exported via TS/JS `export * from '...'` barrels.
     #[serde(default)]
     pub ts_star_reexports: Vec<String>,
+    /// Total line count of the source file (used for validating #L<n> Markdown anchors).
+    #[serde(default)]
+    pub total_lines: usize,
+    /// Markdown forward references (links, frontmatter/directives, backtick spans, fence refs).
+    #[serde(default)]
+    pub doc_refs: Vec<RawDocRef>,
+    /// Canonicalized Markdown prose units (Document + Sections) for `kagami similar`.
+    #[serde(default)]
+    pub doc_units: Vec<DocUnit>,
+    /// Code -> Markdown reverse imports/embeds (`include_str!`, `//go:embed`, TS/Svelte imports, shell/just args).
+    #[serde(default)]
+    pub md_imports: Vec<MarkdownImportRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum RawDocRef {
+    ExplicitLink {
+        from_symbol_id: String,
+        target_path: String,
+        fragment: Option<String>,
+        line: usize,
+    },
+    FrontmatterOrDirective {
+        from_symbol_id: String,
+        raw_target: String,
+        line: usize,
+    },
+    InlineCode {
+        from_symbol_id: String,
+        text: String,
+        line: usize,
+    },
+    FenceRef {
+        from_symbol_id: String,
+        lang: Language,
+        target_name: String,
+        qualifier: Option<String>,
+        line: usize,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocUnit {
+    pub symbol_id: String,
+    pub name: String,
+    pub file: String,
+    pub span: Span,
+    pub is_document: bool,
+    pub words_strict: Vec<String>,
+    pub words_norm: Vec<String>,
+    pub inline_code_tokens: Vec<String>,
+    pub block_tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarkdownImportRef {
+    pub from_symbol_id: Option<String>,
+    pub raw_path: String,
+    pub line: usize,
+    pub confidence: Confidence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct UnresolvedDocLink {
+    pub from_symbol_id: String,
+    pub file: String,
+    pub line: usize,
+    pub target: String,
+    pub reason: String,
+    pub confidence: Confidence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FileDocRef {
+    pub from_symbol_id: String,
+    pub target_file: String,
+    pub target_lang: Language,
+    pub line: usize,
+    pub confidence: Confidence,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

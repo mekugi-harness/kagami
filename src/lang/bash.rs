@@ -1,8 +1,8 @@
 use crate::ir::{IrFunc, IrNode, LoopKind};
-use crate::lang::{literal_node, make_symbol_id, node_span, node_text, strip_quotes};
+use crate::lang::{is_markdown_path, literal_node, make_symbol_id, node_span, node_text, strip_quotes};
 use crate::model::{
-    BridgeHint, BridgeKind, BridgeRole, Confidence, EdgeKind, FileExtract, Language, RawRef,
-    Span, Symbol, SymbolKind, Visibility,
+    BridgeHint, BridgeKind, BridgeRole, Confidence, EdgeKind, FileExtract, Language,
+    MarkdownImportRef, RawRef, Span, Symbol, SymbolKind, Visibility,
 };
 use anyhow::Result;
 use std::path::Path;
@@ -25,6 +25,7 @@ pub fn extract(
     let mut refs = Vec::new();
     let mut bridges = Vec::new();
     let mut ir_funcs = Vec::new();
+    let mut md_imports = Vec::new();
 
     let script_id = if let Some(owner) = owner_symbol_id {
         owner.to_string()
@@ -75,6 +76,7 @@ pub fn extract(
         &mut refs,
         &mut bridges,
         &mut ir_funcs,
+        &mut md_imports,
     );
 
     Ok(FileExtract {
@@ -103,6 +105,10 @@ pub fn extract(
         symbol_mod_scopes: std::collections::HashMap::new(),
         func_callback_params: std::collections::HashMap::new(),
         ts_star_reexports: Vec::new(),
+        total_lines: src.lines().count().max(1),
+        doc_refs: Vec::new(),
+        doc_units: Vec::new(),
+        md_imports,
     })
 }
 
@@ -117,6 +123,7 @@ fn collect_bash_walk(
     refs: &mut Vec<RawRef>,
     bridges: &mut Vec<BridgeHint>,
     ir_funcs: &mut Vec<IrFunc>,
+    md_imports: &mut Vec<MarkdownImportRef>,
 ) {
     let mut cursor = node.walk();
     for ch in node.children(&mut cursor) {
@@ -142,7 +149,7 @@ fn collect_bash_walk(
                         package_or_module: rel_path.to_string(),
                     });
                     if let Some(body) = ch.child_by_field_name("body") {
-                        collect_bash_walk(body, src, rel_path, line_offset, &id, symbols, refs, bridges, ir_funcs);
+                        collect_bash_walk(body, src, rel_path, line_offset, &id, symbols, refs, bridges, ir_funcs, md_imports);
                         ir_funcs.push(IrFunc {
                             symbol_id: id,
                             name,
@@ -151,6 +158,7 @@ fn collect_bash_walk(
                             span,
                             params: Vec::new(),
                             body: lower_bash_node(body, src),
+                            is_doc_fence: false,
                         });
                     }
                     continue;
@@ -180,6 +188,16 @@ fn collect_bash_walk(
                     }
                     // Emit ExecTarget bridges for scripts, binaries, go run, bun run, just
                     emit_bash_exec_bridges(&cmd, &args, current_sym, line, bridges);
+                    for arg in &args {
+                        if !arg.starts_with('-') && !arg.contains('$') && is_markdown_path(arg) {
+                            md_imports.push(MarkdownImportRef {
+                                from_symbol_id: Some(current_sym.to_string()),
+                                raw_path: arg.trim_start_matches("./").to_string(),
+                                line,
+                                confidence: Confidence::Resolved,
+                            });
+                        }
+                    }
                 }
             }
             "declaration_command" => {
@@ -201,7 +219,7 @@ fn collect_bash_walk(
             }
             _ => {}
         }
-        collect_bash_walk(ch, src, rel_path, line_offset, current_sym, symbols, refs, bridges, ir_funcs);
+        collect_bash_walk(ch, src, rel_path, line_offset, current_sym, symbols, refs, bridges, ir_funcs, md_imports);
     }
 }
 

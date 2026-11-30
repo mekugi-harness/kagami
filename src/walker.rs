@@ -40,6 +40,7 @@ pub fn detect_language(path: &Path) -> Option<Language> {
         Some("js") | Some("jsx") | Some("mjs") | Some("cjs") => Some(Language::JavaScript),
         Some("svelte") => Some(Language::Svelte),
         Some("sh") | Some("bash") => Some(Language::Bash),
+        Some("md") | Some("markdown") => Some(Language::Markdown),
         Some("json") => {
             let s = path.to_string_lossy();
             if s.contains("schema") && s.contains("json") {

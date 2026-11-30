@@ -1,6 +1,6 @@
 use crate::ir::normalize::{normalize_func, NormalizeOptions};
 use crate::ir::{IrFunc, IrNode, LoopKind};
-use crate::model::{Language, Span};
+use crate::model::{DocUnit, Language, Span};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
@@ -28,6 +28,8 @@ pub struct SimilarOptions {
     pub cross_lang: bool,
     pub strict_literals: bool,
     pub limit: usize,
+    pub langs: Option<HashSet<Language>>,
+    pub include_docs: bool,
 }
 
 struct PreparedFunc<'a> {
@@ -49,6 +51,22 @@ pub fn find_similar(funcs: &[IrFunc], opts: &SimilarOptions) -> Vec<SimilarPair>
 
     let prepared: Vec<PreparedFunc> = funcs
         .iter()
+        .filter(|f| {
+            if f.is_doc_fence {
+                if !opts.include_docs {
+                    return false;
+                }
+                if let Some(ref ls) = opts.langs {
+                    return ls.contains(&Language::Markdown)
+                        || (opts.cross_lang && ls.contains(&f.lang));
+                }
+                true
+            } else if let Some(ref ls) = opts.langs {
+                ls.contains(&f.lang)
+            } else {
+                true
+            }
+        })
         .filter_map(|f| {
             let norm = normalize_func(f, norm_opts);
             let nodes = norm.node_count();
@@ -72,10 +90,19 @@ pub fn find_similar(funcs: &[IrFunc], opts: &SimilarOptions) -> Vec<SimilarPair>
 
     let mut candidate_pairs: HashSet<(usize, usize)> = HashSet::new();
 
-    let mut exact_buckets: HashMap<(Option<Language>, [u8; 32]), Vec<usize>> = HashMap::new();
+    let mut exact_buckets: HashMap<(Option<Language>, Option<bool>, [u8; 32]), Vec<usize>> =
+        HashMap::new();
     for (idx, pf) in prepared.iter().enumerate() {
         let lang_key = if opts.cross_lang { None } else { Some(pf.func.lang) };
-        exact_buckets.entry((lang_key, pf.exact_hash)).or_default().push(idx);
+        let fence_key = if opts.cross_lang {
+            None
+        } else {
+            Some(pf.func.is_doc_fence)
+        };
+        exact_buckets
+            .entry((lang_key, fence_key, pf.exact_hash))
+            .or_default()
+            .push(idx);
     }
     for indices in exact_buckets.values() {
         let cap = indices.len().min(32);
@@ -87,13 +114,19 @@ pub fn find_similar(funcs: &[IrFunc], opts: &SimilarOptions) -> Vec<SimilarPair>
     }
 
     for band in 0..BANDS {
-        let mut buckets: HashMap<(Option<Language>, [u64; ROWS_PER_BAND]), Vec<usize>> = HashMap::new();
+        let mut buckets: HashMap<(Option<Language>, Option<bool>, [u64; ROWS_PER_BAND]), Vec<usize>> =
+            HashMap::new();
         let offset = band * ROWS_PER_BAND;
         for (idx, pf) in prepared.iter().enumerate() {
             let mut key = [0u64; ROWS_PER_BAND];
             key.copy_from_slice(&pf.minhash[offset..offset + ROWS_PER_BAND]);
             let lang_key = if opts.cross_lang { None } else { Some(pf.func.lang) };
-            buckets.entry((lang_key, key)).or_default().push(idx);
+            let fence_key = if opts.cross_lang {
+                None
+            } else {
+                Some(pf.func.is_doc_fence)
+            };
+            buckets.entry((lang_key, fence_key, key)).or_default().push(idx);
         }
         for indices in buckets.values() {
             if indices.len() < 2 || indices.len() > 64 {
@@ -116,17 +149,22 @@ pub fn find_similar(funcs: &[IrFunc], opts: &SimilarOptions) -> Vec<SimilarPair>
     for (i, j) in candidate_pairs {
         let a = &prepared[i];
         let b = &prepared[j];
-        if !opts.cross_lang && a.func.lang != b.func.lang {
+        if !opts.cross_lang && (a.func.lang != b.func.lang || a.func.is_doc_fence != b.func.is_doc_fence) {
             continue;
         }
         if a.func.file == b.func.file && a.func.span.start_line == b.func.span.start_line {
             continue;
         }
+        let is_doc_ir = a.func.is_doc_fence || b.func.is_doc_fence;
         let (score, match_kind, reason) = if a.exact_hash == b.exact_hash {
             (
                 1.0,
-                "exact-ir".to_string(),
-                "identical canonical IR".to_string(),
+                if is_doc_ir { "exact-doc-ir" } else { "exact-ir" }.to_string(),
+                if is_doc_ir {
+                    "identical canonical fenced-code IR".to_string()
+                } else {
+                    "identical canonical IR".to_string()
+                },
             )
         } else {
             let s = weighted_dice(&a.features, &b.features);
@@ -136,41 +174,321 @@ pub fn find_similar(funcs: &[IrFunc], opts: &SimilarOptions) -> Vec<SimilarPair>
             let diff = (a.nodes as isize - b.nodes as isize).abs();
             (
                 (s * 1000.0).round() / 1000.0,
-                "near-ir".to_string(),
+                if is_doc_ir { "near-doc-ir" } else { "near-ir" }.to_string(),
                 format!("structural IR match (node delta: {})", diff),
             )
         };
 
         if score >= opts.min_similarity {
+            let (left, right) = if (
+                a.func.file.as_str(),
+                a.func.span.start_line,
+                a.func.name.as_str(),
+            ) <= (
+                b.func.file.as_str(),
+                b.func.span.start_line,
+                b.func.name.as_str(),
+            ) {
+                (a, b)
+            } else {
+                (b, a)
+            };
             results.push(SimilarPair {
                 score,
                 match_kind,
-                symbol_a: a.func.name.clone(),
-                file_a: a.func.file.clone(),
-                lang_a: a.func.lang,
-                span_a: a.func.span,
-                symbol_b: b.func.name.clone(),
-                file_b: b.func.file.clone(),
-                lang_b: b.func.lang,
-                span_b: b.func.span,
-                ir_nodes_a: a.nodes,
-                ir_nodes_b: b.nodes,
+                symbol_a: left.func.name.clone(),
+                file_a: left.func.file.clone(),
+                lang_a: left.func.lang,
+                span_a: left.func.span,
+                symbol_b: right.func.name.clone(),
+                file_b: right.func.file.clone(),
+                lang_b: right.func.lang,
+                span_b: right.func.span,
+                ir_nodes_a: left.nodes,
+                ir_nodes_b: right.nodes,
                 reason,
             });
         }
     }
 
+    sort_similar_pairs(&mut results);
+    if opts.limit > 0 && results.len() > opts.limit {
+        results.truncate(opts.limit);
+    }
+    results
+}
+
+/// Run both Track 1 (Markdown prose/section similarity) and Track 2 (code + fenced-code IR similarity).
+pub fn find_similar_all(
+    funcs: &[IrFunc],
+    doc_units: &[DocUnit],
+    opts: &SimilarOptions,
+) -> Vec<SimilarPair> {
+    let mut unlimited = opts.clone();
+    unlimited.limit = 0;
+
+    let mut results = find_similar(funcs, &unlimited);
+    if opts.include_docs
+        && opts
+            .langs
+            .as_ref()
+            .is_none_or(|ls| ls.contains(&Language::Markdown))
+    {
+        results.extend(find_similar_docs(doc_units, &unlimited));
+    }
+
+    sort_similar_pairs(&mut results);
+    if opts.limit > 0 && results.len() > opts.limit {
+        results.truncate(opts.limit);
+    }
+    results
+}
+
+struct PreparedDoc<'a> {
+    unit: &'a DocUnit,
+    tokens: usize,
+    exact_hash: [u8; 32],
+    features: HashMap<u64, u32>,
+    minhash: [u64; NUM_HASHES],
+}
+
+pub fn find_similar_docs(doc_units: &[DocUnit], opts: &SimilarOptions) -> Vec<SimilarPair> {
+    let prepared: Vec<PreparedDoc> = doc_units
+        .iter()
+        .filter_map(|u| {
+            let words = if opts.strict_literals {
+                &u.words_strict
+            } else {
+                &u.words_norm
+            };
+            let tokens = words.len() + u.inline_code_tokens.len();
+            if tokens < opts.min_nodes {
+                return None;
+            }
+            let mut hasher = blake3::Hasher::new();
+            for w in words {
+                hasher.update(w.as_bytes());
+                hasher.update(&[0u8]);
+            }
+            hasher.update(&[1u8]);
+            for c in &u.inline_code_tokens {
+                hasher.update(c.as_bytes());
+                hasher.update(&[0u8]);
+            }
+            let exact_hash = *hasher.finalize().as_bytes();
+
+            let mut features: HashMap<u64, u32> = HashMap::new();
+            const LEX_WEIGHT: u32 = 6;
+            const STRUCT_WEIGHT: u32 = 1;
+            if words.len() >= 4 {
+                for win in words.windows(4) {
+                    let h = hash_str_slice("W4", win);
+                    *features.entry(h).or_insert(0) += LEX_WEIGHT;
+                }
+            } else {
+                for w in words {
+                    let h = hash_str_slice("W1", std::slice::from_ref(w));
+                    *features.entry(h).or_insert(0) += LEX_WEIGHT;
+                }
+            }
+            if u.inline_code_tokens.len() >= 2 {
+                for win in u.inline_code_tokens.windows(2) {
+                    let h = hash_str_slice("C2", win);
+                    *features.entry(h).or_insert(0) += LEX_WEIGHT;
+                }
+            } else if let Some(tok) = u.inline_code_tokens.first() {
+                let h = hash_str_slice("C1", std::slice::from_ref(tok));
+                *features.entry(h).or_insert(0) += LEX_WEIGHT;
+            }
+            let max_struct = ((words.len() + u.inline_code_tokens.len()) / 4).max(1);
+            if u.block_tags.len() >= 2 {
+                for win in u.block_tags.windows(2).take(max_struct) {
+                    let h = hash_str_slice("B2", win);
+                    *features.entry(h).or_insert(0) += STRUCT_WEIGHT;
+                }
+            } else if let Some(tag) = u.block_tags.first() {
+                let h = hash_str_slice("B1", std::slice::from_ref(tag));
+                *features.entry(h).or_insert(0) += STRUCT_WEIGHT;
+            }
+
+            let minhash = compute_minhash(&features);
+            Some(PreparedDoc {
+                unit: u,
+                tokens,
+                exact_hash,
+                features,
+                minhash,
+            })
+        })
+        .collect();
+
+    let mut candidate_pairs: HashSet<(usize, usize)> = HashSet::new();
+
+    let mut exact_buckets: HashMap<[u8; 32], Vec<usize>> = HashMap::new();
+    for (idx, pd) in prepared.iter().enumerate() {
+        exact_buckets.entry(pd.exact_hash).or_default().push(idx);
+    }
+    for indices in exact_buckets.values() {
+        let cap = indices.len().min(32);
+        for i in 0..cap {
+            for j in (i + 1)..cap {
+                candidate_pairs.insert((indices[i], indices[j]));
+            }
+        }
+    }
+
+    for band in 0..BANDS {
+        let mut buckets: HashMap<[u64; ROWS_PER_BAND], Vec<usize>> = HashMap::new();
+        let offset = band * ROWS_PER_BAND;
+        for (idx, pd) in prepared.iter().enumerate() {
+            let mut key = [0u64; ROWS_PER_BAND];
+            key.copy_from_slice(&pd.minhash[offset..offset + ROWS_PER_BAND]);
+            buckets.entry(key).or_default().push(idx);
+        }
+        for indices in buckets.values() {
+            if indices.len() < 2 || indices.len() > 64 {
+                continue;
+            }
+            for i in 0..indices.len() {
+                for j in (i + 1)..indices.len() {
+                    let (a, b) = if indices[i] < indices[j] {
+                        (indices[i], indices[j])
+                    } else {
+                        (indices[j], indices[i])
+                    };
+                    candidate_pairs.insert((a, b));
+                }
+            }
+        }
+    }
+
+    let mut raw_matches: Vec<(bool, SimilarPair)> = Vec::new();
+    let mut matched_doc_file_pairs: HashSet<(String, String)> = HashSet::new();
+
+    for (i, j) in candidate_pairs {
+        let a = &prepared[i];
+        let b = &prepared[j];
+        if a.unit.is_document != b.unit.is_document {
+            continue;
+        }
+        if a.unit.file == b.unit.file
+            && a.unit.span.start_line <= b.unit.span.end_line
+            && b.unit.span.start_line <= a.unit.span.end_line
+        {
+            continue;
+        }
+        let (score, match_kind, reason) = if a.exact_hash == b.exact_hash {
+            (
+                1.0,
+                "exact-md".to_string(),
+                "identical canonical markdown prose".to_string(),
+            )
+        } else {
+            let s = weighted_dice(&a.features, &b.features);
+            if s < opts.min_similarity {
+                continue;
+            }
+            let diff = (a.tokens as isize - b.tokens as isize).abs();
+            (
+                (s * 1000.0).round() / 1000.0,
+                "near-md".to_string(),
+                format!("markdown prose match (token delta: {})", diff),
+            )
+        };
+
+        if score >= opts.min_similarity {
+            let is_doc_pair = a.unit.is_document && b.unit.is_document;
+            if is_doc_pair {
+                let pair_key = if a.unit.file <= b.unit.file {
+                    (a.unit.file.clone(), b.unit.file.clone())
+                } else {
+                    (b.unit.file.clone(), a.unit.file.clone())
+                };
+                matched_doc_file_pairs.insert(pair_key);
+            }
+            let (left, right) = if (
+                a.unit.file.as_str(),
+                a.unit.span.start_line,
+                a.unit.name.as_str(),
+            ) <= (
+                b.unit.file.as_str(),
+                b.unit.span.start_line,
+                b.unit.name.as_str(),
+            ) {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            raw_matches.push((
+                is_doc_pair,
+                SimilarPair {
+                    score,
+                    match_kind,
+                    symbol_a: left.unit.name.clone(),
+                    file_a: left.unit.file.clone(),
+                    lang_a: Language::Markdown,
+                    span_a: left.unit.span,
+                    symbol_b: right.unit.name.clone(),
+                    file_b: right.unit.file.clone(),
+                    lang_b: Language::Markdown,
+                    span_b: right.unit.span,
+                    ir_nodes_a: left.tokens,
+                    ir_nodes_b: right.tokens,
+                    reason,
+                },
+            ));
+        }
+    }
+
+    let mut results: Vec<SimilarPair> = raw_matches
+        .into_iter()
+        .filter(|(is_doc_pair, p)| {
+            if *is_doc_pair {
+                return true;
+            }
+            let pair_key = if p.file_a <= p.file_b {
+                (p.file_a.clone(), p.file_b.clone())
+            } else {
+                (p.file_b.clone(), p.file_a.clone())
+            };
+            !matched_doc_file_pairs.contains(&pair_key)
+        })
+        .map(|(_, p)| p)
+        .collect();
+
+    sort_similar_pairs(&mut results);
+    if opts.limit > 0 && results.len() > opts.limit {
+        results.truncate(opts.limit);
+    }
+    results
+}
+
+fn sort_similar_pairs(results: &mut [SimilarPair]) {
     results.sort_by(|a, b| {
         b.score
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| (b.ir_nodes_a + b.ir_nodes_b).cmp(&(a.ir_nodes_a + a.ir_nodes_b)))
             .then_with(|| a.file_a.cmp(&b.file_a))
+            .then_with(|| a.span_a.start_line.cmp(&b.span_a.start_line))
+            .then_with(|| a.symbol_a.cmp(&b.symbol_a))
+            .then_with(|| a.file_b.cmp(&b.file_b))
+            .then_with(|| a.span_b.start_line.cmp(&b.span_b.start_line))
+            .then_with(|| a.symbol_b.cmp(&b.symbol_b))
+            .then_with(|| a.match_kind.cmp(&b.match_kind))
     });
-    if opts.limit > 0 && results.len() > opts.limit {
-        results.truncate(opts.limit);
+}
+
+fn hash_str_slice(tag: &str, items: &[String]) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(tag.as_bytes());
+    hasher.update(&[0u8]);
+    for s in items {
+        hasher.update(s.as_bytes());
+        hasher.update(&[0u8]);
     }
-    results
+    let out = hasher.finalize();
+    u64::from_le_bytes(out.as_bytes()[0..8].try_into().unwrap())
 }
 
 pub fn pair_similarity(a: &IrFunc, b: &IrFunc, strict_literals: bool) -> f64 {

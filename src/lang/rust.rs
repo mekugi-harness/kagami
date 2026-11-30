@@ -138,6 +138,7 @@ pub fn extract(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtr
         &mut top_methods,
     );
 
+    let md_imports = crate::lang::extract_rust_md_imports(src, &ctx.symbols);
     Ok(FileExtract {
         file: rel_path.to_string(),
         lang: Language::Rust,
@@ -164,6 +165,10 @@ pub fn extract(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtr
         symbol_mod_scopes: ctx.symbol_mod_scopes,
         ts_star_reexports: Vec::new(),
         package_or_module: pkg,
+        total_lines: src.lines().count().max(1),
+        doc_refs: Vec::new(),
+        doc_units: Vec::new(),
+        md_imports,
     })
 }
 
@@ -1557,6 +1562,7 @@ fn walk_rust_items(
                             span,
                             params,
                             body: ir_body,
+                            is_doc_fence: false,
                         });
                     }
                 }

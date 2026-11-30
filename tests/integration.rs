@@ -236,6 +236,7 @@ echo ok
             cross_lang: true,
             include_env: false,
             include_tests: true,
+            include_docs: true,
         },
     )
     .unwrap();
@@ -281,6 +282,8 @@ echo ok
             cross_lang: false,
             strict_literals: false,
             limit: 50,
+            langs: None,
+            include_docs: true,
         },
     );
 }
