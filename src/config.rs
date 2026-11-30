@@ -333,81 +333,19 @@ fn is_skipped_glob_dir(name: &str) -> bool {
     )
 }
 
-fn format_rebased_segments(segs: &[&str], trailing_slash: bool) -> String {
-    if segs.is_empty() {
-        String::new()
-    } else if trailing_slash {
-        format!("{}/", segs.join("/"))
-    } else {
-        segs.join("/")
-    }
-}
-
-fn expand_brace_alternatives(seg: &str) -> Vec<String> {
-    let bytes = seg.as_bytes();
-    let mut depth = 0usize;
-    let mut open_idx = None;
-    let mut close_idx = None;
-    let mut commas = Vec::new();
-    let mut in_brackets = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        match b {
-            b'[' if !in_brackets => in_brackets = true,
-            b']' if in_brackets => in_brackets = false,
-            b'{' if !in_brackets => {
-                if depth == 0 {
-                    open_idx = Some(i);
-                }
-                depth += 1;
+fn escape_brackets_only(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '[' | ']' => {
+                out.push('[');
+                out.push(ch);
+                out.push(']');
             }
-            b',' if !in_brackets && depth == 1 => commas.push(i),
-            b'}' if !in_brackets && depth > 0 => {
-                depth -= 1;
-                if depth == 0 {
-                    close_idx = Some(i);
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let (Some(open), Some(close)) = (open_idx, close_idx) else {
-        return vec![seg.to_string()];
-    };
-    let head = &seg[..open];
-    let tail = &seg[close + 1..];
-    let mut parts = Vec::new();
-    let mut start = open + 1;
-    for comma in commas {
-        parts.push(&seg[start..comma]);
-        start = comma + 1;
-    }
-    parts.push(&seg[start..close]);
-    let mut out = Vec::new();
-    for part in parts {
-        let combined = format!("{head}{part}{tail}");
-        for expanded in expand_brace_alternatives(&combined) {
-            if out.len() >= 64 {
-                return out;
-            }
-            out.push(expanded);
+            _ => out.push(ch),
         }
     }
     out
-}
-
-fn rfind_star_outside_brackets(s: &str) -> Option<usize> {
-    let mut in_brackets = false;
-    let mut last = None;
-    for (i, ch) in s.char_indices() {
-        match ch {
-            '[' if !in_brackets => in_brackets = true,
-            ']' if in_brackets => in_brackets = false,
-            '*' if !in_brackets => last = Some(i),
-            _ => {}
-        }
-    }
-    last
 }
 
 fn glob_matches_path(pattern: &str, target: &str) -> bool {
@@ -420,122 +358,79 @@ fn glob_matches_path(pattern: &str, target: &str) -> bool {
     }
 }
 
-fn rebase_patterns_for_nested(
-    rel_clean: &str,
-    nested_rel: &str,
-    trailing_slash: bool,
-) -> Vec<String> {
-    let pat_segs: Vec<&str> = rel_clean.split('/').collect();
-    let mut out: Vec<String> = Vec::new();
-    for i in 1..=pat_segs.len() {
-        let prefix = pat_segs[..i].join("/");
-        let rest = &pat_segs[i..];
-        let last_seg = pat_segs[i - 1];
-
-        if glob_matches_path(&prefix, nested_rel) {
-            if rest.is_empty() {
-                return vec![String::new()];
-            }
-            if last_seg == "**" {
-                let cont = format_rebased_segments(&pat_segs[i - 1..], trailing_slash);
-                if !out.contains(&cont) {
-                    out.push(cont);
-                }
-            } else {
-                let direct = format_rebased_segments(rest, trailing_slash);
-                if !out.contains(&direct) {
-                    out.push(direct);
-                }
-            }
-        }
-
-        if last_seg != "**" && !rest.is_empty() && last_seg.contains('*') {
-            let before = &pat_segs[..i - 1];
-            for alt in expand_brace_alternatives(last_seg) {
-                let Some(star_idx) = rfind_star_outside_brackets(&alt) else {
-                    continue;
-                };
-                let alt_prefix = &alt[..=star_idx];
-                let mut probe_segs: Vec<&str> = before.to_vec();
-                probe_segs.push(alt_prefix);
-                let probe_pat = probe_segs.join("/");
-                if !glob_matches_path(&probe_pat, nested_rel) {
-                    continue;
-                }
-                let cont_seg = &alt[star_idx..];
-                let mut cont_segs = Vec::with_capacity(rest.len() + 1);
-                cont_segs.push(cont_seg);
-                cont_segs.extend_from_slice(rest);
-                let cont = format_rebased_segments(&cont_segs, trailing_slash);
-                if Glob::new(&cont).is_ok() && !out.contains(&cont) {
-                    out.push(cont);
-                }
-            }
-        }
-    }
-    if !out.is_empty() {
-        return out;
-    }
-    let nested_segs: Vec<&str> = nested_rel.split('/').collect();
-    let common = pat_segs
-        .iter()
-        .zip(nested_segs.iter())
-        .take_while(|(a, b)| a == b)
-        .count();
-    vec![format_rebased_segments(&pat_segs[common..], trailing_slash)]
-}
-
 fn pattern_prefix_matches_nested(rel_clean: &str, nested_rel: &str) -> bool {
     let pat_segs: Vec<&str> = rel_clean.split('/').collect();
     for i in 1..=pat_segs.len() {
         let prefix = pat_segs[..i].join("/");
-        let matched = if !has_glob_meta(&prefix) {
-            prefix == nested_rel
-        } else {
-            Glob::new(&prefix)
-                .ok()
-                .is_some_and(|g| g.compile_matcher().is_match(nested_rel))
-        };
-        if matched {
+        if glob_matches_path(&prefix, nested_rel) {
             return true;
         }
     }
     false
 }
 
+struct RootFileMatches {
+    root: PathBuf,
+    is_nested: bool,
+    /// Checkout-relative file paths matched under `root` (when `is_nested` is true).
+    files: Vec<String>,
+}
+
 struct WildcardRootScan<'a> {
     base_root: &'a Path,
     rel_clean: &'a str,
     base_matcher: &'a ResolvedPathFilter,
+    literal_bracket_matcher: Option<&'a ResolvedPathFilter>,
     trailing_slash: bool,
     allow_root_worktrees: bool,
-    /// Distinct roots owning at least one matching file: `(canonical_root, nested_rel_if_nested)`.
-    file_roots: Vec<(PathBuf, Option<String>)>,
+    /// Distinct roots owning at least one file matching `base_matcher`.
+    file_roots: Vec<RootFileMatches>,
+    /// Distinct roots owning at least one file matching `literal_bracket_matcher`
+    /// (preferred when non-empty to preserve literal `[id]` bracket-route precedence).
+    literal_file_roots: Vec<RootFileMatches>,
     /// Nested git root directories whose directory path itself matches `base_matcher` (for empty checkouts).
-    dir_roots: Vec<(PathBuf, String)>,
+    dir_roots: Vec<PathBuf>,
     /// Nested git root directories matched by a prefix of `rel_clean` (used when no files match).
-    prefix_nested_roots: Vec<(PathBuf, String)>,
+    prefix_nested_roots: Vec<PathBuf>,
 }
 
 impl WildcardRootScan<'_> {
-    fn record_file_root(&mut self, root: &Path, nested_rel: Option<&str>) {
-        if !self.file_roots.iter().any(|(r, _)| r == root) {
-            self.file_roots
-                .push((root.to_path_buf(), nested_rel.map(str::to_string)));
+    fn record_match(
+        buckets: &mut Vec<RootFileMatches>,
+        root: &Path,
+        is_nested: bool,
+        rel_from_root: Option<String>,
+    ) {
+        if let Some(entry) = buckets.iter_mut().find(|e| e.root == root) {
+            if let Some(rel) = rel_from_root {
+                entry.files.push(rel);
+            }
+        } else {
+            buckets.push(RootFileMatches {
+                root: root.to_path_buf(),
+                is_nested,
+                files: rel_from_root.into_iter().collect(),
+            });
         }
     }
 
-    fn record_dir_root(&mut self, root: &Path, nested_rel: &str) {
-        if !self.dir_roots.iter().any(|(r, _)| r == root) {
-            self.dir_roots
-                .push((root.to_path_buf(), nested_rel.to_string()));
+    fn record_dir_root(&mut self, root: &Path) {
+        if !self.dir_roots.iter().any(|r| r == root) {
+            self.dir_roots.push(root.to_path_buf());
         }
     }
 
-    fn record_prefix_nested_root(&mut self, root: &Path, nested_rel: &str) {
-        if !self.prefix_nested_roots.iter().any(|(r, _)| r == root) {
-            self.prefix_nested_roots
-                .push((root.to_path_buf(), nested_rel.to_string()));
+    fn record_prefix_nested_root(&mut self, root: &Path) {
+        if !self.prefix_nested_roots.iter().any(|r| r == root) {
+            self.prefix_nested_roots.push(root.to_path_buf());
+        }
+    }
+
+    fn should_stop(&self) -> bool {
+        if self.literal_bracket_matcher.is_some() {
+            self.literal_file_roots.len() > 1
+        } else {
+            self.file_roots.len() > 1
         }
     }
 
@@ -543,10 +438,11 @@ impl WildcardRootScan<'_> {
         &mut self,
         cur_dir: &Path,
         active_root: &Path,
-        active_nested_rel: Option<&str>,
-        active_matcher: Option<&ResolvedPathFilter>,
+        active_is_nested: bool,
+        inside_base_dir: bool,
+        inside_literal_dir: bool,
     ) {
-        if self.file_roots.len() > 1 {
+        if self.should_stop() {
             return;
         }
         let Ok(entries) = fs::read_dir(cur_dir) else {
@@ -563,7 +459,7 @@ impl WildcardRootScan<'_> {
         children.sort_by(|a, b| a.0.cmp(&b.0));
 
         for (name, path, ft) in children {
-            if self.file_roots.len() > 1 {
+            if self.should_stop() {
                 return;
             }
             if ft.is_symlink() {
@@ -578,61 +474,71 @@ impl WildcardRootScan<'_> {
                 {
                     continue;
                 }
+                let dir_rel = path
+                    .strip_prefix(self.base_root)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                let next_base_dir = inside_base_dir
+                    || (!self.trailing_slash && self.base_matcher.matches(&dir_rel));
+                let next_lit_dir = inside_literal_dir
+                    || (!self.trailing_slash
+                        && self
+                            .literal_bracket_matcher
+                            .is_some_and(|m| m.matches(&dir_rel)));
+
                 if let Some(canon_child) = strict_nested_git_root(self.base_root, &path) {
-                    let child_rel = path
-                        .strip_prefix(self.base_root)
-                        .map(|p| p.to_string_lossy().replace('\\', "/"))
-                        .unwrap_or_default();
-                    let dir_matches = self.base_matcher.matches(&child_rel)
+                    let dir_matches = self.base_matcher.matches(&dir_rel)
                         || (self.trailing_slash
-                            && self.base_matcher.matches(&format!("{child_rel}/")));
+                            && self.base_matcher.matches(&format!("{dir_rel}/")));
                     if dir_matches {
-                        self.record_dir_root(&canon_child, &child_rel);
+                        self.record_dir_root(&canon_child);
                     }
-                    let prefix_matches = pattern_prefix_matches_nested(self.rel_clean, &child_rel);
-                    if prefix_matches {
-                        self.record_prefix_nested_root(&canon_child, &child_rel);
+                    if pattern_prefix_matches_nested(self.rel_clean, &dir_rel) {
+                        self.record_prefix_nested_root(&canon_child);
                     }
-                    let child_matcher = if prefix_matches {
-                        let sub_pats = rebase_patterns_for_nested(
-                            self.rel_clean,
-                            &child_rel,
-                            self.trailing_slash,
-                        );
-                        if sub_pats.iter().any(|p| p.is_empty()) {
-                            Some(ResolvedPathFilter::default())
-                        } else {
-                            resolve_path_filters(Some(&canon_child), &sub_pats).ok()
-                        }
-                    } else {
-                        None
-                    };
-                    self.walk(
-                        &path,
-                        &canon_child,
-                        Some(&child_rel),
-                        child_matcher.as_ref(),
-                    );
+                    self.walk(&path, &canon_child, true, next_base_dir, next_lit_dir);
                     continue;
                 }
                 if is_skipped_glob_dir(&name) {
                     continue;
                 }
-                self.walk(&path, active_root, active_nested_rel, active_matcher);
+                self.walk(
+                    &path,
+                    active_root,
+                    active_is_nested,
+                    next_base_dir,
+                    next_lit_dir,
+                );
             } else if ft.is_file() {
-                let matched = if let Some(nested_matcher) = active_matcher {
-                    path.strip_prefix(active_root)
-                        .ok()
-                        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
-                        .is_some_and(|rel_str| nested_matcher.matches(&rel_str))
-                } else {
-                    path.strip_prefix(self.base_root)
-                        .ok()
-                        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
-                        .is_some_and(|rel_str| self.base_matcher.matches(&rel_str))
+                let Ok(rel_from_base) = path.strip_prefix(self.base_root) else {
+                    continue;
                 };
-                if matched {
-                    self.record_file_root(active_root, active_nested_rel);
+                let rel_base_str = rel_from_base.to_string_lossy().replace('\\', "/");
+                let rel_from_active = || {
+                    active_is_nested.then(|| {
+                        path.strip_prefix(active_root)
+                            .map(|p| p.to_string_lossy().replace('\\', "/"))
+                            .unwrap_or_default()
+                    })
+                };
+
+                if let Some(lit_matcher) = self.literal_bracket_matcher
+                    && (inside_literal_dir || lit_matcher.matches(&rel_base_str))
+                {
+                    Self::record_match(
+                        &mut self.literal_file_roots,
+                        active_root,
+                        active_is_nested,
+                        rel_from_active(),
+                    );
+                }
+                if inside_base_dir || self.base_matcher.matches(&rel_base_str) {
+                    Self::record_match(
+                        &mut self.file_roots,
+                        active_root,
+                        active_is_nested,
+                        rel_from_active(),
+                    );
                 }
             }
         }
@@ -750,58 +656,74 @@ fn resolve_target_entries(base_root: &Path, raw: &str) -> Vec<SingleTarget> {
         let allow_root_worktrees = all_parts
             .first()
             .is_some_and(|first| first.starts_with('.'));
+        let literal_bracket_matcher = if base_rebased.contains(['[', ']']) {
+            let escaped = escape_brackets_only(&base_rebased);
+            resolve_path_filters(Some(base_root), std::slice::from_ref(&escaped)).ok()
+        } else {
+            None
+        };
         let mut scan = WildcardRootScan {
             base_root,
             rel_clean: &rel_clean,
             base_matcher: &matcher,
+            literal_bracket_matcher: literal_bracket_matcher.as_ref(),
             trailing_slash,
             allow_root_worktrees,
             file_roots: Vec::new(),
+            literal_file_roots: Vec::new(),
             dir_roots: Vec::new(),
             prefix_nested_roots: Vec::new(),
         };
-        scan.walk(&probe_path, base_root, None, None);
+        scan.walk(&probe_path, base_root, false, false, false);
 
-        let roots: Vec<(PathBuf, Option<String>)> = if !scan.file_roots.is_empty() {
-            scan.file_roots
-        } else if !scan.dir_roots.is_empty() {
-            scan.dir_roots
-                .into_iter()
-                .map(|(r, rel)| (r, Some(rel)))
-                .collect()
-        } else if scan.prefix_nested_roots.len() == 1 {
-            scan.prefix_nested_roots
-                .into_iter()
-                .map(|(r, rel)| (r, Some(rel)))
-                .collect()
+        let file_matches = if !scan.literal_file_roots.is_empty() {
+            scan.literal_file_roots
         } else {
-            Vec::new()
+            scan.file_roots
         };
 
-        if roots.iter().any(|(_, rel)| rel.is_some()) {
-            let mut out = Vec::new();
-            for (root, nested_rel) in roots {
-                match nested_rel {
-                    Some(rel) => {
-                        for rebased in rebase_patterns_for_nested(&rel_clean, &rel, trailing_slash)
-                        {
+        if !file_matches.is_empty() {
+            if file_matches.iter().any(|m| m.is_nested) {
+                let mut out = Vec::new();
+                for m in file_matches {
+                    if m.is_nested {
+                        for f in m.files {
                             out.push(SingleTarget {
-                                root: root.clone(),
-                                rebased,
+                                root: m.root.clone(),
+                                rebased: f,
                                 is_nested: true,
                                 raw: raw.to_string(),
                             });
                         }
+                    } else {
+                        out.push(SingleTarget {
+                            root: m.root,
+                            rebased: base_rebased.clone(),
+                            is_nested: false,
+                            raw: raw.to_string(),
+                        });
                     }
-                    None => out.push(SingleTarget {
-                        root,
-                        rebased: base_rebased.clone(),
-                        is_nested: false,
-                        raw: raw.to_string(),
-                    }),
                 }
+                return out;
             }
-            return out;
+        } else if !scan.dir_roots.is_empty() {
+            return scan
+                .dir_roots
+                .into_iter()
+                .map(|root| SingleTarget {
+                    root,
+                    rebased: String::new(),
+                    is_nested: true,
+                    raw: raw.to_string(),
+                })
+                .collect();
+        } else if scan.prefix_nested_roots.len() == 1 {
+            return vec![SingleTarget {
+                root: scan.prefix_nested_roots.remove(0),
+                rebased: base_rebased,
+                is_nested: true,
+                raw: raw.to_string(),
+            }];
         }
     }
 

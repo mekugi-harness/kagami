@@ -2179,3 +2179,205 @@ fn test_review_round5_brace_alternatives_and_suffix_globs() {
         brace_wild_json
     );
 }
+
+#[test]
+fn test_review_round6_native_globset_braces_empty_branch_posix_class_and_deep_suffix() {
+    let dir = TempDir::new().unwrap();
+    let parent = dir.path().join("repo");
+    fs::create_dir_all(&parent).unwrap();
+    git(&parent, &["init", "-b", "main"]);
+    write_file(&parent, "src/main.rs", "fn main() {}\n");
+    write_file(
+        &parent,
+        "empty_br/foobar-dep/src/lib.rs",
+        "pub fn parent_empty_branch_dead() -> i32 { 1 }\n",
+    );
+    git(&parent, &["add", "."]);
+    git(&parent, &["commit", "-m", "init"]);
+
+    let make_sub = |name: &str, rel_file: &str, fn_name: &str| {
+        let src = dir.path().join(format!("sub_{name}"));
+        fs::create_dir_all(&src).unwrap();
+        git(&src, &["init", "-b", "main"]);
+        write_file(
+            &src,
+            rel_file,
+            &format!("pub fn {fn_name}() -> i32 {{ 7 }}\n"),
+        );
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-m", "init sub"]);
+        src
+    };
+
+    // 1. Submodule matching branch #128 of a 7-pair brace expansion (`bdfhjln`)
+    let many_src = make_sub("many", "components/src/lib.rs", "many_brace_dead");
+    // 2. Submodule under `empty_br/foo` with `components-dep/src/lib.rs` (NOT matched by `{foo,foo{bar,}*-dep}`)
+    let empty_sub_src = make_sub(
+        "empty",
+        "components-dep/src/lib.rs",
+        "empty_branch_sub_dead",
+    );
+    // 3. Submodule matching POSIX class + comma inside outer brackets: `{app-[[:alnum:],_-],plugin}*`
+    let posix_src = make_sub("posix", "components/src/lib.rs", "posix_class_dead");
+    // 4. Submodule whose `-dep` suffix appears ONLY below the submodule root (`bar/sub-dep/src/lib.rs`)
+    let deep_suf_src = make_sub("deepsuf", "sub-dep/src/lib.rs", "deep_suffix_dead");
+
+    git(
+        &parent,
+        &[
+            "submodule",
+            "add",
+            many_src.to_str().unwrap(),
+            "many/bdfhjln",
+        ],
+    );
+    git(
+        &parent,
+        &[
+            "submodule",
+            "add",
+            empty_sub_src.to_str().unwrap(),
+            "empty_br/foo",
+        ],
+    );
+    git(
+        &parent,
+        &[
+            "submodule",
+            "add",
+            posix_src.to_str().unwrap(),
+            "posix/app-a",
+        ],
+    );
+    git(
+        &parent,
+        &[
+            "submodule",
+            "add",
+            deep_suf_src.to_str().unwrap(),
+            "suf/bar",
+        ],
+    );
+    git(&parent, &["commit", "-m", "add round6 submodules"]);
+
+    let bin = env!("CARGO_BIN_EXE_kagami");
+
+    // 1. >64 brace combinations (branch 128)
+    let many_out = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "dead",
+            "--path",
+            "many/{a,b}{c,d}{e,f}{g,h}{i,j}{k,l}{m,n}*/src/lib.rs",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        many_out.status.success(),
+        "128-combination brace glob failed: {}",
+        String::from_utf8_lossy(&many_out.stderr)
+    );
+    let many_json: serde_json::Value = serde_json::from_slice(&many_out.stdout).unwrap();
+    assert!(
+        many_json["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("many_brace_dead")
+                && s["file"].as_str() == Some("components/src/lib.rs")),
+        "expected many_brace_dead from 128th brace combination: {}",
+        many_json
+    );
+
+    // 2. Empty brace branch `{foo,foo{bar,}*-dep}` matches parent `foobar-dep/src/lib.rs` ONLY (no false conflict with `foo/components-dep`)
+    let empty_out = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "dead",
+            "--path",
+            "empty_br/{foo,foo{bar,}*-dep}/src/lib.rs",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        empty_out.status.success(),
+        "empty brace branch must not trigger false conflict: {}",
+        String::from_utf8_lossy(&empty_out.stderr)
+    );
+    let empty_json: serde_json::Value = serde_json::from_slice(&empty_out.stdout).unwrap();
+    assert!(
+        empty_json["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("parent_empty_branch_dead")),
+        "expected parent_empty_branch_dead from parent repo: {}",
+        empty_json
+    );
+
+    // 3. POSIX character class followed by comma inside outer brackets: `{app-[[:alnum:],_-],plugin}*`
+    let posix_out = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "dead",
+            "--path",
+            "posix/{app-[[:alnum:],_-],plugin}*/src/lib.rs",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        posix_out.status.success(),
+        "POSIX character class brace glob failed: {}",
+        String::from_utf8_lossy(&posix_out.stderr)
+    );
+    let posix_json: serde_json::Value = serde_json::from_slice(&posix_out.stdout).unwrap();
+    assert!(
+        posix_json["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("posix_class_dead")
+                && s["file"].as_str() == Some("components/src/lib.rs")),
+        "expected posix_class_dead from posix/app-a submodule: {}",
+        posix_json
+    );
+
+    // 4. Suffix `-dep` appearing ONLY below the submodule root (`suf/bar/sub-dep/src/lib.rs`)
+    let deep_suf_out = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "dead",
+            "--path",
+            "suf/*-dep/src/lib.rs",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        deep_suf_out.status.success(),
+        "deep suffix glob below submodule failed: {}",
+        String::from_utf8_lossy(&deep_suf_out.stderr)
+    );
+    let deep_suf_json: serde_json::Value = serde_json::from_slice(&deep_suf_out.stdout).unwrap();
+    assert!(
+        deep_suf_json["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("deep_suffix_dead")
+                && s["file"].as_str() == Some("sub-dep/src/lib.rs")),
+        "expected deep_suffix_dead at sub-dep/src/lib.rs: {}",
+        deep_suf_json
+    );
+}
