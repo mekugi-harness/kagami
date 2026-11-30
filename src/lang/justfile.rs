@@ -42,7 +42,11 @@ pub fn extract(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtr
         }
         // Exported env var: export FOO := ...
         if let Some(rest) = trimmed.strip_prefix("export ") {
-            if let Some((var, _)) = rest.split_once(":=") {
+            let mut next_i = i + 1;
+            if let Some((var, rhs)) = rest.split_once(":=") {
+                let end_idx = scan_assignment_end(&lines, i, rhs);
+                let end_line = end_idx + 1;
+                next_i = end_idx + 1;
                 let key = var.trim().to_string();
                 let id = make_symbol_id(rel_path, &key, line_num);
                 symbols.push(Symbol {
@@ -52,7 +56,10 @@ pub fn extract(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtr
                     kind: SymbolKind::Const,
                     lang: Language::Just,
                     file: rel_path.to_string(),
-                    span: Span { start_line: line_num, end_line: line_num },
+                    span: Span {
+                        start_line: line_num,
+                        end_line,
+                    },
                     visibility: Visibility::Public,
                     is_test: false,
                     is_entrypoint: true,
@@ -70,7 +77,7 @@ pub fn extract(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtr
             }
             pending_private = false;
             pending_default = false;
-            i += 1;
+            i = next_i;
             continue;
         }
         // Variable assignment (:=) or setting (set ...)
@@ -257,4 +264,147 @@ fn is_valid_recipe_name(s: &str) -> bool {
     !s.is_empty()
         && s.chars().next().map_or(false, |c| c.is_ascii_alphabetic() || c == '_')
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JustQuote {
+    Double,
+    TripleDouble,
+    Single,
+    TripleSingle,
+    Backtick,
+    TripleBacktick,
+}
+
+fn scan_assignment_end(lines: &[&str], start_idx: usize, rhs_first_line: &str) -> usize {
+    let mut quote: Option<JustQuote> = None;
+    let mut paren_depth: usize = 0;
+    let mut brace_depth: usize = 0;
+    let mut idx = start_idx;
+
+    loop {
+        let slice = if idx == start_idx {
+            rhs_first_line
+        } else {
+            lines[idx]
+        };
+        let bytes = slice.as_bytes();
+        let mut k = 0;
+        let mut ends_with_backslash = false;
+
+        while k < bytes.len() {
+            match quote {
+                Some(JustQuote::Double) => {
+                    if bytes[k] == b'\\' {
+                        k = (k + 2).min(bytes.len());
+                    } else if bytes[k] == b'"' {
+                        quote = None;
+                        k += 1;
+                    } else {
+                        k += 1;
+                    }
+                }
+                Some(JustQuote::TripleDouble) => {
+                    if bytes[k] == b'\\' {
+                        k = (k + 2).min(bytes.len());
+                    } else if bytes[k..].starts_with(b"\"\"\"") {
+                        quote = None;
+                        k += 3;
+                    } else {
+                        k += 1;
+                    }
+                }
+                Some(JustQuote::Single) => {
+                    if bytes[k] == b'\'' {
+                        quote = None;
+                    }
+                    k += 1;
+                }
+                Some(JustQuote::TripleSingle) => {
+                    if bytes[k..].starts_with(b"'''") {
+                        quote = None;
+                        k += 3;
+                    } else {
+                        k += 1;
+                    }
+                }
+                Some(JustQuote::Backtick) => {
+                    if bytes[k] == b'`' {
+                        quote = None;
+                    }
+                    k += 1;
+                }
+                Some(JustQuote::TripleBacktick) => {
+                    if bytes[k..].starts_with(b"```") {
+                        quote = None;
+                        k += 3;
+                    } else {
+                        k += 1;
+                    }
+                }
+                None => {
+                    if bytes[k] == b'#' {
+                        ends_with_backslash = false;
+                        break;
+                    } else if bytes[k..].starts_with(b"\"\"\"") {
+                        quote = Some(JustQuote::TripleDouble);
+                        ends_with_backslash = false;
+                        k += 3;
+                    } else if bytes[k] == b'"' {
+                        quote = Some(JustQuote::Double);
+                        ends_with_backslash = false;
+                        k += 1;
+                    } else if bytes[k..].starts_with(b"'''") {
+                        quote = Some(JustQuote::TripleSingle);
+                        ends_with_backslash = false;
+                        k += 3;
+                    } else if bytes[k] == b'\'' {
+                        quote = Some(JustQuote::Single);
+                        ends_with_backslash = false;
+                        k += 1;
+                    } else if bytes[k..].starts_with(b"```") {
+                        quote = Some(JustQuote::TripleBacktick);
+                        ends_with_backslash = false;
+                        k += 3;
+                    } else if bytes[k] == b'`' {
+                        quote = Some(JustQuote::Backtick);
+                        ends_with_backslash = false;
+                        k += 1;
+                    } else if bytes[k] == b'(' {
+                        paren_depth += 1;
+                        ends_with_backslash = false;
+                        k += 1;
+                    } else if bytes[k] == b')' {
+                        paren_depth = paren_depth.saturating_sub(1);
+                        ends_with_backslash = false;
+                        k += 1;
+                    } else if bytes[k] == b'{' {
+                        brace_depth += 1;
+                        ends_with_backslash = false;
+                        k += 1;
+                    } else if bytes[k] == b'}' {
+                        brace_depth = brace_depth.saturating_sub(1);
+                        ends_with_backslash = false;
+                        k += 1;
+                    } else if bytes[k] == b'\\' {
+                        ends_with_backslash = true;
+                        k += 1;
+                    } else if bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    } else {
+                        ends_with_backslash = false;
+                        k += 1;
+                    }
+                }
+            }
+        }
+
+        if quote.is_none() && paren_depth == 0 && brace_depth == 0 && !ends_with_backslash {
+            return idx;
+        }
+        if idx + 1 >= lines.len() {
+            return idx;
+        }
+        idx += 1;
+    }
 }

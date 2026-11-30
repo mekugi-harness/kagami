@@ -241,4 +241,115 @@ _unused_recipe:
         "expected multiline ranges in similar output:\n{}",
         sim_md
     );
+
+    // 5. One-line JSON schema with trailing blank lines should render as single-line (:1),
+    //    while multiline JSON schema renders as a range (:1-4).
+    write_file(
+        root,
+        "schemas/order.schema.json",
+        "{\"title\":\"Order\",\"type\":\"object\"}\n\n",
+    );
+    write_file(
+        root,
+        "schemas/user.schema.json",
+        "{\n  \"title\": \"User\",\n  \"type\": \"object\"\n}\n\n",
+    );
+    let order_out = Command::new(bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--no-cache",
+            "blast-radius",
+            "schemas/order.schema.json",
+            "Order",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        order_out.status.success(),
+        "order schema blast-radius failed: {}",
+        String::from_utf8_lossy(&order_out.stderr)
+    );
+    let order_md = String::from_utf8(order_out.stdout).unwrap();
+    assert!(
+        order_md.contains("## Blast Radius: `Order` (json-schema — `schemas/order.schema.json:1`)"),
+        "expected one-line JSON schema with trailing blank lines to stay single-line:\n{}",
+        order_md
+    );
+
+    let user_out = Command::new(bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--no-cache",
+            "blast-radius",
+            "schemas/user.schema.json",
+            "User",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        user_out.status.success(),
+        "user schema blast-radius failed: {}",
+        String::from_utf8_lossy(&user_out.stderr)
+    );
+    let user_md = String::from_utf8(user_out.stdout).unwrap();
+    assert!(
+        user_md.contains("## Blast Radius: `User` (json-schema — `schemas/user.schema.json:1-4`)"),
+        "expected multiline JSON schema range without trailing blank line:\n{}",
+        user_md
+    );
+
+    // 6. Multiline Justfile export variables (backslash continuation & triple-quoted) should
+    //    report their full line ranges while single-line exports remain single-line.
+    write_file(
+        root,
+        "deploy.just",
+        "\
+export SINGLE := \"one\"
+
+export FLAGS := \\
+    \"--release\" \\
+    \"--locked\"
+
+export BANNER := '''
+line one
+key: not_a_recipe
+'''
+",
+    );
+    for (sym, expected) in [
+        ("SINGLE", "deploy.just:1"),
+        ("FLAGS", "deploy.just:3-5"),
+        ("BANNER", "deploy.just:7-10"),
+    ] {
+        let out = Command::new(bin)
+            .args([
+                "--root",
+                root.to_str().unwrap(),
+                "--no-cache",
+                "blast-radius",
+                "deploy.just",
+                sym,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "deploy.just blast-radius for {} failed: {}",
+            sym,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let md = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            md.contains(&format!(
+                "## Blast Radius: `{}` (just — `{}`)",
+                sym, expected
+            )),
+            "expected `{}` for export `{}`:\n{}",
+            expected,
+            sym,
+            md
+        );
+    }
 }
