@@ -2381,3 +2381,149 @@ fn test_review_round6_native_globset_braces_empty_branch_posix_class_and_deep_su
         deep_suf_json
     );
 }
+
+#[test]
+fn test_review_round7_dir_glob_parent_agreement_symlink_prefix_and_whole_checkout_snapshot() {
+    let dir = TempDir::new().unwrap();
+    let parent = dir.path().join("repo");
+    fs::create_dir_all(&parent).unwrap();
+    git(&parent, &["init", "-b", "main"]);
+    write_file(&parent, ".gitignore", ".worktrees/\ncheckouts\n");
+    write_file(&parent, "src/main.rs", "fn main() {}\n");
+    // Parent tracks `packages/app/src/main.rs` alongside submodule `packages/dep/src/lib.rs`
+    write_file(
+        &parent,
+        "packages/app/src/main.rs",
+        "fn parent_pkg_main() {}\n",
+    );
+    git(&parent, &["add", "."]);
+    git(&parent, &["commit", "-m", "init"]);
+
+    let dep_src = dir.path().join("r7_dep_src");
+    fs::create_dir_all(&dep_src).unwrap();
+    git(&dep_src, &["init", "-b", "main"]);
+    write_file(
+        &dep_src,
+        "src/lib.rs",
+        "pub fn dep_dir_dead() -> i32 { 1 }\n",
+    );
+    write_file(
+        &dep_src,
+        "other/other.rs",
+        "pub fn dep_other_dead() -> i32 { 2 }\n",
+    );
+    git(&dep_src, &["add", "."]);
+    git(&dep_src, &["commit", "-m", "init dep"]);
+    git(
+        &parent,
+        &[
+            "submodule",
+            "add",
+            dep_src.to_str().unwrap(),
+            "packages/dep",
+        ],
+    );
+    git(&parent, &["commit", "-m", "add dep"]);
+
+    git(
+        &parent,
+        &["worktree", "add", "-b", "pr-1", ".worktrees/pr-1"],
+    );
+    let wt1 = parent.join(".worktrees/pr-1");
+    write_file(&wt1, "src/lib.rs", "pub fn wt_target_dead() -> i32 { 3 }\n");
+    write_file(
+        &wt1,
+        "src/other.rs",
+        "pub fn wt_excluded_dead() -> i32 { 4 }\n",
+    );
+
+    let bin = env!("CARGO_BIN_EXE_kagami");
+
+    // 1. `packages/*/src` with matching `src/` directory in BOTH parent and submodule:
+    //    parent file does not match parent's `resolve_path_filters("packages/*/src")`, so
+    //    must select `packages/dep` (`src/lib.rs`) without false multi-root conflict!
+    let dir_glob = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "dead",
+            "--path",
+            "packages/*/src",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dir_glob.status.success(),
+        "packages/*/src must not falsely conflict with parent packages/app/src: {}",
+        String::from_utf8_lossy(&dir_glob.stderr)
+    );
+    let dir_json: serde_json::Value = serde_json::from_slice(&dir_glob.stdout).unwrap();
+    let dir_syms = dir_json["symbols"].as_array().unwrap();
+    assert!(
+        dir_syms
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("dep_dir_dead")),
+        "expected dep_dir_dead under packages/*/src: {}",
+        dir_json
+    );
+    assert!(
+        !dir_syms
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("dep_other_dead")),
+        "other/other.rs must remain excluded: {}",
+        dir_json
+    );
+
+    // 2. Symlinked literal prefix `checkouts -> .worktrees` keeps exact file scope (does NOT
+    //    collapse to empty whole-checkout sentinel and include `src/other.rs`).
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(parent.join(".worktrees"), parent.join("checkouts")).unwrap();
+        let sym_glob = Command::new(bin)
+            .current_dir(&parent)
+            .args([
+                "--no-cache",
+                "dead",
+                "--path",
+                "checkouts/pr-*/src/lib.rs",
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            sym_glob.status.success(),
+            "checkouts/pr-*/src/lib.rs failed: {}",
+            String::from_utf8_lossy(&sym_glob.stderr)
+        );
+        let sym_json: serde_json::Value = serde_json::from_slice(&sym_glob.stdout).unwrap();
+        let sym_arr = sym_json["symbols"].as_array().unwrap();
+        assert!(
+            sym_arr
+                .iter()
+                .any(|s| s["symbol"].as_str() == Some("wt_target_dead")
+                    && s["file"].as_str() == Some("src/lib.rs")),
+            "expected wt_target_dead from symlinked checkout glob: {}",
+            sym_json
+        );
+        assert!(
+            !sym_arr
+                .iter()
+                .any(|s| s["symbol"].as_str() == Some("wt_excluded_dead")),
+            "symlinked checkout glob must not lose file scope and include src/other.rs: {}",
+            sym_json
+        );
+    }
+
+    // 3. Whole-checkout glob `.worktrees/pr-*` produces empty unrestricted `paths` so
+    //    `blast-radius` can reuse the full `.kagami/graph.bin` snapshot cache.
+    let whole_res = resolve_target_root(&parent, &[".worktrees/pr-*".to_string()], None).unwrap();
+    assert_eq!(whole_res.root, wt1.canonicalize().unwrap());
+    assert!(
+        whole_res.paths.is_empty(),
+        "whole-checkout glob should yield unrestricted paths for snapshot cache reuse, got {:?}",
+        whole_res.paths
+    );
+}

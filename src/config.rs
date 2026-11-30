@@ -438,6 +438,7 @@ impl WildcardRootScan<'_> {
         &mut self,
         cur_dir: &Path,
         active_root: &Path,
+        active_lexical_root: &Path,
         active_is_nested: bool,
         inside_base_dir: bool,
         inside_literal_dir: bool,
@@ -496,7 +497,14 @@ impl WildcardRootScan<'_> {
                     if pattern_prefix_matches_nested(self.rel_clean, &dir_rel) {
                         self.record_prefix_nested_root(&canon_child);
                     }
-                    self.walk(&path, &canon_child, true, next_base_dir, next_lit_dir);
+                    self.walk(
+                        &path,
+                        &canon_child,
+                        &path,
+                        true,
+                        next_base_dir,
+                        next_lit_dir,
+                    );
                     continue;
                 }
                 if is_skipped_glob_dir(&name) {
@@ -505,6 +513,7 @@ impl WildcardRootScan<'_> {
                 self.walk(
                     &path,
                     active_root,
+                    active_lexical_root,
                     active_is_nested,
                     next_base_dir,
                     next_lit_dir,
@@ -514,31 +523,43 @@ impl WildcardRootScan<'_> {
                     continue;
                 };
                 let rel_base_str = rel_from_base.to_string_lossy().replace('\\', "/");
-                let rel_from_active = || {
-                    active_is_nested.then(|| {
-                        path.strip_prefix(active_root)
-                            .map(|p| p.to_string_lossy().replace('\\', "/"))
-                            .unwrap_or_default()
-                    })
+                let rel_from_active = || -> Option<String> {
+                    if !active_is_nested {
+                        return None;
+                    }
+                    let rel = path
+                        .strip_prefix(active_lexical_root)
+                        .or_else(|_| path.strip_prefix(active_root))
+                        .ok()?;
+                    let s = rel.to_string_lossy().replace('\\', "/");
+                    (!s.is_empty()).then_some(s)
                 };
 
                 if let Some(lit_matcher) = self.literal_bracket_matcher
-                    && (inside_literal_dir || lit_matcher.matches(&rel_base_str))
+                    && ((active_is_nested && inside_literal_dir)
+                        || lit_matcher.matches(&rel_base_str))
                 {
-                    Self::record_match(
-                        &mut self.literal_file_roots,
-                        active_root,
-                        active_is_nested,
-                        rel_from_active(),
-                    );
+                    let rel = rel_from_active();
+                    if !active_is_nested || rel.is_some() {
+                        Self::record_match(
+                            &mut self.literal_file_roots,
+                            active_root,
+                            active_is_nested,
+                            rel,
+                        );
+                    }
                 }
-                if inside_base_dir || self.base_matcher.matches(&rel_base_str) {
-                    Self::record_match(
-                        &mut self.file_roots,
-                        active_root,
-                        active_is_nested,
-                        rel_from_active(),
-                    );
+                if (active_is_nested && inside_base_dir) || self.base_matcher.matches(&rel_base_str)
+                {
+                    let rel = rel_from_active();
+                    if !active_is_nested || rel.is_some() {
+                        Self::record_match(
+                            &mut self.file_roots,
+                            active_root,
+                            active_is_nested,
+                            rel,
+                        );
+                    }
                 }
             }
         }
@@ -674,9 +695,10 @@ fn resolve_target_entries(base_root: &Path, raw: &str) -> Vec<SingleTarget> {
             dir_roots: Vec::new(),
             prefix_nested_roots: Vec::new(),
         };
-        scan.walk(&probe_path, base_root, false, false, false);
+        scan.walk(&probe_path, base_root, base_root, false, false, false);
 
-        let file_matches = if !scan.literal_file_roots.is_empty() {
+        let used_literal_brackets = !scan.literal_file_roots.is_empty();
+        let file_matches = if used_literal_brackets {
             scan.literal_file_roots
         } else {
             scan.file_roots
@@ -684,6 +706,17 @@ fn resolve_target_entries(base_root: &Path, raw: &str) -> Vec<SingleTarget> {
 
         if !file_matches.is_empty() {
             if file_matches.iter().any(|m| m.is_nested) {
+                if file_matches.len() == 1
+                    && !used_literal_brackets
+                    && scan.dir_roots.contains(&file_matches[0].root)
+                {
+                    return vec![SingleTarget {
+                        root: file_matches[0].root.clone(),
+                        rebased: String::new(),
+                        is_nested: true,
+                        raw: raw.to_string(),
+                    }];
+                }
                 let mut out = Vec::new();
                 for m in file_matches {
                     if m.is_nested {
