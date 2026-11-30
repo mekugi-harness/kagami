@@ -3,7 +3,7 @@ use crate::model::{
     Confidence, Edge, EdgeKind, FileDocRef, FileExtract, Language, RawDocRef, Symbol, SymbolKind,
     UnresolvedDocLink,
 };
-use globset::GlobSet;
+use globset::{GlobBuilder, GlobSet};
 use rustc_hash::FxHashSet;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -123,6 +123,7 @@ pub fn resolve_markdown_graph(
     by_file_name: &HashMap<(&str, &str), String>,
     by_lang_name: &HashMap<(Language, &str), Vec<String>>,
     by_lang_qname: &HashMap<(Language, &str), Vec<String>>,
+    rust_crate_src_dirs: &HashMap<String, (String, String)>,
     edges: &mut Vec<Edge>,
     seen: &mut FxHashSet<(String, String, EdgeKind)>,
 ) -> MarkdownResolutionResult {
@@ -239,6 +240,8 @@ pub fn resolve_markdown_graph(
         }
     };
 
+    let go_modules = discover_go_modules(root, extracts, &mut watched_paths, &mut seen_watched);
+
     // 1. Forward linking for every Markdown file
     for ext in extracts {
         if ext.lang != Language::Markdown {
@@ -316,7 +319,12 @@ pub fn resolve_markdown_graph(
                         .get(resolved_file.as_str())
                         .copied()
                         .unwrap_or(1);
-                    if start_l == 0 || start_l > max_lines || end_l > max_lines {
+                    if start_l == 0
+                        || end_l == 0
+                        || end_l < start_l
+                        || start_l > max_lines
+                        || end_l > max_lines
+                    {
                         push_unresolved(
                             from_symbol_id,
                             &ext.file,
@@ -395,6 +403,56 @@ pub fn resolve_markdown_graph(
                             *line,
                             false,
                         );
+                    } else {
+                        push_unresolved(
+                            from_symbol_id,
+                            &ext.file,
+                            *line,
+                            raw_target.clone(),
+                            "broken_anchor",
+                            Confidence::Exact,
+                        );
+                    }
+                } else if known_files.contains(resolved.as_str()) {
+                    section_files
+                        .entry(from_symbol_id.as_str())
+                        .or_default()
+                        .insert(resolved.clone());
+                    doc_files.insert(resolved.clone());
+                    if let Some((start_l, end_l)) = parse_line_fragment(slug) {
+                        let max_lines = file_line_counts
+                            .get(resolved.as_str())
+                            .copied()
+                            .unwrap_or(1);
+                        if start_l == 0
+                            || end_l == 0
+                            || end_l < start_l
+                            || start_l > max_lines
+                            || end_l > max_lines
+                        {
+                            push_unresolved(
+                                from_symbol_id,
+                                &ext.file,
+                                *line,
+                                raw_target.clone(),
+                                "broken_anchor",
+                                Confidence::Exact,
+                            );
+                        } else if let Some(sym) =
+                            find_innermost_symbol(&symbols_by_file, &resolved, start_l)
+                        {
+                            push_edge(
+                                from_symbol_id.clone(),
+                                sym.id.clone(),
+                                EdgeKind::DocRef,
+                                Confidence::Exact,
+                                &ext.file,
+                                *line,
+                                true,
+                            );
+                        } else {
+                            push_file_ref(from_symbol_id, &resolved, *line, Confidence::Exact);
+                        }
                     } else {
                         push_unresolved(
                             from_symbol_id,
@@ -530,8 +588,10 @@ pub fn resolve_markdown_graph(
             }
         }
 
-        // Pass 3: Tier 3 Inline Backtick Code Spans
-        for r in &ext.doc_refs {
+        // Pass 3a: Tier 3 Inline Backtick path / path:line / path::Symbol spans first so
+        // section_files and doc_files are order-independent for Tiers 3b/3c.
+        let mut handled_inline_indices: HashSet<usize> = HashSet::new();
+        for (r_idx, r) in ext.doc_refs.iter().enumerate() {
             let RawDocRef::InlineCode {
                 from_symbol_id,
                 text,
@@ -551,6 +611,7 @@ pub fn resolve_markdown_graph(
                 && let Some(resolved) =
                     match_repo_file(&ext.file, lhs, known_files, &basename_to_files)
             {
+                handled_inline_indices.insert(r_idx);
                 section_files
                     .entry(from_symbol_id.as_str())
                     .or_default()
@@ -582,6 +643,7 @@ pub fn resolve_markdown_graph(
                 && let Some(resolved) =
                     match_repo_file(&ext.file, lhs, known_files, &basename_to_files)
             {
+                handled_inline_indices.insert(r_idx);
                 section_files
                     .entry(from_symbol_id.as_str())
                     .or_default()
@@ -611,6 +673,7 @@ pub fn resolve_markdown_graph(
                 && let Some(resolved) =
                     match_repo_file(&ext.file, trimmed, known_files, &basename_to_files)
             {
+                handled_inline_indices.insert(r_idx);
                 if let Some(&doc_id) = doc_by_file.get(resolved.as_str()) {
                     push_edge(
                         from_symbol_id.clone(),
@@ -629,6 +692,24 @@ pub fn resolve_markdown_graph(
                     doc_files.insert(resolved.clone());
                     push_file_ref(from_symbol_id, &resolved, *line, Confidence::Resolved);
                 }
+            }
+        }
+
+        // Pass 3b/3c: Tier 3 Inline Backtick qualified symbols & code-shaped bare identifiers
+        for (r_idx, r) in ext.doc_refs.iter().enumerate() {
+            if handled_inline_indices.contains(&r_idx) {
+                continue;
+            }
+            let RawDocRef::InlineCode {
+                from_symbol_id,
+                text,
+                line,
+            } = r
+            else {
+                continue;
+            };
+            let trimmed = text.trim();
+            if trimmed.contains(' ') {
                 continue;
             }
 
@@ -784,6 +865,78 @@ pub fn resolve_markdown_graph(
                             *line,
                             true,
                         );
+                        continue;
+                    }
+                }
+                // Rust module-qualified fence refs (e.g. `use kagami::graph::blast::analyze_blast_radius;`)
+                if *lang == Language::Rust
+                    && let Some(ids) = by_lang_name.get(&(Language::Rust, target_name.as_str()))
+                {
+                    let cands: Vec<&Symbol> = ids
+                        .iter()
+                        .filter_map(|id| symbols.get(id))
+                        .filter(|s| {
+                            s.kind != SymbolKind::Method
+                                && rust_mod_path_matches_file(q, &s.file, rust_crate_src_dirs)
+                        })
+                        .collect();
+                    let preferred: Vec<&Symbol> = if cands.len() > 1 {
+                        let crate_prefix = q.split("::").next().unwrap_or("").replace('-', "_");
+                        let narrowed: Vec<&Symbol> = cands
+                            .iter()
+                            .copied()
+                            .filter(|s| {
+                                rust_crate_dir_name(&s.file).is_some_and(|cd| cd == crate_prefix)
+                            })
+                            .collect();
+                        if !narrowed.is_empty() {
+                            narrowed
+                        } else {
+                            cands
+                        }
+                    } else {
+                        cands
+                    };
+                    if let Some(target) = narrow_unique_candidate(
+                        &preferred,
+                        section_files.get(from_symbol_id.as_str()),
+                        &doc_files,
+                    ) {
+                        push_edge(
+                            from_symbol_id.clone(),
+                            target.id.clone(),
+                            EdgeKind::DocRef,
+                            Confidence::Resolved,
+                            &ext.file,
+                            *line,
+                            true,
+                        );
+                        continue;
+                    }
+                }
+                // Go import-qualified fence refs (e.g. `import "example.com/mod/pkg/engine"; engine.Compute()`)
+                if *lang == Language::Go
+                    && let Some(ids) = by_lang_name.get(&(Language::Go, target_name.as_str()))
+                {
+                    let cands: Vec<&Symbol> = ids
+                        .iter()
+                        .filter_map(|id| symbols.get(id))
+                        .filter(|s| go_import_matches_symbol(q, s, &go_modules))
+                        .collect();
+                    if let Some(target) = narrow_unique_candidate(
+                        &cands,
+                        section_files.get(from_symbol_id.as_str()),
+                        &doc_files,
+                    ) {
+                        push_edge(
+                            from_symbol_id.clone(),
+                            target.id.clone(),
+                            EdgeKind::DocRef,
+                            Confidence::Resolved,
+                            &ext.file,
+                            *line,
+                            true,
+                        );
                     }
                 }
             } else if let Some(ids) = by_lang_name.get(&(*lang, target_name.as_str())) {
@@ -829,10 +982,6 @@ pub fn resolve_markdown_graph(
             .or_else(|| ext.symbols.first())
             .map(|s| s.id.clone());
         for imp in &ext.md_imports {
-            let resolved = resolve_doc_or_repo_path(&ext.file, &imp.raw_path, known_files);
-            let Some(&doc_id) = doc_by_file.get(resolved.as_str()) else {
-                continue;
-            };
             let from_id = imp
                 .from_symbol_id
                 .as_ref()
@@ -840,6 +989,31 @@ pub fn resolve_markdown_graph(
                 .cloned()
                 .or_else(|| fallback_owner.clone());
             let Some(from_id) = from_id else {
+                continue;
+            };
+            if ext.lang == Language::Go {
+                for doc_id in match_go_embed_docs(
+                    root,
+                    &ext.file,
+                    &imp.raw_path,
+                    &doc_by_file,
+                    &mut watched_paths,
+                    &mut seen_watched,
+                ) {
+                    push_edge(
+                        from_id.clone(),
+                        doc_id.to_string(),
+                        EdgeKind::Imports,
+                        imp.confidence,
+                        &ext.file,
+                        imp.line,
+                        true,
+                    );
+                }
+                continue;
+            }
+            let resolved = resolve_doc_or_repo_path(&ext.file, &imp.raw_path, known_files);
+            let Some(&doc_id) = doc_by_file.get(resolved.as_str()) else {
                 continue;
             };
             push_edge(
@@ -859,6 +1033,367 @@ pub fn resolve_markdown_graph(
         file_doc_refs,
         watched_paths,
     }
+}
+
+/// Discover Go module root directories and their `module` paths from `go.mod` files.
+/// Returned sorted by longest `mod_dir` first so nested modules win over parent modules.
+fn discover_go_modules(
+    root: Option<&Path>,
+    extracts: &[FileExtract],
+    watched: &mut Vec<(String, bool)>,
+    seen_watched: &mut HashSet<String>,
+) -> Vec<(String, String)> {
+    let Some(repo_root) = root else {
+        return Vec::new();
+    };
+    let mut checked_dirs: HashSet<String> = HashSet::new();
+    let mut modules: Vec<(String, String)> = Vec::new();
+
+    for ext in extracts {
+        if ext.lang != Language::Go {
+            continue;
+        }
+        let mut dir = ext
+            .file
+            .rsplit_once('/')
+            .map(|(d, _)| d.to_string())
+            .unwrap_or_default();
+        loop {
+            if !checked_dirs.insert(dir.clone()) {
+                break;
+            }
+            let rel_mod = if dir.is_empty() {
+                "go.mod".to_string()
+            } else {
+                format!("{}/go.mod", dir)
+            };
+            let full = repo_root.join(&rel_mod);
+            let exists = full.is_file();
+            if seen_watched.insert(rel_mod.clone()) {
+                watched.push((rel_mod, exists));
+            }
+            if exists
+                && let Ok(content) = std::fs::read_to_string(&full)
+                && let Some(mod_path) = parse_go_mod_module_path(&content)
+            {
+                modules.push((dir.clone(), mod_path));
+            }
+            if dir.is_empty() {
+                break;
+            }
+            dir = dir
+                .rsplit_once('/')
+                .map(|(parent, _)| parent.to_string())
+                .unwrap_or_default();
+        }
+    }
+
+    modules.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    modules
+}
+
+fn parse_go_mod_module_path(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("module")
+            && rest.starts_with([' ', '\t'])
+        {
+            let without_comment = rest.split("//").next().unwrap_or(rest).trim();
+            let path = without_comment.trim_matches('"').trim_matches('`').trim();
+            if !path.is_empty() {
+                return Some(path.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Check whether `doc_file` crosses a nested Go module boundary (`go.mod` in an intermediate
+/// subdirectory strictly below the embedding Go file's directory). Go's `//go:embed` skips
+/// subdirectories containing their own `go.mod`.
+fn crosses_nested_go_module(
+    root: Option<&Path>,
+    embed_dir: &str,
+    doc_file: &str,
+    watched: &mut Vec<(String, bool)>,
+    seen_watched: &mut HashSet<String>,
+) -> bool {
+    let Some(repo_root) = root else {
+        return false;
+    };
+    let rel = if embed_dir.is_empty() {
+        doc_file
+    } else if let Some(rest) = doc_file.strip_prefix(&format!("{}/", embed_dir)) {
+        rest
+    } else {
+        return false;
+    };
+    let mut acc = embed_dir.to_string();
+    let segs: Vec<&str> = rel.split('/').collect();
+    // Only check intermediate directories strictly below `embed_dir` (exclude the filename itself).
+    for seg in segs.iter().take(segs.len().saturating_sub(1)) {
+        if !acc.is_empty() {
+            acc.push('/');
+        }
+        acc.push_str(seg);
+        let rel_mod = format!("{}/go.mod", acc);
+        let exists = repo_root.join(&rel_mod).is_file();
+        if seen_watched.insert(rel_mod.clone()) {
+            watched.push((rel_mod, exists));
+        }
+        if exists {
+            return true;
+        }
+    }
+    false
+}
+
+/// Match a Go `//go:embed` pattern (literal file, directory, or Go `path.Match` glob)
+/// against indexed Markdown documents, respecting Go's nested-module exclusion rule.
+fn match_go_embed_docs<'a>(
+    root: Option<&Path>,
+    current_file: &str,
+    raw_pattern: &str,
+    doc_by_file: &HashMap<&str, &'a str>,
+    watched: &mut Vec<(String, bool)>,
+    seen_watched: &mut HashSet<String>,
+) -> Vec<&'a str> {
+    let (include_hidden, pat_raw) = match raw_pattern.strip_prefix("all:") {
+        Some(rest) => (true, rest),
+        None => (false, raw_pattern),
+    };
+    let embed_dir = current_file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let pat_norm = resolve_lexical_path(current_file, pat_raw);
+    if pat_norm.is_empty() {
+        return Vec::new();
+    }
+    let is_glob = pat_norm.contains('*') || pat_norm.contains('?') || pat_norm.contains('[');
+    let mut matched: Vec<(&str, &'a str)> = Vec::new();
+
+    if !is_glob {
+        if let Some(&doc_id) = doc_by_file.get(pat_norm.as_str())
+            && !crosses_nested_go_module(root, embed_dir, &pat_norm, watched, seen_watched)
+        {
+            matched.push((pat_norm.as_str(), doc_id));
+        }
+        let dir_prefix = format!("{}/", pat_norm);
+        for (&doc_file, &doc_id) in doc_by_file {
+            if let Some(tail) = doc_file.strip_prefix(&dir_prefix)
+                && (include_hidden
+                    || !tail
+                        .split('/')
+                        .any(|seg| seg.starts_with('.') || seg.starts_with('_')))
+                && !crosses_nested_go_module(root, embed_dir, doc_file, watched, seen_watched)
+            {
+                matched.push((doc_file, doc_id));
+            }
+        }
+    } else {
+        let go_glob = collapse_go_glob_stars(&pat_norm);
+        if let Ok(glob) = GlobBuilder::new(&go_glob).literal_separator(true).build() {
+            let matcher = glob.compile_matcher();
+            for (&doc_file, &doc_id) in doc_by_file {
+                if matcher.is_match(doc_file) {
+                    if !crosses_nested_go_module(root, embed_dir, doc_file, watched, seen_watched) {
+                        matched.push((doc_file, doc_id));
+                    }
+                    continue;
+                }
+                // In Go, `//go:embed guides/*` also recursively embeds any matched subdirectory.
+                for (pos, b) in doc_file.bytes().enumerate() {
+                    if b == b'/' {
+                        let ancestor = &doc_file[..pos];
+                        let tail = &doc_file[pos + 1..];
+                        if matcher.is_match(ancestor)
+                            && (include_hidden
+                                || !tail
+                                    .split('/')
+                                    .any(|seg| seg.starts_with('.') || seg.starts_with('_')))
+                        {
+                            if !crosses_nested_go_module(
+                                root,
+                                embed_dir,
+                                doc_file,
+                                watched,
+                                seen_watched,
+                            ) {
+                                matched.push((doc_file, doc_id));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    matched.sort_unstable_by_key(|&(doc_file, _)| doc_file);
+    matched.dedup_by_key(|&mut (doc_file, _)| doc_file);
+    matched.into_iter().map(|(_, id)| id).collect()
+}
+
+/// Collapse consecutive `*` runs into a single `*` so Go's `path.Match` semantics hold
+/// (`**` matches a single path segment in Go, never zero or multiple directories).
+fn collapse_go_glob_stars(pat: &str) -> String {
+    let mut out = String::with_capacity(pat.len());
+    let mut prev_star = false;
+    for ch in pat.chars() {
+        if ch == '*' {
+            if !prev_star {
+                out.push('*');
+                prev_star = true;
+            }
+        } else {
+            out.push(ch);
+            prev_star = false;
+        }
+    }
+    out
+}
+
+fn rust_crate_dir_name(sym_file: &str) -> Option<String> {
+    let (prefix, _) = sym_file.split_once("/src/")?;
+    let dir = prefix.rsplit('/').next().unwrap_or(prefix);
+    if dir.is_empty() {
+        None
+    } else {
+        Some(dir.replace('-', "_"))
+    }
+}
+
+fn rust_file_mod_segs<'a>(sym_file: &'a str, src_dir: Option<&str>) -> Option<Vec<&'a str>> {
+    let rel = if let Some(sd) = src_dir {
+        if sd.is_empty() {
+            sym_file
+        } else {
+            sym_file.strip_prefix(&format!("{}/", sd))?
+        }
+    } else if let Some((_, rest)) = sym_file.split_once("/src/") {
+        rest
+    } else if let Some(rest) = sym_file.strip_prefix("src/") {
+        rest
+    } else {
+        sym_file
+    };
+    let no_ext = rel.strip_suffix(".rs").unwrap_or(rel);
+    let mut segs: Vec<&str> = no_ext.split('/').filter(|s| !s.is_empty()).collect();
+    if matches!(segs.last().copied(), Some("mod" | "lib" | "main")) {
+        segs.pop();
+    }
+    Some(segs)
+}
+
+fn is_rust_binary_file(sym_file: &str) -> bool {
+    sym_file == "main.rs"
+        || sym_file.ends_with("/main.rs")
+        || sym_file.starts_with("src/bin/")
+        || sym_file.contains("/src/bin/")
+}
+
+fn rust_mod_path_matches_file(
+    q: &str,
+    sym_file: &str,
+    rust_crate_src_dirs: &HashMap<String, (String, String)>,
+) -> bool {
+    let raw_segs: Vec<&str> = q.split("::").filter(|s| !s.is_empty()).collect();
+    if raw_segs.is_empty() {
+        return false;
+    }
+    let had_crate_prefix = matches!(raw_segs[0], "crate" | "self" | "super");
+    let q_segs: Vec<&str> = raw_segs
+        .into_iter()
+        .skip_while(|s| matches!(*s, "crate" | "self" | "super"))
+        .collect();
+    if !had_crate_prefix
+        && q_segs
+            .first()
+            .is_some_and(|s| matches!(*s, "std" | "core" | "alloc"))
+    {
+        return false;
+    }
+
+    if !had_crate_prefix && !rust_crate_src_dirs.is_empty() {
+        let Some(first) = q_segs.first() else {
+            return false;
+        };
+        let crate_ident = first.replace('-', "_");
+        if let Some((src_dir, lib_file)) = rust_crate_src_dirs.get(&crate_ident) {
+            if is_rust_binary_file(sym_file) {
+                return false;
+            }
+            if q_segs.len() == 1 {
+                return !lib_file.is_empty() && sym_file == lib_file;
+            }
+            let Some(file_segs) = rust_file_mod_segs(sym_file, Some(src_dir.as_str())) else {
+                return false;
+            };
+            return q_segs[1..] == file_segs[..];
+        }
+        // Not a known Cargo crate name: allow exact module-relative match (e.g. `use api::run_api;`
+        // matching `src/api.rs`), while rejecting unknown-crate paths like `other_crate::api::run_api`.
+        let Some(file_segs) = rust_file_mod_segs(sym_file, None) else {
+            return false;
+        };
+        return !file_segs.is_empty() && q_segs == file_segs;
+    }
+
+    let Some(file_segs) = rust_file_mod_segs(sym_file, None) else {
+        return false;
+    };
+    if file_segs.is_empty() {
+        if had_crate_prefix && q_segs.is_empty() {
+            return true;
+        }
+        if !had_crate_prefix && q_segs.len() == 1 {
+            return !is_rust_binary_file(sym_file)
+                && rust_crate_dir_name(sym_file)
+                    .is_some_and(|cd| cd == q_segs[0].replace('-', "_"));
+        }
+        return false;
+    }
+
+    if q_segs == file_segs {
+        return true;
+    }
+    !had_crate_prefix
+        && !is_rust_binary_file(sym_file)
+        && q_segs.len() == file_segs.len() + 1
+        && q_segs[1..] == file_segs
+}
+
+fn go_import_matches_symbol(q: &str, sym: &Symbol, go_modules: &[(String, String)]) -> bool {
+    if sym.kind == SymbolKind::Method {
+        return false;
+    }
+    if !q.contains('/') {
+        return sym.package_or_module == q;
+    }
+    let dir = sym.file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    // When go.mod is present for this file, require an exact module import path match so
+    // external examples (e.g. `example.com/vendor/tools`) never match local root packages.
+    for (mod_dir, mod_path) in go_modules {
+        if mod_dir.is_empty() {
+            let expected = if dir.is_empty() {
+                mod_path.clone()
+            } else {
+                format!("{}/{}", mod_path, dir)
+            };
+            return q == expected;
+        }
+        if dir == mod_dir {
+            return q == mod_path;
+        }
+        if let Some(sub) = dir.strip_prefix(&format!("{}/", mod_dir)) {
+            return q == format!("{}/{}", mod_path, sub);
+        }
+    }
+    if dir.is_empty() {
+        return false;
+    }
+    let imp_tail = q.split('/').skip(1).collect::<Vec<_>>().join("/");
+    dir == q
+        || (!imp_tail.is_empty() && (dir == imp_tail || dir.ends_with(&format!("/{}", imp_tail))))
+        || q.ends_with(&format!("/{}", dir))
 }
 
 fn resolve_fence_import_target(
@@ -984,7 +1519,7 @@ fn parse_line_fragment(frag: &str) -> Option<(usize, usize)> {
     if let Some((a, b)) = rest.split_once("-L") {
         let start = a.parse::<usize>().ok()?;
         let end = b.parse::<usize>().ok()?;
-        Some((start, end.max(start)))
+        Some((start, end))
     } else {
         let line = rest.parse::<usize>().ok()?;
         Some((line, line))

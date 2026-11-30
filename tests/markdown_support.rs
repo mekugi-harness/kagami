@@ -1604,3 +1604,708 @@ mod tests {
         );
     }
 }
+
+#[test]
+fn test_markdown_edge_case_fixes() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    // 1. Two Rust modules with duplicate symbol names for testing:
+    //    - blast-radius direct DocRef priority over FileRef
+    //    - Rust fenced `use` resolution
+    //    - order-independent Tier 3 backtick section scoping
+    //    - frontmatter #L<n> code anchor resolution & out-of-range broken_anchor
+    write_file(
+        root,
+        "src/alpha.rs",
+        r#"pub fn shared_helper() -> i32 {
+    1
+}
+
+pub fn dup_handler() -> i32 {
+    shared_helper()
+}
+
+pub fn alpha_sibling() -> i32 {
+    2
+}
+"#,
+    );
+    write_file(
+        root,
+        "src/beta.rs",
+        r#"pub fn shared_helper() -> i32 {
+    10
+}
+
+pub fn dup_handler() -> i32 {
+    shared_helper()
+}
+"#,
+    );
+
+    // 2. Two Go packages with duplicate symbol names + //go:embed globs
+    write_file(
+        root,
+        "internal/alpha/run.go",
+        "package alpha\n\nfunc RunJob() int { return 1 }\n",
+    );
+    write_file(
+        root,
+        "internal/beta/run.go",
+        "package beta\n\nfunc RunJob() int { return 2 }\n",
+    );
+    write_file(
+        root,
+        "pkg/embedder/embed.go",
+        r#"package embedder
+
+import "embed"
+
+//go:embed guides/*.md all:notes/*.md
+var EmbeddedDocs embed.FS
+
+func main() {
+    _ = EmbeddedDocs
+}
+"#,
+    );
+    write_file(
+        root,
+        "pkg/embedder/guides/one.md",
+        "# Guide One\n\nEmbedded via glob.\n",
+    );
+    write_file(
+        root,
+        "pkg/embedder/guides/two.md",
+        "# Guide Two\n\nEmbedded via glob.\n",
+    );
+    write_file(
+        root,
+        "pkg/embedder/guides/nested/deep.md",
+        "# Deep Guide\n\nMust NOT match single-star guides/*.md.\n",
+    );
+    write_file(
+        root,
+        "pkg/embedder/notes/extra.md",
+        "# Extra Note\n\nEmbedded via all: glob.\n",
+    );
+
+    // 3. Docs exercising all forward/reverse/dead edge cases
+    write_file(
+        root,
+        "README.md",
+        r#"# Home
+
+See [Spec](docs/spec.md#both-file-and-symbol), [Fences](docs/fences.md), [Order](docs/order.md), and [Frontmatter](docs/fm.md).
+"#,
+    );
+    write_file(
+        root,
+        "docs/spec.md",
+        r#"# Spec
+
+## Both File And Symbol
+
+Links both [alpha.rs](../src/alpha.rs) and [shared_helper](../src/alpha.rs#L1-L3) in the same section.
+"#,
+    );
+    write_file(
+        root,
+        "docs/fences.md",
+        r#"# Fences
+
+## Rust Use Only
+
+```rust
+use demo_crate::alpha::shared_helper;
+```
+
+## Go Import Call
+
+```go
+package example
+
+import "example.com/app/internal/alpha"
+
+func demo() {
+    alpha.RunJob()
+}
+```
+"#,
+    );
+    write_file(
+        root,
+        "docs/order.md",
+        r#"# Order Independence
+
+## Reversed Backticks
+
+Calls `dup_handler` before naming `src/alpha.rs` later in the same section.
+"#,
+    );
+    write_file(
+        root,
+        "docs/fm.md",
+        r#"---
+covers:
+  - src/alpha.rs#L1-L3
+  - src/alpha.rs#L999
+---
+# Frontmatter Line Anchors
+
+Valid and out-of-range code line anchors in frontmatter.
+"#,
+    );
+    write_file(
+        root,
+        "crate/tests/fixtures/broken_fixture.md",
+        "# Fixture\n\nBroken [missing](nope.md) link inside test fixture.\n",
+    );
+    write_file(
+        root,
+        "tests/AGENTS.md",
+        "# Test Agents\n\nBroken [missing-rule](missing_rule.md) link inside entrypoint.\n",
+    );
+
+    let cfg = KagamiConfig::default();
+    let files = discover_files(root, &cfg.build_ignore_globset().unwrap(), None).unwrap();
+    let graph = CodeGraph::build_for_graph_with_config(root, &files, true, &cfg.markdown).unwrap();
+    let snap = CodeGraph::try_load_cached_snapshot_with_config(root, &files, &cfg.markdown)
+        .expect("cached snapshot should exist");
+
+    let caller_opts = BlastOptions {
+        depth: 2,
+        direction: Direction::Callers,
+        cross_lang: true,
+        include_env: false,
+        include_tests: true,
+        include_docs: true,
+    };
+
+    // Fix 1: direct symbol DocRef takes priority over FileRef in the same section,
+    // while unrelated sibling in src/alpha.rs still gets FileRef:src/alpha.rs,
+    // and hop-2 README.md caller still propagates.
+    let blast_shared =
+        analyze_blast_radius(&graph, "src/alpha.rs", "shared_helper", &caller_opts).unwrap();
+    let spec_impact = blast_shared
+        .impacts
+        .iter()
+        .find(|i| i.symbol == "docs/spec.md#both-file-and-symbol")
+        .expect("expected docs/spec.md#both-file-and-symbol caller");
+    assert_eq!(
+        spec_impact.via_bridge, None,
+        "direct symbol DocRef must not be shadowed by FileRef: {:?}",
+        spec_impact
+    );
+    assert_eq!(spec_impact.confidence, Confidence::Exact);
+
+    let blast_sib =
+        analyze_blast_radius(&graph, "src/alpha.rs", "alpha_sibling", &caller_opts).unwrap();
+    let sib_spec = blast_sib
+        .impacts
+        .iter()
+        .find(|i| i.symbol == "docs/spec.md#both-file-and-symbol")
+        .expect("sibling should still receive FileRef from docs/spec.md");
+    assert_eq!(sib_spec.via_bridge.as_deref(), Some("FileRef:src/alpha.rs"));
+    assert!(
+        blast_sib
+            .impacts
+            .iter()
+            .any(|i| i.hop == 2 && i.file == "README.md"),
+        "hop-2 DocLink caller via FileRef must still propagate: {:?}",
+        blast_sib.impacts
+    );
+
+    // Fix 2: Rust fenced `use` and Go fenced `import` resolve cleanly at Resolved confidence
+    let rust_fence_impact = blast_shared
+        .impacts
+        .iter()
+        .find(|i| i.symbol == "docs/fences.md#rust-use-only")
+        .expect("expected Rust fenced `use` to resolve to src/alpha.rs::shared_helper");
+    assert_eq!(rust_fence_impact.confidence, Confidence::Resolved);
+    let blast_beta_shared =
+        analyze_blast_radius(&graph, "src/beta.rs", "shared_helper", &caller_opts).unwrap();
+    assert!(
+        !blast_beta_shared
+            .impacts
+            .iter()
+            .any(|i| i.symbol == "docs/fences.md#rust-use-only"),
+        "Rust fenced `use demo_crate::alpha::shared_helper` must not link to src/beta.rs"
+    );
+
+    let blast_go_alpha =
+        analyze_blast_radius(&graph, "internal/alpha/run.go", "RunJob", &caller_opts).unwrap();
+    let go_fence_impact = blast_go_alpha
+        .impacts
+        .iter()
+        .find(|i| i.symbol == "docs/fences.md#go-import-call")
+        .expect("expected Go fenced import call to resolve to internal/alpha/run.go::RunJob");
+    assert_eq!(go_fence_impact.confidence, Confidence::Resolved);
+    let blast_go_beta =
+        analyze_blast_radius(&graph, "internal/beta/run.go", "RunJob", &caller_opts).unwrap();
+    assert!(
+        !blast_go_beta
+            .impacts
+            .iter()
+            .any(|i| i.symbol == "docs/fences.md#go-import-call"),
+        "Go fenced import call must not link to internal/beta/run.go"
+    );
+
+    // Fix 3: Order-independent Tier 3 backtick section scoping
+    let blast_dup_alpha =
+        analyze_blast_radius(&graph, "src/alpha.rs", "dup_handler", &caller_opts).unwrap();
+    let order_impact = blast_dup_alpha
+        .impacts
+        .iter()
+        .find(|i| i.symbol == "docs/order.md#reversed-backticks")
+        .expect(
+            "expected reversed backtick section scoping to resolve dup_handler -> src/alpha.rs",
+        );
+    assert_eq!(
+        order_impact.via_bridge, None,
+        "direct section-scoped DocRef must win over FileRef: {:?}",
+        order_impact
+    );
+    assert_eq!(order_impact.confidence, Confidence::Resolved);
+
+    // Fix 5: Tier 2 frontmatter #L<n> code anchor resolves directly to shared_helper
+    let fm_impact = blast_shared
+        .impacts
+        .iter()
+        .find(|i| i.file == "docs/fm.md")
+        .expect("expected frontmatter src/alpha.rs#L1-L3 to resolve to shared_helper");
+    assert_eq!(fm_impact.confidence, Confidence::Exact);
+    assert_eq!(fm_impact.via_bridge, None);
+
+    // Fix 4, 5, 6 in `dead --kinds docs`:
+    // - //go:embed guides/*.md all:notes/*.md keeps one.md, two.md, extra.md alive (not nested/deep.md)
+    // - frontmatter src/alpha.rs#L999 emits broken_anchor (not broken_link)
+    // - fixture broken_fixture.md link is suppressed under prod, reported under all
+    // - entrypoint tests/AGENTS.md broken link IS still reported under prod
+    let prod_doc_opts = DeadOptions {
+        scope: DeadScope::Prod,
+        langs: Some(HashSet::from([Language::Markdown])),
+        allowlist: HashSet::new(),
+        include_clusters: true,
+        path_filter: None,
+        min_confidence: Confidence::Heuristic,
+        kinds: DeadKinds::Docs,
+    };
+    for rep in [
+        analyze_dead(&graph, &prod_doc_opts),
+        analyze_dead_snapshot(&snap, &prod_doc_opts),
+    ] {
+        let items: Vec<(&str, &str, &str)> = rep
+            .symbols
+            .iter()
+            .map(|s| (s.file.as_str(), s.symbol.as_str(), s.reason.as_str()))
+            .collect();
+        assert!(
+            !items
+                .iter()
+                .any(|(_, sym, _)| *sym == "pkg/embedder/guides/one.md"
+                    || *sym == "pkg/embedder/guides/two.md"
+                    || *sym == "pkg/embedder/notes/extra.md"),
+            "go:embed globs must keep matched docs alive: {:?}",
+            items
+        );
+        assert!(
+            items
+                .iter()
+                .any(|(_, sym, r)| *sym == "pkg/embedder/guides/nested/deep.md"
+                    && *r == "unreferenced"),
+            "single-star guides/*.md must not match nested/deep.md: {:?}",
+            items
+        );
+        assert!(
+            items.iter().any(|(f, sym, r)| *f == "docs/fm.md"
+                && *sym == "src/alpha.rs#L999"
+                && *r == "broken_anchor"),
+            "out-of-range frontmatter code line anchor must emit broken_anchor: {:?}",
+            items
+        );
+        assert!(
+            !items
+                .iter()
+                .any(|(f, _, _)| *f == "crate/tests/fixtures/broken_fixture.md"),
+            "broken links in non-entrypoint test fixtures must be suppressed in prod scope: {:?}",
+            items
+        );
+        assert!(
+            items.iter().any(|(f, sym, r)| *f == "tests/AGENTS.md"
+                && *sym == "missing_rule.md"
+                && *r == "broken_link"),
+            "broken links in entrypoint tests/AGENTS.md must still be reported in prod scope: {:?}",
+            items
+        );
+    }
+
+    let all_doc_opts = DeadOptions {
+        scope: DeadScope::All,
+        ..prod_doc_opts
+    };
+    for rep in [
+        analyze_dead(&graph, &all_doc_opts),
+        analyze_dead_snapshot(&snap, &all_doc_opts),
+    ] {
+        assert!(
+            rep.symbols
+                .iter()
+                .any(|s| s.file == "crate/tests/fixtures/broken_fixture.md"
+                    && s.symbol == "nope.md"
+                    && s.reason == "broken_link"),
+            "broken links in test fixtures should be reported under --scope all: {:?}",
+            rep.symbols
+        );
+    }
+}
+
+#[test]
+fn test_pr24_review_regressions() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    // 1. Rust crate with Cargo.toml + literal bracketed include_str!
+    write_file(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"my-crate\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        root,
+        "src/lib.rs",
+        r#"pub mod api;
+
+const BRACKET_DOC: &str = include_str!("../docs/guide[1].md");
+
+pub fn root_entry() -> &'static str {
+    BRACKET_DOC
+}
+
+pub fn main() {
+    let _ = root_entry();
+    let _ = api::run_api();
+}
+"#,
+    );
+    write_file(
+        root,
+        "src/main.rs",
+        "pub fn root_entry() -> &'static str {\n    \"binary\"\n}\n\nfn main() {\n    let _ = root_entry();\n}\n",
+    );
+    write_file(root, "src/api.rs", "pub fn run_api() -> i32 {\n    42\n}\n");
+    write_file(
+        root,
+        "docs/guide[1].md",
+        "# Bracket Guide\n\nLiterally named with brackets.\n",
+    );
+    write_file(
+        root,
+        "docs/guide1.md",
+        "# Unlinked Guide 1\n\nMust NOT match Rust include_str!(\"guide[1].md\").\n",
+    );
+
+    // 2. Go module with root package + rich //go:embed patterns + nested go.mod boundary
+    write_file(root, "go.mod", "module example.com/myrepo\n\ngo 1.22\n");
+    write_file(
+        root,
+        "tools.go",
+        r#"package tools
+
+import "embed"
+
+//go:embed all_docs chapters/chapter?.md "release notes/*.md" deep/**/intro.md
+var Assets embed.FS
+
+func LocalRootTool() int {
+    _ = Assets
+    return 1
+}
+
+func main() {
+    _ = LocalRootTool()
+}
+"#,
+    );
+    write_file(root, "all_docs/top.md", "# Top\n");
+    write_file(root, "all_docs/sub/nested.md", "# Nested\n");
+    write_file(
+        root,
+        "all_docs/submod/go.mod",
+        "module example.com/submod\n\ngo 1.22\n",
+    );
+    write_file(
+        root,
+        "all_docs/submod/module_doc.md",
+        "# Submodule Doc\n\nInside a nested Go module; parent //go:embed must skip it.\n",
+    );
+    write_file(root, "chapters/chapter1.md", "# Chapter 1\n");
+    write_file(root, "release notes/v1.md", "# Release v1\n");
+    write_file(root, "notes/v1.md", "# Unrelated Notes\n");
+    write_file(root, "deep/intro.md", "# Zero-level Deep Intro\n");
+    write_file(root, "deep/one/intro.md", "# One-level Deep Intro\n");
+    write_file(root, "deep/one/two/intro.md", "# Two-level Deep Intro\n");
+
+    // 3. Docs testing all review regressions
+    write_file(
+        root,
+        "README.md",
+        r#"---
+covers:
+  - src/api.rs#L2-L0
+---
+# Review Regressions
+
+Bad [reversed anchor](src/api.rs#L2-L0).
+
+## Wrong Rust Crate
+
+```rust
+use other_crate::api::run_api;
+```
+
+## Snippet Local Rust Mod
+
+```rust
+mod api {
+    pub fn run_api() -> i32 {
+        0
+    }
+}
+use api::run_api;
+fn demo() {
+    let _ = run_api();
+}
+```
+
+## Module Relative Rust Import
+
+```rust
+use api::run_api;
+```
+
+## Root Rust Crate Item
+
+Also mentions `src/main.rs` so section scoping would prefer `main.rs` if binary wasn't excluded.
+
+```rust
+use my_crate::root_entry;
+```
+
+## Function Local Rust Alias
+
+```rust
+fn example() {
+    use my_crate::api::run_api as local_run;
+    let _ = local_run();
+}
+```
+
+## External Go Example
+
+```go
+package ext
+
+import "example.com/vendor/tools"
+
+func demo() {
+    tools.LocalRootTool()
+}
+```
+
+## Local Go Example
+
+```go
+package caller
+
+import "example.com/myrepo"
+
+func demo() {
+    myrepo.LocalRootTool()
+}
+```
+"#,
+    );
+
+    let cfg = KagamiConfig::default();
+    let files = discover_files(root, &cfg.build_ignore_globset().unwrap(), None).unwrap();
+    let graph = CodeGraph::build_for_graph_with_config(root, &files, true, &cfg.markdown).unwrap();
+    let snap = CodeGraph::try_load_cached_snapshot_with_config(root, &files, &cfg.markdown)
+        .expect("cached snapshot should exist");
+
+    let caller_opts = BlastOptions {
+        depth: 1,
+        direction: Direction::Callers,
+        cross_lang: true,
+        include_env: false,
+        include_tests: true,
+        include_docs: true,
+    };
+
+    // Wrong crate and snippet-local mod must NOT link; module-relative and function-local alias MUST link at Resolved
+    let blast_api = analyze_blast_radius(&graph, "src/api.rs", "run_api", &caller_opts).unwrap();
+    assert!(
+        !blast_api
+            .impacts
+            .iter()
+            .any(|i| i.symbol == "README.md#wrong-rust-crate"),
+        "other_crate::api::run_api must not match local src/api.rs: {:?}",
+        blast_api.impacts
+    );
+    assert!(
+        !blast_api
+            .impacts
+            .iter()
+            .any(|i| i.symbol == "README.md#snippet-local-rust-mod"),
+        "snippet-local `mod api` must not link to repository src/api.rs: {:?}",
+        blast_api.impacts
+    );
+    let mod_rel = blast_api
+        .impacts
+        .iter()
+        .find(|i| i.symbol == "README.md#module-relative-rust-import")
+        .expect("module-relative `use api::run_api;` must resolve to src/api.rs::run_api");
+    assert_eq!(mod_rel.confidence, Confidence::Resolved);
+    let fn_local = blast_api
+        .impacts
+        .iter()
+        .find(|i| i.symbol == "README.md#function-local-rust-alias")
+        .expect("function-local aliased Rust `use` must resolve to src/api.rs::run_api");
+    assert_eq!(fn_local.confidence, Confidence::Resolved);
+
+    // Root src/lib.rs export via crate name MUST link to lib.rs, NEVER to binary src/main.rs
+    let blast_root =
+        analyze_blast_radius(&graph, "src/lib.rs", "root_entry", &caller_opts).unwrap();
+    let root_crate_impact = blast_root
+        .impacts
+        .iter()
+        .find(|i| i.symbol == "README.md#root-rust-crate-item")
+        .expect("use my_crate::root_entry must resolve to root src/lib.rs::root_entry");
+    assert_eq!(root_crate_impact.confidence, Confidence::Resolved);
+    let blast_main_root =
+        analyze_blast_radius(&graph, "src/main.rs", "root_entry", &caller_opts).unwrap();
+    assert!(
+        !blast_main_root
+            .impacts
+            .iter()
+            .any(|i| i.symbol == "README.md#root-rust-crate-item" && i.via_bridge.is_none()),
+        "use my_crate::root_entry must not emit a direct DocRef to binary src/main.rs: {:?}",
+        blast_main_root.impacts
+    );
+
+    // External Go import must NOT match local root package; exact local module import MUST match
+    let blast_go_root =
+        analyze_blast_radius(&graph, "tools.go", "LocalRootTool", &caller_opts).unwrap();
+    assert!(
+        !blast_go_root
+            .impacts
+            .iter()
+            .any(|i| i.symbol == "README.md#external-go-example"),
+        "external example.com/vendor/tools must not match local tools.go: {:?}",
+        blast_go_root.impacts
+    );
+    let local_go_impact = blast_go_root
+        .impacts
+        .iter()
+        .find(|i| i.symbol == "README.md#local-go-example")
+        .expect("local example.com/myrepo import must match local tools.go");
+    assert_eq!(local_go_impact.confidence, Confidence::Resolved);
+
+    // Dead docs check: literal bracket include_str!, Go embed patterns + nested go.mod boundary,
+    // and #L2-L0 broken_anchor
+    let doc_opts = DeadOptions {
+        scope: DeadScope::Prod,
+        langs: Some(HashSet::from([Language::Markdown])),
+        allowlist: HashSet::new(),
+        include_clusters: true,
+        path_filter: None,
+        min_confidence: Confidence::Heuristic,
+        kinds: DeadKinds::Docs,
+    };
+    for rep in [
+        analyze_dead(&graph, &doc_opts),
+        analyze_dead_snapshot(&snap, &doc_opts),
+    ] {
+        let items: Vec<(&str, &str)> = rep
+            .symbols
+            .iter()
+            .map(|s| (s.symbol.as_str(), s.reason.as_str()))
+            .collect();
+
+        // Literal Rust include_str!("guide[1].md") keeps guide[1].md live, NOT guide1.md
+        assert!(
+            !items.iter().any(|(sym, _)| *sym == "docs/guide[1].md"),
+            "literal guide[1].md must be kept live: {:?}",
+            items
+        );
+        assert!(
+            items
+                .iter()
+                .any(|(sym, r)| *sym == "docs/guide1.md" && *r == "unreferenced"),
+            "guide1.md must NOT be matched as a glob by Rust include_str!: {:?}",
+            items
+        );
+
+        // Go embed patterns: all_docs/*, chapters/chapter?.md, "release notes/*.md", deep/**/intro.md
+        for live_doc in [
+            "all_docs/top.md",
+            "all_docs/sub/nested.md",
+            "chapters/chapter1.md",
+            "release notes/v1.md",
+            "deep/one/intro.md",
+        ] {
+            assert!(
+                !items.iter().any(|(sym, _)| *sym == live_doc),
+                "expected {} to be kept live by //go:embed: {:?}",
+                live_doc,
+                items
+            );
+        }
+        for orphan_doc in [
+            "all_docs/submod/module_doc.md",
+            "notes/v1.md",
+            "deep/intro.md",
+            "deep/one/two/intro.md",
+        ] {
+            assert!(
+                items
+                    .iter()
+                    .any(|(sym, r)| *sym == orphan_doc && *r == "unreferenced"),
+                "expected {} to remain unreferenced: {:?}",
+                orphan_doc,
+                items
+            );
+        }
+
+        // #L2-L0 must be reported as broken_anchor (both frontmatter and explicit link)
+        let broken_zero_count = rep
+            .symbols
+            .iter()
+            .filter(|s| s.symbol == "src/api.rs#L2-L0" && s.reason == "broken_anchor")
+            .count();
+        assert_eq!(
+            broken_zero_count, 2,
+            "expected broken_anchor for both frontmatter and link #L2-L0: {:?}",
+            rep.symbols
+        );
+    }
+
+    // Editing go.mod module path in place MUST invalidate warm snapshot cache and drop old link
+    write_file(root, "go.mod", "module example.com/renamed\n\ngo 1.22\n");
+    assert!(
+        CodeGraph::try_load_cached_snapshot_with_config(root, &files, &cfg.markdown).is_none(),
+        "editing go.mod content must invalidate warm snapshot cache"
+    );
+    let graph2 = CodeGraph::build_for_graph_with_config(root, &files, true, &cfg.markdown).unwrap();
+    let blast_go_after =
+        analyze_blast_radius(&graph2, "tools.go", "LocalRootTool", &caller_opts).unwrap();
+    assert!(
+        !blast_go_after
+            .impacts
+            .iter()
+            .any(|i| i.symbol == "README.md#local-go-example"),
+        "after go.mod rename, old example.com/myrepo fence must no longer link: {:?}",
+        blast_go_after.impacts
+    );
+}

@@ -939,17 +939,99 @@ fn extract_fenced_code_block(
             };
             if let Ok(sub) = sub_res {
                 // Snippet-local declarations are NEVER registered as repo symbols.
-                let local_names: HashSet<String> =
+                let mut local_names: HashSet<String> =
                     sub.symbols.iter().map(|s| s.name.clone()).collect();
+
+                // Map imported local bindings to their module/package qualifiers so fenced
+                // `use` / `import` statements (including function-local Rust `use` statements)
+                // resolve deterministically at `Resolved` confidence.
+                let mut rust_use_map: HashMap<String, (String, String)> = HashMap::new();
+                let mut rust_local_mods: HashSet<String> = HashSet::new();
+                if fence_lang == Language::Rust {
+                    let (fence_uses, local_mods) = extract_rust_fence_uses_and_mods(body);
+                    rust_local_mods = local_mods;
+                    for (local_name, target_path, use_line) in fence_uses {
+                        if local_name == "*" || local_name == "self" || target_path.is_empty() {
+                            continue;
+                        }
+                        if let Some((mod_path, orig_name)) = target_path.rsplit_once("::")
+                            && !mod_path.is_empty()
+                            && !orig_name.is_empty()
+                            && orig_name != "*"
+                            && orig_name != "self"
+                        {
+                            let root_mod = mod_path
+                                .split("::")
+                                .find(|s| !matches!(*s, "" | "crate" | "self" | "super"))
+                                .unwrap_or("");
+                            if !mod_path.starts_with("::") && rust_local_mods.contains(root_mod) {
+                                local_names.insert(local_name);
+                                continue;
+                            }
+                            doc_refs.push(RawDocRef::FenceRef {
+                                from_symbol_id: owner_id.to_string(),
+                                lang: Language::Rust,
+                                target_name: orig_name.to_string(),
+                                qualifier: Some(mod_path.to_string()),
+                                line: use_line + line_offset,
+                            });
+                            rust_use_map
+                                .insert(local_name, (mod_path.to_string(), orig_name.to_string()));
+                        }
+                    }
+                }
+
+                let mut go_import_aliases: HashMap<String, String> = HashMap::new();
+                if fence_lang == Language::Go {
+                    for imp in &sub.imports {
+                        if let Some((alias, path)) = imp.split_once('=') {
+                            go_import_aliases.insert(alias.to_string(), path.to_string());
+                        } else if let Some(last) = imp.rsplit('/').next() {
+                            go_import_aliases.insert(last.to_string(), imp.clone());
+                            if last.starts_with('v')
+                                && last[1..].chars().all(|c| c.is_ascii_digit())
+                                && let Some(prev) = imp.rsplit('/').nth(1)
+                            {
+                                go_import_aliases.insert(prev.to_string(), imp.clone());
+                            }
+                        }
+                    }
+                }
+
                 for r in sub.refs {
                     if r.qualifier.is_none() && local_names.contains(&r.target_name) {
                         continue;
                     }
+                    if fence_lang == Language::Rust
+                        && let Some(ref q) = r.qualifier
+                        && !q.starts_with("::")
+                    {
+                        let root_mod = q
+                            .split("::")
+                            .find(|s| !matches!(*s, "" | "crate" | "self" | "super"))
+                            .unwrap_or("");
+                        if rust_local_mods.contains(root_mod) {
+                            continue;
+                        }
+                    }
+                    let (target_name, qualifier) = if fence_lang == Language::Rust
+                        && r.qualifier.is_none()
+                        && let Some((mod_path, orig_name)) = rust_use_map.get(&r.target_name)
+                    {
+                        (orig_name.clone(), Some(mod_path.clone()))
+                    } else if fence_lang == Language::Go
+                        && let Some(ref q) = r.qualifier
+                        && let Some(imp_path) = go_import_aliases.get(q)
+                    {
+                        (r.target_name, Some(imp_path.clone()))
+                    } else {
+                        (r.target_name, r.qualifier)
+                    };
                     doc_refs.push(RawDocRef::FenceRef {
                         from_symbol_id: owner_id.to_string(),
                         lang: fence_lang,
-                        target_name: r.target_name,
-                        qualifier: r.qualifier,
+                        target_name,
+                        qualifier,
                         line: r.line + line_offset,
                     });
                 }
@@ -1064,4 +1146,129 @@ fn lower_top_level_bash_fence(
     };
     func.is_doc_fence = true;
     Some(func)
+}
+
+/// Extract all Rust `use` bindings (top-level and function-local) and inline `mod` names
+/// declared inside a fenced code block with exact 1-based line numbers relative to the fence body.
+fn extract_rust_fence_uses_and_mods(src: &str) -> (Vec<(String, String, usize)>, HashSet<String>) {
+    let mut parser = tree_sitter::Parser::new();
+    if parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .is_err()
+    {
+        return (Vec::new(), HashSet::new());
+    }
+    let Some(tree) = parser.parse(src, None) else {
+        return (Vec::new(), HashSet::new());
+    };
+    let mut out = Vec::new();
+    let mut local_mods = HashSet::new();
+    collect_rust_fence_use_decls(tree.root_node(), src, &mut out, &mut local_mods);
+    (out, local_mods)
+}
+
+fn collect_rust_fence_use_decls(
+    node: tree_sitter::Node<'_>,
+    src: &str,
+    out: &mut Vec<(String, String, usize)>,
+    local_mods: &mut HashSet<String>,
+) {
+    if node.kind() == "use_declaration" {
+        if let Some(arg) = node.child_by_field_name("argument") {
+            let line = node.start_position().row + 1;
+            expand_rust_fence_use_tree(arg, src, "", line, out);
+        }
+        return;
+    }
+    if node.kind() == "mod_item"
+        && node.parent().is_some_and(|p| p.kind() == "source_file")
+        && node.child_by_field_name("body").is_some()
+        && let Some(name_n) = node.child_by_field_name("name")
+    {
+        let mod_name = name_n.utf8_text(src.as_bytes()).unwrap_or("").trim();
+        if !mod_name.is_empty() {
+            local_mods.insert(mod_name.to_string());
+        }
+    }
+    let mut cursor = node.walk();
+    for ch in node.children(&mut cursor) {
+        collect_rust_fence_use_decls(ch, src, out, local_mods);
+    }
+}
+
+fn expand_rust_fence_use_tree(
+    node: tree_sitter::Node<'_>,
+    src: &str,
+    prefix: &str,
+    line: usize,
+    out: &mut Vec<(String, String, usize)>,
+) {
+    let text = node.utf8_text(src.as_bytes()).unwrap_or("").trim();
+    match node.kind() {
+        "identifier" | "crate" | "super" | "self" => {
+            let full = if prefix.is_empty() {
+                text.to_string()
+            } else if text == "self" {
+                prefix.to_string()
+            } else {
+                format!("{}::{}", prefix, text)
+            };
+            let local = full.rsplit("::").next().unwrap_or(&full).to_string();
+            out.push((local, full, line));
+        }
+        "scoped_identifier" => {
+            let full = if prefix.is_empty() {
+                text.to_string()
+            } else {
+                format!("{}::{}", prefix, text)
+            };
+            let local = full.rsplit("::").next().unwrap_or(&full).to_string();
+            out.push((local, full, line));
+        }
+        "use_as_clause" => {
+            if let (Some(path_n), Some(alias_n)) = (
+                node.child_by_field_name("path"),
+                node.child_by_field_name("alias"),
+            ) {
+                let path_txt = path_n.utf8_text(src.as_bytes()).unwrap_or("").trim();
+                let alias_txt = alias_n.utf8_text(src.as_bytes()).unwrap_or("").trim();
+                let full = if prefix.is_empty() {
+                    path_txt.to_string()
+                } else if path_txt == "self" {
+                    prefix.to_string()
+                } else {
+                    format!("{}::{}", prefix, path_txt)
+                };
+                if !alias_txt.is_empty() && alias_txt != "_" {
+                    out.push((alias_txt.to_string(), full, line));
+                }
+            }
+        }
+        "scoped_use_list" => {
+            let path_part = node
+                .child_by_field_name("path")
+                .and_then(|n| n.utf8_text(src.as_bytes()).ok())
+                .map(str::trim)
+                .unwrap_or("");
+            let next_prefix = if prefix.is_empty() {
+                path_part.to_string()
+            } else if path_part.is_empty() {
+                prefix.to_string()
+            } else {
+                format!("{}::{}", prefix, path_part)
+            };
+            if let Some(list) = node.child_by_field_name("list") {
+                expand_rust_fence_use_tree(list, src, &next_prefix, line, out);
+            }
+        }
+        "use_list" => {
+            let mut cursor = node.walk();
+            for ch in node.children(&mut cursor) {
+                if ch.is_named() {
+                    expand_rust_fence_use_tree(ch, src, prefix, ch.start_position().row + 1, out);
+                }
+            }
+        }
+        _ => {}
+    }
 }

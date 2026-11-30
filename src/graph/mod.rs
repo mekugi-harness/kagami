@@ -111,12 +111,7 @@ impl CodeGraph {
         let prof = std::env::var_os("KAGAMI_PROFILE").is_some();
         let t0 = std::time::Instant::now();
         let store = CacheStore::new(root);
-        let rust_rel_paths: Vec<&str> = files
-            .iter()
-            .filter(|f| f.lang == Language::Rust)
-            .map(|f| f.rel_path.as_str())
-            .collect();
-        let cargo_paths = collect_cargo_manifest_paths(root, &rust_rel_paths);
+        let cargo_paths = collect_repo_manifest_paths(root, files);
         let md_fp = md_cfg.fingerprint_bytes();
         try_load_validated_snapshot(&store, root, files, &cargo_paths, &md_fp, prof, t0)
     }
@@ -134,12 +129,7 @@ impl CodeGraph {
         let store = CacheStore::new(root);
         let md_fp = md_cfg.fingerprint_bytes();
 
-        let rust_rel_paths: Vec<&str> = files
-            .iter()
-            .filter(|f| f.lang == Language::Rust)
-            .map(|f| f.rel_path.as_str())
-            .collect();
-        let cargo_paths = collect_cargo_manifest_paths(root, &rust_rel_paths);
+        let cargo_paths = collect_repo_manifest_paths(root, files);
 
         // Fast-path: if caller does not need raw extracts/IR, try loading the cached graph snapshot.
         if use_cache && !need_extracts && allow_graph_cache {
@@ -397,6 +387,10 @@ impl CodeGraph {
 
         let go_index = GoTypeIndex::build(&extracts, &symbols, &by_pkg_name);
         let t_go = t0.elapsed();
+        let rust_crate_src_dirs: HashMap<String, (String, String)> = crate_roots
+            .iter()
+            .map(|(k, v)| (k.clone(), (v.src_dir.clone(), v.lib_file.clone())))
+            .collect();
         let rust_index = RustTypeIndex::build(&extracts, &symbols, crate_roots);
         let t_rust = t0.elapsed();
         let ts_index = TsClassIndex::build(&extracts, &known_files, &symbols);
@@ -519,6 +513,7 @@ impl CodeGraph {
             &by_file_name,
             &by_lang_name,
             &by_lang_qname,
+            &rust_crate_src_dirs,
             &mut edges,
             &mut seen,
         );
@@ -552,6 +547,51 @@ impl CodeGraph {
             watched_paths,
         }
     }
+}
+
+fn collect_repo_manifest_paths(root: &Path, files: &[DiscoveredFile]) -> Vec<String> {
+    let rust_rel_paths: Vec<&str> = files
+        .iter()
+        .filter(|f| f.lang == Language::Rust)
+        .map(|f| f.rel_path.as_str())
+        .collect();
+    let mut paths = collect_cargo_manifest_paths(root, &rust_rel_paths);
+
+    let mut checked_go_dirs: FxHashSet<String> = FxHashSet::default();
+    for f in files {
+        if f.lang != Language::Go {
+            continue;
+        }
+        let mut dir = f
+            .rel_path
+            .rsplit_once('/')
+            .map(|(d, _)| d.to_string())
+            .unwrap_or_default();
+        loop {
+            if !checked_go_dirs.insert(dir.clone()) {
+                break;
+            }
+            let rel_mod = if dir.is_empty() {
+                "go.mod".to_string()
+            } else {
+                format!("{}/go.mod", dir)
+            };
+            if root.join(&rel_mod).is_file() {
+                paths.push(rel_mod);
+            }
+            if dir.is_empty() {
+                break;
+            }
+            dir = dir
+                .rsplit_once('/')
+                .map(|(parent, _)| parent.to_string())
+                .unwrap_or_default();
+        }
+    }
+
+    paths.sort();
+    paths.dedup();
+    paths
 }
 
 fn build_cargo_manifest_entries(root: &Path, cargo_paths: &[String]) -> Vec<CargoManifestEntry> {

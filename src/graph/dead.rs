@@ -363,6 +363,14 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
             if link.confidence < opts.min_confidence {
                 continue;
             }
+            if opts.scope == DeadScope::Prod
+                && is_test_markdown_path(&link.file)
+                && !doc_idx_by_file
+                    .get(link.file.as_str())
+                    .is_some_and(|&d_idx| sym_list[d_idx].is_entrypoint)
+            {
+                continue;
+            }
             if let Some(ref pf) = opts.path_filter
                 && !pf.is_match(&link.file)
             {
@@ -694,6 +702,14 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
     {
         for link in &snap.unresolved_doc_links {
             if link.confidence < opts.min_confidence {
+                continue;
+            }
+            if opts.scope == DeadScope::Prod
+                && is_test_markdown_path(&link.file)
+                && !doc_idx_by_file
+                    .get(link.file.as_str())
+                    .is_some_and(|&d_idx| snap.symbols[d_idx].is_entrypoint)
+            {
                 continue;
             }
             if let Some(ref pf) = opts.path_filter
