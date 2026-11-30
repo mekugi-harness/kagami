@@ -1,6 +1,7 @@
 use crate::cache::GraphSnapshot;
 use crate::graph::bridges::is_virtual_kind;
 use crate::graph::CodeGraph;
+use crate::lang::markdown::is_test_markdown_path;
 use crate::model::{Confidence, EdgeKind, Language, Span, SymbolKind};
 use globset::GlobSet;
 use rustc_hash::FxHashMap;
@@ -113,7 +114,7 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
             || is_virtual_kind(sym.kind)
             || (opts.scope == DeadScope::All && sym.is_test);
 
-        if is_root && !live[idx] {
+        if is_root && !(opts.scope == DeadScope::Prod && sym.is_test) && !live[idx] {
             live[idx] = true;
             queue.push_back(idx);
         }
@@ -253,6 +254,16 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
         if live[idx] {
             continue;
         }
+        // Suppress orphan reporting for non-entrypoint Markdown files under test/fixture dirs,
+        // without overloading is_test (so designated roots like tests/AGENTS.md still propagate
+        // liveness and fixtures never become live roots under --scope all).
+        if opts.scope == DeadScope::Prod
+            && sym.lang == Language::Markdown
+            && sym.kind == SymbolKind::Document
+            && is_test_markdown_path(&sym.file)
+        {
+            continue;
+        }
 
         // Count active incoming references (excluding self-edges, EnvRef, and Implements)
         let count_incoming = |target_id: &str, target_file: &str, is_doc: bool| -> usize {
@@ -282,6 +293,16 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
                                     return false;
                                 }
                                 if opts.scope == DeadScope::Prod && src.is_test {
+                                    return false;
+                                }
+                                if opts.scope == DeadScope::Prod
+                                    && is_doc
+                                    && src.lang == Language::Markdown
+                                    && is_test_markdown_path(&src.file)
+                                    && id_to_idx
+                                        .get(src.id.as_str())
+                                        .is_some_and(|&s_idx| !live[s_idx])
+                                {
                                     return false;
                                 }
                             }
@@ -370,6 +391,15 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
             });
         }
 
+        // For stale_ref precision under --scope prod, compute code symbols reachable from
+        // actual test entrypoints (so test-exercised APIs like cargo_bin are not flagged stale,
+        // while APIs called only by unused #[cfg(test)] helpers remain flagged).
+        let live_from_tests = if opts.scope == DeadScope::Prod {
+            compute_test_reachable_graph(graph, &sym_list, &id_to_idx)
+        } else {
+            Vec::new()
+        };
+
         let mut seen_stale: HashSet<(String, String)> = HashSet::new();
         for edge in &graph.edges {
             if !matches!(edge.kind, EdgeKind::DocRef | EdgeKind::CliExec) {
@@ -391,6 +421,11 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
                 || is_virtual_kind(dst_sym.kind)
                 || dst_sym.is_entrypoint
                 || (opts.scope == DeadScope::Prod && dst_sym.is_test)
+            {
+                continue;
+            }
+            if opts.scope == DeadScope::Prod
+                && live_from_tests.get(dst_idx).copied().unwrap_or(false)
             {
                 continue;
             }
@@ -456,7 +491,7 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
             || is_virtual_kind(sym.kind)
             || (opts.scope == DeadScope::All && sym.is_test);
 
-        if is_root && !live[idx] {
+        if is_root && !(opts.scope == DeadScope::Prod && sym.is_test) && !live[idx] {
             live[idx] = true;
             queue.push_back(idx);
         }
@@ -490,27 +525,11 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
             continue;
         }
         let from_is_md = snap.symbols[from].lang == Language::Markdown;
-        let to_is_md = snap.symbols[to].lang == Language::Markdown;
         let skip_for_liveness = ce.kind == EdgeKind::EnvRef
             || ce.kind == EdgeKind::DocRef
             || (from_is_md && matches!(ce.kind, EdgeKind::WireRpc | EdgeKind::CliExec));
         if !skip_for_liveness {
             outgoing[from].push(to);
-        }
-        if from != to
-            && ce.kind != EdgeKind::EnvRef
-            && ce.kind != EdgeKind::Implements
-            && !skip_for_liveness
-            && !(to_is_md && snap.symbols[from].file == snap.symbols[to].file)
-            && !(opts.scope == DeadScope::Prod && snap.symbols[from].is_test)
-        {
-            caller_counts[to] += 1;
-            if to_is_md
-                && snap.symbols[to].kind == SymbolKind::Section
-                && let Some(&d_idx) = doc_idx_by_file.get(snap.symbols[to].file.as_str())
-            {
-                caller_counts[d_idx] += 1;
-            }
         }
     }
 
@@ -565,6 +584,39 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
         }
     }
 
+    for ce in &snap.edges {
+        let from = ce.from as usize;
+        let to = ce.to as usize;
+        if from >= n || to >= n || from == to {
+            continue;
+        }
+        let from_is_md = snap.symbols[from].lang == Language::Markdown;
+        let to_is_md = snap.symbols[to].lang == Language::Markdown;
+        let skip_for_liveness = ce.kind == EdgeKind::EnvRef
+            || ce.kind == EdgeKind::DocRef
+            || (from_is_md && matches!(ce.kind, EdgeKind::WireRpc | EdgeKind::CliExec));
+        if ce.kind == EdgeKind::EnvRef
+            || ce.kind == EdgeKind::Implements
+            || skip_for_liveness
+            || (to_is_md && snap.symbols[from].file == snap.symbols[to].file)
+            || (opts.scope == DeadScope::Prod && snap.symbols[from].is_test)
+            || (opts.scope == DeadScope::Prod
+                && to_is_md
+                && from_is_md
+                && is_test_markdown_path(&snap.symbols[from].file)
+                && !live[from])
+        {
+            continue;
+        }
+        caller_counts[to] += 1;
+        if to_is_md
+            && snap.symbols[to].kind == SymbolKind::Section
+            && let Some(&d_idx) = doc_idx_by_file.get(snap.symbols[to].file.as_str())
+        {
+            caller_counts[d_idx] += 1;
+        }
+    }
+
     let mut dead_list = Vec::new();
     let mut unreferenced = 0usize;
     let mut unreachable_clusters = 0usize;
@@ -593,6 +645,13 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
             continue;
         }
         if live[idx] {
+            continue;
+        }
+        if opts.scope == DeadScope::Prod
+            && sym.lang == Language::Markdown
+            && sym.kind == SymbolKind::Document
+            && is_test_markdown_path(&sym.file)
+        {
             continue;
         }
 
@@ -665,6 +724,12 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
             });
         }
 
+        let live_from_tests = if opts.scope == DeadScope::Prod {
+            compute_test_reachable_snapshot(snap, &outgoing)
+        } else {
+            Vec::new()
+        };
+
         let mut seen_stale: HashSet<(usize, usize)> = HashSet::new();
         for ce in &snap.edges {
             if !matches!(ce.kind, EdgeKind::DocRef | EdgeKind::CliExec) {
@@ -685,6 +750,8 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
                 || is_virtual_kind(dst_sym.kind)
                 || dst_sym.is_entrypoint
                 || (opts.scope == DeadScope::Prod && dst_sym.is_test)
+                || (opts.scope == DeadScope::Prod
+                    && live_from_tests.get(dst_idx).copied().unwrap_or(false))
             {
                 continue;
             }
@@ -729,6 +796,87 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
         unreachable_clusters,
         symbols: dead_list,
     }
+}
+
+fn is_known_test_entrypoint(sym: &crate::model::Symbol) -> bool {
+    if !sym.is_test || sym.lang == Language::Markdown {
+        return false;
+    }
+    if sym.is_entrypoint {
+        return true;
+    }
+    match sym.lang {
+        Language::Rust => false,
+        Language::Go => {
+            sym.kind == SymbolKind::Function
+                && (sym.name.starts_with("Test")
+                    || sym.name.starts_with("Benchmark")
+                    || sym.name.starts_with("Fuzz")
+                    || sym.name.starts_with("Example"))
+        }
+        _ => true,
+    }
+}
+
+fn compute_test_reachable_graph(
+    graph: &CodeGraph,
+    sym_list: &[&crate::model::Symbol],
+    id_to_idx: &FxHashMap<&str, usize>,
+) -> Vec<bool> {
+    let n = sym_list.len();
+    let mut seen = vec![false; n];
+    let mut queue = VecDeque::new();
+    for (idx, sym) in sym_list.iter().enumerate() {
+        if is_known_test_entrypoint(sym) {
+            seen[idx] = true;
+            queue.push_back(idx);
+        }
+    }
+    while let Some(curr_idx) = queue.pop_front() {
+        let curr_sym = sym_list[curr_idx];
+        if curr_sym.lang == Language::Markdown {
+            continue;
+        }
+        if let Some(out_edges) = graph.outgoing.get(&curr_sym.id) {
+            for &eidx in out_edges {
+                let edge = &graph.edges[eidx];
+                if matches!(edge.kind, EdgeKind::EnvRef | EdgeKind::DocRef) {
+                    continue;
+                }
+                if let Some(&to_idx) = id_to_idx.get(edge.to.as_str())
+                    && !seen[to_idx]
+                {
+                    seen[to_idx] = true;
+                    queue.push_back(to_idx);
+                }
+            }
+        }
+    }
+    seen
+}
+
+fn compute_test_reachable_snapshot(snap: &GraphSnapshot, outgoing: &[Vec<usize>]) -> Vec<bool> {
+    let n = snap.symbols.len();
+    let mut seen = vec![false; n];
+    let mut queue = VecDeque::new();
+    for (idx, sym) in snap.symbols.iter().enumerate() {
+        if is_known_test_entrypoint(sym) {
+            seen[idx] = true;
+            queue.push_back(idx);
+        }
+    }
+    while let Some(curr_idx) = queue.pop_front() {
+        if snap.symbols[curr_idx].lang == Language::Markdown {
+            continue;
+        }
+        for &to_idx in &outgoing[curr_idx] {
+            if !seen[to_idx] {
+                seen[to_idx] = true;
+                queue.push_back(to_idx);
+            }
+        }
+    }
+    seen
 }
 
 fn dead_reason_rank(reason: &str) -> u8 {

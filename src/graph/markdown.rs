@@ -66,22 +66,31 @@ fn is_markdown_root(
     if lower.starts_with(".github/") && (lower.ends_with(".md") || lower.ends_with(".markdown")) {
         return true;
     }
-    // 3. **/SKILL.md
+    // 3. **/SKILL.md, **/AGENTS.md, **/CLAUDE.md (agent instruction files loaded by directory proximity)
     let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
-    if file_name.eq_ignore_ascii_case("SKILL.md") {
+    if file_name.eq_ignore_ascii_case("SKILL.md")
+        || file_name.eq_ignore_ascii_case("AGENTS.md")
+        || file_name.eq_ignore_ascii_case("CLAUDE.md")
+    {
         return true;
     }
     // 4. docs/README.md, docs/index.md
     if matches!(lower.as_str(), "docs/readme.md" | "docs/index.md") {
         return true;
     }
-    // 5. Package-root README.md (alongside Cargo.toml, go.mod, or package.json)
+    // 5. Package-root README.md (alongside Cargo.toml, go.mod, package.json, pyproject.toml, or setup.py)
     if file_name.eq_ignore_ascii_case("README.md")
         && let Some((dir, _)) = rel_path.rsplit_once('/')
         && let Some(repo_root) = root
     {
         let mut found = false;
-        for marker in ["Cargo.toml", "go.mod", "package.json"] {
+        for marker in [
+            "Cargo.toml",
+            "go.mod",
+            "package.json",
+            "pyproject.toml",
+            "setup.py",
+        ] {
             let rel_marker = format!("{}/{}", dir, marker);
             let exists = repo_root.join(&rel_marker).exists();
             if seen_watched.insert(rel_marker.clone()) {

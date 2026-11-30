@@ -1284,3 +1284,323 @@ fn test_warm_cache_invalidation_on_unindexed_asset_and_package_marker() {
         "snapshot cache must invalidate when watched asset is deleted"
     );
 }
+
+#[test]
+fn test_markdown_fp_fixes_nested_agents_pyproject_fixtures_and_test_called_stale_ref() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    // 1. Nested AGENTS.md & CLAUDE.md should be live roots
+    write_file(root, "subcrate/AGENTS.md", "# Subcrate Agent Rules\n");
+    write_file(root, "subcrate/CLAUDE.md", "# Subcrate Claude Rules\n");
+
+    // 2. Python package README.md beside pyproject.toml and setup.py should be live roots
+    write_file(
+        root,
+        "sdk/py_a/pyproject.toml",
+        "[project]\nname = \"py_a\"\n",
+    );
+    write_file(root, "sdk/py_a/README.md", "# Python SDK A\n");
+    write_file(root, "sdk/py_b/setup.py", "from setuptools import setup\n");
+    write_file(root, "sdk/py_b/README.md", "# Python SDK B\n");
+
+    // 3. Test fixture markdown should be marked is_test and excluded from dead --kinds docs (prod)
+    write_file(
+        root,
+        "crate/tests/fixtures/expected.md",
+        "# Fixture Output\n",
+    );
+
+    // 4. Test-called public helper vs truly dead helper
+    write_file(
+        root,
+        "src/lib.rs",
+        r#"pub fn test_helper_api() -> i32 {
+    42
+}
+
+pub fn truly_dead_api() -> i32 {
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn uses_helper() {
+        assert_eq!(test_helper_api(), 42);
+    }
+}
+"#,
+    );
+    write_file(
+        root,
+        "README.md",
+        "# Docs\n\nUses `test_helper_api` (called by tests) and `truly_dead_api` (dead everywhere).\n",
+    );
+
+    let cfg = KagamiConfig::default();
+    let files = discover_files(root, &cfg.build_ignore_globset().unwrap(), None).unwrap();
+    let graph = CodeGraph::build_for_graph_with_config(root, &files, true, &cfg.markdown).unwrap();
+    let snap = CodeGraph::try_load_cached_snapshot_with_config(root, &files, &cfg.markdown)
+        .expect("cached snapshot should exist");
+
+    let doc_opts = DeadOptions {
+        scope: DeadScope::Prod,
+        langs: Some(HashSet::from([Language::Markdown])),
+        allowlist: HashSet::new(),
+        include_clusters: true,
+        path_filter: None,
+        min_confidence: Confidence::Heuristic,
+        kinds: DeadKinds::Docs,
+    };
+
+    for rep in [
+        analyze_dead(&graph, &doc_opts),
+        analyze_dead_snapshot(&snap, &doc_opts),
+    ] {
+        let syms: Vec<(&str, &str)> = rep
+            .symbols
+            .iter()
+            .map(|s| (s.symbol.as_str(), s.reason.as_str()))
+            .collect();
+        assert!(
+            !syms.iter().any(|(s, _)| *s == "subcrate/AGENTS.md"),
+            "nested AGENTS.md FP: {:?}",
+            syms
+        );
+        assert!(
+            !syms.iter().any(|(s, _)| *s == "subcrate/CLAUDE.md"),
+            "nested CLAUDE.md FP: {:?}",
+            syms
+        );
+        assert!(
+            !syms.iter().any(|(s, _)| *s == "sdk/py_a/README.md"),
+            "pyproject.toml README FP: {:?}",
+            syms
+        );
+        assert!(
+            !syms.iter().any(|(s, _)| *s == "sdk/py_b/README.md"),
+            "setup.py README FP: {:?}",
+            syms
+        );
+        assert!(
+            !syms
+                .iter()
+                .any(|(s, _)| *s == "crate/tests/fixtures/expected.md"),
+            "test fixture FP: {:?}",
+            syms
+        );
+        assert!(
+            !syms
+                .iter()
+                .any(|(s, r)| s.contains("test_helper_api") && *r == "stale_ref"),
+            "test-called helper must not trigger stale_ref: {:?}",
+            syms
+        );
+        assert!(
+            syms.iter()
+                .any(|(s, r)| s.contains("truly_dead_api") && *r == "stale_ref"),
+            "truly dead helper must still trigger stale_ref: {:?}",
+            syms
+        );
+    }
+}
+
+#[test]
+fn test_pr22_review_regressions_test_root_propagation_fixture_scope_and_unused_test_helper() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    // 1. Agent root inside tests/ must propagate liveness to linked production guide in prod scope
+    write_file(
+        root,
+        "tests/AGENTS.md",
+        "# Test Agents\n\n## Rules\n\nFollow [Testing Guide](../docs/testing-conventions.md).\n",
+    );
+    write_file(
+        root,
+        "docs/testing-conventions.md",
+        "# Testing Conventions\n\nLinked only from tests/AGENTS.md.\n",
+    );
+
+    // 2. Fixture linking to an unreferenced production guide must NOT keep it live under --scope all
+    write_file(
+        root,
+        "crate/tests/fixtures/sample.md",
+        "# Fixture\n\nLinks [Orphan Prod Guide](../../../docs/orphan-prod.md).\n",
+    );
+    write_file(
+        root,
+        "docs/orphan-prod.md",
+        "# Orphan Prod Guide\n\nOnly linked from a test fixture.\n",
+    );
+
+    // 3. Unused #[cfg(test)] helper calling old_api must NOT suppress stale_ref,
+    //    whereas a real #[test] calling via a helper MUST suppress stale_ref.
+    write_file(
+        root,
+        "src/lib.rs",
+        r#"pub fn exercised_via_helper() -> i32 {
+    1
+}
+
+pub fn only_in_unused_test_helper() -> i32 {
+    2
+}
+
+pub fn gated_only_api() -> i32 {
+    3
+}
+
+pub fn wasm_tested_api() -> i32 {
+    4
+}
+
+pub fn cfg_attr_tested_api() -> i32 {
+    5
+}
+
+#[cfg(test)]
+fn unused_cfg_test_fn() -> i32 {
+    gated_only_api()
+}
+
+#[wasm_bindgen_test]
+fn top_level_wasm_test() {
+    assert_eq!(wasm_tested_api(), 4);
+}
+
+#[cfg(test)]
+#[cfg_attr(feature = "slow-tests", test)]
+fn slow_cfg_attr_test() {
+    assert_eq!(cfg_attr_tested_api(), 5);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn helper_used_by_test() -> i32 {
+        exercised_via_helper()
+    }
+
+    fn unused_test_helper() -> i32 {
+        only_in_unused_test_helper()
+    }
+
+    #[test]
+    fn real_test() {
+        assert_eq!(helper_used_by_test(), 1);
+    }
+}
+"#,
+    );
+    write_file(
+        root,
+        "README.md",
+        "# Home\n\nMentions `exercised_via_helper`, `only_in_unused_test_helper`, `gated_only_api`, `wasm_tested_api`, and `cfg_attr_tested_api`.\n",
+    );
+
+    let cfg = KagamiConfig::default();
+    let files = discover_files(root, &cfg.build_ignore_globset().unwrap(), None).unwrap();
+    let graph = CodeGraph::build_for_graph_with_config(root, &files, true, &cfg.markdown).unwrap();
+    let snap = CodeGraph::try_load_cached_snapshot_with_config(root, &files, &cfg.markdown)
+        .expect("cached snapshot should exist");
+
+    let prod_opts = DeadOptions {
+        scope: DeadScope::Prod,
+        langs: Some(HashSet::from([Language::Markdown])),
+        allowlist: HashSet::new(),
+        include_clusters: true,
+        path_filter: None,
+        min_confidence: Confidence::Heuristic,
+        kinds: DeadKinds::Docs,
+    };
+    for rep in [
+        analyze_dead(&graph, &prod_opts),
+        analyze_dead_snapshot(&snap, &prod_opts),
+    ] {
+        let syms: Vec<(&str, &str)> = rep
+            .symbols
+            .iter()
+            .map(|s| (s.symbol.as_str(), s.reason.as_str()))
+            .collect();
+        assert!(
+            !syms
+                .iter()
+                .any(|(s, _)| *s == "docs/testing-conventions.md"),
+            "tests/AGENTS.md must keep docs/testing-conventions.md live: {:?}",
+            syms
+        );
+        assert!(
+            !syms
+                .iter()
+                .any(|(s, r)| s.contains("exercised_via_helper") && *r == "stale_ref"),
+            "helper reached by #[test] must suppress stale_ref: {:?}",
+            syms
+        );
+        assert!(
+            syms.iter()
+                .any(|(s, r)| s.contains("only_in_unused_test_helper") && *r == "stale_ref"),
+            "unused #[cfg(test)] helper must NOT suppress stale_ref: {:?}",
+            syms
+        );
+        assert!(
+            syms.iter()
+                .any(|(s, r)| s.contains("gated_only_api") && *r == "stale_ref"),
+            "unused #[cfg(test)] fn must NOT suppress stale_ref: {:?}",
+            syms
+        );
+        assert!(
+            !syms
+                .iter()
+                .any(|(s, r)| s.contains("wasm_tested_api") && *r == "stale_ref"),
+            "#[wasm_bindgen_test] must suppress stale_ref: {:?}",
+            syms
+        );
+        assert!(
+            !syms
+                .iter()
+                .any(|(s, r)| s.contains("cfg_attr_tested_api") && *r == "stale_ref"),
+            "#[cfg_attr(..., test)] must suppress stale_ref: {:?}",
+            syms
+        );
+    }
+
+    // Under --scope prod --no-clusters, fixture link must NOT hide docs/orphan-prod.md!
+    let no_clusters_opts = DeadOptions {
+        include_clusters: false,
+        ..prod_opts.clone()
+    };
+    for rep in [
+        analyze_dead(&graph, &no_clusters_opts),
+        analyze_dead_snapshot(&snap, &no_clusters_opts),
+    ] {
+        assert!(
+            rep.symbols
+                .iter()
+                .any(|s| s.symbol == "docs/orphan-prod.md" && s.reason == "unreferenced"),
+            "fixture link must not hide docs/orphan-prod.md under --no-clusters: {:?}",
+            rep.symbols
+        );
+    }
+
+    // Under --scope all, fixture must NOT act as a live root keeping docs/orphan-prod.md alive
+    let all_opts = DeadOptions {
+        scope: DeadScope::All,
+        ..prod_opts
+    };
+    for rep in [
+        analyze_dead(&graph, &all_opts),
+        analyze_dead_snapshot(&snap, &all_opts),
+    ] {
+        assert!(
+            rep.symbols
+                .iter()
+                .any(|s| s.symbol == "docs/orphan-prod.md" && s.reason == "unreachable_cluster"),
+            "fixture link must not keep docs/orphan-prod.md live in --scope all: {:?}",
+            rep.symbols
+        );
+    }
+}

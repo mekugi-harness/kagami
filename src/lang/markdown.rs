@@ -63,6 +63,25 @@ fn line_of(line_starts: &[usize], byte_offset: usize) -> usize {
     line_starts.partition_point(|&s| s <= byte_offset).max(1)
 }
 
+pub fn is_test_markdown_path(rel_path: &str) -> bool {
+    let norm = rel_path.to_ascii_lowercase();
+    for seg in norm.split('/') {
+        if matches!(
+            seg,
+            "tests"
+                | "test"
+                | "fixtures"
+                | "testdata"
+                | "__fixtures__"
+                | "__snapshots__"
+                | "__tests__"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn extract(
     rel_path: &str,
     src: &str,

@@ -195,17 +195,94 @@ fn attr_path(attr: &str) -> &str {
     inner[..end].trim()
 }
 
-fn attr_is_test(attr: &str) -> bool {
+fn attr_is_direct_runnable_test(attr: &str) -> bool {
     let path = attr_path(attr);
     let last = path.rsplit("::").next().unwrap_or(path);
-    if matches!(
+    matches!(
         last,
-        "test" | "bench" | "rstest" | "test_case" | "traced_test"
+        "test" | "bench" | "rstest" | "test_case" | "traced_test" | "wasm_bindgen_test"
     ) || path == "criterion"
         || path.starts_with("criterion::")
-    {
+}
+
+fn attr_is_runnable_test(attr: &str) -> bool {
+    if attr_is_direct_runnable_test(attr) {
         return true;
     }
+    let path = attr_path(attr);
+    if (path == "cfg_attr" || path.ends_with("::cfg_attr"))
+        && let Some(idx) = attr.find("cfg_attr(")
+        && let Some(inner) = extract_balanced_parens(&attr[idx + 9..])
+    {
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut escaped = false;
+        let mut first_comma = None;
+        for (i, ch) in inner.char_indices() {
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_str = true,
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    first_comma = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if let Some(comma) = first_comma {
+            let rest = &inner[comma + 1..];
+            let mut start = 0usize;
+            let mut d = 0usize;
+            let mut s_in = false;
+            let mut s_esc = false;
+            for (i, ch) in rest.char_indices() {
+                if s_in {
+                    if s_esc {
+                        s_esc = false;
+                    } else if ch == '\\' {
+                        s_esc = true;
+                    } else if ch == '"' {
+                        s_in = false;
+                    }
+                    continue;
+                }
+                match ch {
+                    '"' => s_in = true,
+                    '(' | '[' | '{' => d += 1,
+                    ')' | ']' | '}' => d = d.saturating_sub(1),
+                    ',' if d == 0 => {
+                        if attr_is_runnable_test(&format!("#[{}]", rest[start..i].trim())) {
+                            return true;
+                        }
+                        start = i + 1;
+                    }
+                    _ => {}
+                }
+            }
+            if attr_is_runnable_test(&format!("#[{}]", rest[start..].trim())) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn attr_is_test(attr: &str) -> bool {
+    if attr_is_direct_runnable_test(attr) {
+        return true;
+    }
+    let path = attr_path(attr);
     if (path == "cfg" || path.ends_with("::cfg"))
         && let Some(idx) = attr.find("cfg(")
     {
@@ -958,6 +1035,9 @@ fn walk_rust_items(
             continue;
         }
         let attrs = std::mem::take(&mut pending_attrs);
+        let has_runnable_test_attr = attrs
+            .iter()
+            .any(|&a| attr_is_runnable_test(node_text(a, ctx.src)));
         let has_test_attr = attrs.iter().any(|&a| attr_is_test(node_text(a, ctx.src)));
         let has_cfg_attr = attrs
             .iter()
@@ -1433,7 +1513,8 @@ fn walk_rust_items(
                     let vis = rust_visibility(child, ctx.src);
                     let is_test = in_test_mod || has_test_attr;
                     let is_cfg = (in_cfg_item || has_cfg_attr) && !is_test;
-                    let is_entrypoint = name == "main" || has_export_attr;
+                    let is_entrypoint =
+                        name == "main" || has_export_attr || (is_test && has_runnable_test_attr);
                     if !mod_path.is_empty() {
                         ctx.symbol_mod_scopes
                             .insert(id.clone(), mod_path.to_string());
