@@ -1,6 +1,7 @@
 pub mod blast;
 pub mod bridges;
 pub mod dead;
+pub mod markdown;
 mod rust_index;
 pub mod scip;
 
@@ -8,13 +9,15 @@ use crate::cache::{
     CacheData, CacheStore, CachedFile, CargoManifestEntry, FileStat, GraphManifest, GraphSnapshot,
     ManifestEntry, PARSER_VERSION,
 };
+use crate::config::MarkdownConfig;
 use crate::graph::rust_index::{
     CargoCrateInfo, RustTypeIndex, collect_cargo_manifest_paths, discover_cargo_crates,
     materialize_rust_trait_and_macro_edges, resolve_rust_module_qualified,
 };
 use crate::lang;
 use crate::model::{
-    Confidence, Edge, EdgeKind, FileExtract, Language, ReceiverStep, Symbol, SymbolKind, Visibility,
+    Confidence, Edge, EdgeKind, FileDocRef, FileExtract, Language, ReceiverStep, Symbol,
+    SymbolKind, UnresolvedDocLink, Visibility,
 };
 use crate::walker::DiscoveredFile;
 use anyhow::Result;
@@ -40,18 +43,38 @@ pub struct CodeGraph {
     pub outgoing: HashMap<String, Vec<usize>>,
     pub incoming: HashMap<String, Vec<usize>>,
     pub interface_impls: Vec<InterfaceImpl>,
+    pub unresolved_doc_links: Vec<UnresolvedDocLink>,
+    pub file_doc_refs: Vec<FileDocRef>,
 }
 
 impl CodeGraph {
     pub fn build(root: &Path, files: &[DiscoveredFile], use_cache: bool) -> Result<Self> {
-        Self::build_internal(root, files, use_cache, true, false)
+        Self::build_internal(root, files, use_cache, true, false, &MarkdownConfig::default())
+    }
+
+    pub fn build_with_config(
+        root: &Path,
+        files: &[DiscoveredFile],
+        use_cache: bool,
+        md_cfg: &MarkdownConfig,
+    ) -> Result<Self> {
+        Self::build_internal(root, files, use_cache, true, false, md_cfg)
     }
 
     /// Build the graph for commands that only need symbols/edges/interface_impls (e.g. `dead`,
     /// `blast-radius`), allowing a fast warm load directly from `.kagami/graph.bin` without
     /// deserializing raw per-file extracts or IR.
     pub fn build_for_graph(root: &Path, files: &[DiscoveredFile], use_cache: bool) -> Result<Self> {
-        Self::build_internal(root, files, use_cache, false, true)
+        Self::build_internal(root, files, use_cache, false, true, &MarkdownConfig::default())
+    }
+
+    pub fn build_for_graph_with_config(
+        root: &Path,
+        files: &[DiscoveredFile],
+        use_cache: bool,
+        md_cfg: &MarkdownConfig,
+    ) -> Result<Self> {
+        Self::build_internal(root, files, use_cache, false, true, md_cfg)
     }
 
     /// Build the graph for a path-scoped query without reading or overwriting the whole-repo
@@ -61,12 +84,29 @@ impl CodeGraph {
         files: &[DiscoveredFile],
         use_cache: bool,
     ) -> Result<Self> {
-        Self::build_internal(root, files, use_cache, false, false)
+        Self::build_internal(root, files, use_cache, false, false, &MarkdownConfig::default())
+    }
+
+    pub fn build_for_scoped_graph_with_config(
+        root: &Path,
+        files: &[DiscoveredFile],
+        use_cache: bool,
+        md_cfg: &MarkdownConfig,
+    ) -> Result<Self> {
+        Self::build_internal(root, files, use_cache, false, false, md_cfg)
     }
 
     /// Attempt to load the compact cached `GraphSnapshot` directly without hydrating a full
     /// `CodeGraph` (zero per-edge String allocations). Returns `None` on cache miss.
     pub fn try_load_cached_snapshot(root: &Path, files: &[DiscoveredFile]) -> Option<GraphSnapshot> {
+        Self::try_load_cached_snapshot_with_config(root, files, &MarkdownConfig::default())
+    }
+
+    pub fn try_load_cached_snapshot_with_config(
+        root: &Path,
+        files: &[DiscoveredFile],
+        md_cfg: &MarkdownConfig,
+    ) -> Option<GraphSnapshot> {
         let prof = std::env::var_os("KAGAMI_PROFILE").is_some();
         let t0 = std::time::Instant::now();
         let store = CacheStore::new(root);
@@ -76,7 +116,8 @@ impl CodeGraph {
             .map(|f| f.rel_path.as_str())
             .collect();
         let cargo_paths = collect_cargo_manifest_paths(root, &rust_rel_paths);
-        try_load_validated_snapshot(&store, root, files, &cargo_paths, prof, t0)
+        let md_fp = md_cfg.fingerprint_bytes();
+        try_load_validated_snapshot(&store, root, files, &cargo_paths, &md_fp, prof, t0)
     }
 
     fn build_internal(
@@ -85,10 +126,12 @@ impl CodeGraph {
         use_cache: bool,
         need_extracts: bool,
         allow_graph_cache: bool,
+        md_cfg: &MarkdownConfig,
     ) -> Result<Self> {
         let prof = std::env::var_os("KAGAMI_PROFILE").is_some();
         let t0 = std::time::Instant::now();
         let store = CacheStore::new(root);
+        let md_fp = md_cfg.fingerprint_bytes();
 
         let rust_rel_paths: Vec<&str> = files
             .iter()
@@ -99,7 +142,9 @@ impl CodeGraph {
 
         // Fast-path: if caller does not need raw extracts/IR, try loading the cached graph snapshot.
         if use_cache && !need_extracts && allow_graph_cache {
-            if let Some(graph) = try_load_cached_graph(&store, root, files, &cargo_paths, prof, t0) {
+            if let Some(graph) =
+                try_load_cached_graph(&store, root, files, &cargo_paths, &md_fp, prof, t0)
+            {
                 return Ok(graph);
             }
         }
@@ -126,6 +171,7 @@ impl CodeGraph {
             .filter_map(|df| {
                 let stat = FileStat::from_path(&df.abs_path).unwrap_or_default();
                 if use_cache
+                    && df.lang != Language::Markdown
                     && let Some(cached) = prev_cache.files.get(&df.rel_path)
                     && cached.stat == stat
                     && cached.extract.lang == df.lang
@@ -138,7 +184,14 @@ impl CodeGraph {
                     });
                 }
                 let bytes = fs::read(&df.abs_path).ok()?;
-                let hash = blake3::hash(&bytes).to_hex().to_string();
+                let hash = if df.lang == Language::Markdown {
+                    let mut h = blake3::Hasher::new();
+                    h.update(&bytes);
+                    h.update(&md_fp);
+                    h.finalize().to_hex().to_string()
+                } else {
+                    blake3::hash(&bytes).to_hex().to_string()
+                };
                 if use_cache
                     && let Some(cached) = prev_cache.files.get(&df.rel_path)
                     && cached.extract.blake3 == hash
@@ -148,11 +201,13 @@ impl CodeGraph {
                         extract: cached.extract.clone(),
                         stat,
                         reparsed: false,
-                        stat_changed: true,
+                        stat_changed: cached.stat != stat,
                     });
                 }
                 let src = String::from_utf8_lossy(&bytes);
-                let extract = lang::extract_file(&df.rel_path, df.lang, &src, hash).ok()?;
+                let extract =
+                    lang::extract_file_with_config(&df.rel_path, df.lang, &src, hash, md_cfg)
+                        .ok()?;
                 Some(ParsedItem {
                     extract,
                     stat,
@@ -214,12 +269,13 @@ impl CodeGraph {
 
         let crate_roots = discover_cargo_crates(root, &extracts);
         let t_crates = t0.elapsed();
-        let g = Self::from_extracts_with_crates(extracts, crate_roots);
+        let md_roots = md_cfg.build_roots_globset().ok().flatten();
+        let g = Self::from_extracts_full(extracts, crate_roots, Some(root), md_roots.as_ref());
         let t_graph = t0.elapsed();
 
         if use_cache && allow_graph_cache {
             let cargo_entries = build_cargo_manifest_entries(root, &cargo_paths);
-            let fingerprint = compute_repo_fingerprint(&manifest_entries, &cargo_entries);
+            let fingerprint = compute_repo_fingerprint(&manifest_entries, &cargo_entries, &md_fp);
             let manifest = GraphManifest {
                 version: PARSER_VERSION,
                 fingerprint,
@@ -232,6 +288,8 @@ impl CodeGraph {
                 &g.symbols,
                 &g.edges,
                 &g.interface_impls,
+                &g.unresolved_doc_links,
+                &g.file_doc_refs,
             ) {
                 store.save_graph(&snap);
             }
@@ -258,12 +316,21 @@ impl CodeGraph {
     }
 
     pub fn from_extracts(extracts: Vec<FileExtract>) -> Self {
-        Self::from_extracts_with_crates(extracts, HashMap::new())
+        Self::from_extracts_full(extracts, HashMap::new(), None, None)
     }
 
     pub fn from_extracts_with_crates(
+        extracts: Vec<FileExtract>,
+        crate_roots: HashMap<String, CargoCrateInfo>,
+    ) -> Self {
+        Self::from_extracts_full(extracts, crate_roots, None, None)
+    }
+
+    pub fn from_extracts_full(
         mut extracts: Vec<FileExtract>,
         crate_roots: HashMap<String, CargoCrateInfo>,
+        root: Option<&Path>,
+        md_extra_roots: Option<&globset::GlobSet>,
     ) -> Self {
         let prof = std::env::var_os("KAGAMI_PROFILE").is_some();
         let t0 = std::time::Instant::now();
@@ -285,6 +352,7 @@ impl CodeGraph {
                 symbols.insert(sym.id.clone(), sym.clone());
             }
         }
+        markdown::mark_markdown_roots(root, &mut symbols, md_extra_roots);
 
         for ext in &extracts {
             for sym in &ext.symbols {
@@ -441,6 +509,17 @@ impl CodeGraph {
             &mut seen,
         ));
         let t_rust_trait = t0.elapsed();
+        let md_res = markdown::resolve_markdown_graph(
+            root,
+            &extracts,
+            &known_files,
+            &symbols,
+            &by_file_name,
+            &by_lang_name,
+            &by_lang_qname,
+            &mut edges,
+            &mut seen,
+        );
 
         let (outgoing, incoming) = build_adjacency_lists(&symbols, &edges);
         if prof {
@@ -463,6 +542,8 @@ impl CodeGraph {
             outgoing,
             incoming,
             interface_impls,
+            unresolved_doc_links: md_res.unresolved_doc_links,
+            file_doc_refs: md_res.file_doc_refs,
         }
     }
 }
@@ -487,9 +568,12 @@ fn build_cargo_manifest_entries(root: &Path, cargo_paths: &[String]) -> Vec<Carg
 fn compute_repo_fingerprint(
     files: &[ManifestEntry],
     cargo_manifests: &[CargoManifestEntry],
+    md_fp: &[u8],
 ) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&PARSER_VERSION.to_le_bytes());
+    hasher.update(&(md_fp.len() as u64).to_le_bytes());
+    hasher.update(md_fp);
     hasher.update(&(files.len() as u64).to_le_bytes());
     for f in files {
         hasher.update(f.rel_path.as_bytes());
@@ -512,10 +596,11 @@ fn try_load_cached_graph(
     root: &Path,
     files: &[DiscoveredFile],
     cargo_paths: &[String],
+    md_fp: &[u8],
     prof: bool,
     t0: std::time::Instant,
 ) -> Option<CodeGraph> {
-    let snap = try_load_validated_snapshot(store, root, files, cargo_paths, prof, t0)?;
+    let snap = try_load_validated_snapshot(store, root, files, cargo_paths, md_fp, prof, t0)?;
     let t_loaded = t0.elapsed();
     let parts = snap.into_graph_parts()?;
     if prof {
@@ -531,6 +616,8 @@ fn try_load_cached_graph(
         outgoing: parts.outgoing,
         incoming: parts.incoming,
         interface_impls: parts.interface_impls,
+        unresolved_doc_links: parts.unresolved_doc_links,
+        file_doc_refs: parts.file_doc_refs,
     })
 }
 
@@ -539,11 +626,16 @@ fn try_load_validated_snapshot(
     root: &Path,
     files: &[DiscoveredFile],
     cargo_paths: &[String],
+    md_fp: &[u8],
     prof: bool,
     t0: std::time::Instant,
 ) -> Option<GraphSnapshot> {
     let mut manifest = store.load_manifest()?;
     if manifest.files.len() != files.len() || manifest.cargo_manifests.len() != cargo_paths.len() {
+        return None;
+    }
+    let expected_fp = compute_repo_fingerprint(&manifest.files, &manifest.cargo_manifests, md_fp);
+    if manifest.fingerprint != expected_fp {
         return None;
     }
     for (df, entry) in files.iter().zip(manifest.files.iter()) {
@@ -567,7 +659,14 @@ fn try_load_validated_snapshot(
                 return Some(None);
             }
             let bytes = fs::read(&df.abs_path).ok()?;
-            let hash = blake3::hash(&bytes).to_hex().to_string();
+            let hash = if df.lang == Language::Markdown {
+                let mut h = blake3::Hasher::new();
+                h.update(&bytes);
+                h.update(md_fp);
+                h.finalize().to_hex().to_string()
+            } else {
+                blake3::hash(&bytes).to_hex().to_string()
+            };
             if hash == entry.blake3 {
                 Some(Some(cur_stat))
             } else {

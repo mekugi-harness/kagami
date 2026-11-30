@@ -135,6 +135,7 @@ pub fn extract(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtr
                             span,
                             params,
                             body: ir_body,
+                            is_doc_fence: false,
                         });
                     }
                 }
@@ -208,6 +209,7 @@ pub fn extract(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtr
                             span,
                             params,
                             body: ir_body,
+                            is_doc_fence: false,
                         });
                     }
                 }
@@ -403,6 +405,7 @@ pub fn extract(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtr
         }
     }
 
+    let md_imports = crate::lang::extract_go_md_imports(src, &symbols);
     Ok(FileExtract {
         file: rel_path.to_string(),
         lang: Language::Go,
@@ -429,6 +432,10 @@ pub fn extract(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtr
         symbol_mod_scopes: HashMap::new(),
         func_callback_params: HashMap::new(),
         ts_star_reexports: Vec::new(),
+        total_lines: src.lines().count().max(1),
+        doc_refs: Vec::new(),
+        doc_units: Vec::new(),
+        md_imports,
     })
 }
 

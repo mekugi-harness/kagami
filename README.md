@@ -122,7 +122,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
 - [ADR-0001: Polyglot Graph & Indexing](docs/ADR-0001-polyglot-graph-and-indexing.md)
 - [ADR-0002: Cross-Language Bridges](docs/ADR-0002-cross-language-bridges.md)
 - [ADR-0003: Canonical IR & Similarity](docs/ADR-0003-canonical-ir-and-similarity.md)
-- [ADR-0004: Deterministic Markdown Support (Proposed)](docs/ADR-0004-markdown-support.md)
+- [ADR-0004: Deterministic Markdown Support](docs/ADR-0004-markdown-support.md)
 
 ## License
 

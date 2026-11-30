@@ -13,11 +13,78 @@ pub struct KagamiConfig {
     pub test_paths: Vec<String>,
     #[serde(default)]
     pub dead: DeadConfig,
+    #[serde(default)]
+    pub markdown: MarkdownConfig,
 }
 
 #[derive(Debug, Default, Deserialize)]
 pub struct DeadConfig {
     pub allowlist: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MarkdownConfig {
+    #[serde(default)]
+    pub roots: Vec<String>,
+    #[serde(default = "default_frontmatter_ref_keys")]
+    pub frontmatter_ref_keys: Vec<String>,
+    #[serde(default = "default_ignore_fence_tags")]
+    pub ignore_fence_tags: Vec<String>,
+}
+
+fn default_frontmatter_ref_keys() -> Vec<String> {
+    vec![
+        "covers".to_string(),
+        "files".to_string(),
+        "symbols".to_string(),
+        "related".to_string(),
+        "supersedes".to_string(),
+    ]
+}
+
+fn default_ignore_fence_tags() -> Vec<String> {
+    vec![
+        "ignore".to_string(),
+        "pseudo".to_string(),
+        "text".to_string(),
+    ]
+}
+
+impl Default for MarkdownConfig {
+    fn default() -> Self {
+        Self {
+            roots: Vec::new(),
+            frontmatter_ref_keys: default_frontmatter_ref_keys(),
+            ignore_fence_tags: default_ignore_fence_tags(),
+        }
+    }
+}
+
+impl MarkdownConfig {
+    pub fn build_roots_globset(&self) -> Result<Option<GlobSet>> {
+        build_path_filter(&self.roots)
+    }
+
+    /// Stable fingerprint bytes for cache invalidation when markdown extraction config changes.
+    pub fn fingerprint_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        for k in &self.roots {
+            buf.extend_from_slice(b"r:");
+            buf.extend_from_slice(k.as_bytes());
+            buf.push(0);
+        }
+        for k in &self.frontmatter_ref_keys {
+            buf.extend_from_slice(b"f:");
+            buf.extend_from_slice(k.as_bytes());
+            buf.push(0);
+        }
+        for k in &self.ignore_fence_tags {
+            buf.extend_from_slice(b"i:");
+            buf.extend_from_slice(k.as_bytes());
+            buf.push(0);
+        }
+        buf
+    }
 }
 
 impl KagamiConfig {

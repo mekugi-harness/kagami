@@ -766,6 +766,7 @@ pub(crate) fn extract_with_context(
         &mut ts_star_reexports,
     );
 
+    let md_imports = crate::lang::extract_ts_md_imports(&imports, src, line_offset, None);
     Ok(FileExtract {
         file: rel_path.to_string(),
         lang,
@@ -792,6 +793,10 @@ pub(crate) fn extract_with_context(
         symbol_mod_scopes: std::collections::HashMap::new(),
         func_callback_params: std::collections::HashMap::new(),
         ts_star_reexports,
+        total_lines: src.lines().count().max(1),
+        doc_refs: Vec::new(),
+        doc_units: Vec::new(),
+        md_imports,
     })
 }
 
@@ -1384,6 +1389,7 @@ fn walk_ts_nodes(
                             span,
                             params,
                             body: lower_ts_node(body, src),
+                            is_doc_fence: false,
                         });
                     }
                 }
@@ -1448,6 +1454,7 @@ fn walk_ts_nodes(
                                         span,
                                         params,
                                         body: lower_ts_node(body, src),
+                                        is_doc_fence: false,
                                     });
                                 }
                             } else if lang != Language::Svelte && name_node.kind() == "identifier" {
@@ -1668,6 +1675,7 @@ fn walk_ts_nodes(
                                             span: mspan,
                                             params,
                                             body: lower_ts_node(mbody, src),
+                                            is_doc_fence: false,
                                         });
                                     }
                                 }

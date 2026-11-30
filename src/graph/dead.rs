@@ -18,6 +18,7 @@ pub enum DeadKinds {
     #[default]
     Callables,
     Types,
+    Docs,
     All,
 }
 
@@ -40,11 +41,17 @@ impl DeadKinds {
                 | SymbolKind::Const
                 | SymbolKind::Var
         );
+        let is_doc = matches!(kind, SymbolKind::Document);
         match self {
             DeadKinds::Callables => is_callable,
             DeadKinds::Types => is_type_or_val,
-            DeadKinds::All => is_callable || is_type_or_val,
+            DeadKinds::Docs => is_doc,
+            DeadKinds::All => is_callable || is_type_or_val || is_doc,
         }
+    }
+
+    pub fn includes_docs(self) -> bool {
+        matches!(self, DeadKinds::Docs | DeadKinds::All)
     }
 }
 
@@ -99,6 +106,7 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
         let is_allowlisted = has_allowlist
             && (opts.allowlist.contains(&sym.name)
                 || opts.allowlist.contains(&sym.qualified_name)
+                || opts.allowlist.contains(&sym.file)
                 || opts.allowlist.contains(&format!("{}:{}", sym.file, sym.name)));
         let is_root = sym.is_entrypoint
             || is_allowlisted
@@ -108,6 +116,26 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
         if is_root && !live[idx] {
             live[idx] = true;
             queue.push_back(idx);
+        }
+    }
+
+    // Map Markdown file -> Document idx and Section indices for Document <-> Section liveness propagation
+    let mut doc_idx_by_file: FxHashMap<&str, usize> = FxHashMap::default();
+    let mut section_idxs_by_file: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
+    for (idx, sym) in sym_list.iter().enumerate() {
+        if sym.lang == Language::Markdown {
+            match sym.kind {
+                SymbolKind::Document => {
+                    doc_idx_by_file.insert(sym.file.as_str(), idx);
+                }
+                SymbolKind::Section => {
+                    section_idxs_by_file
+                        .entry(sym.file.as_str())
+                        .or_default()
+                        .push(idx);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -134,10 +162,37 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
             if opts.scope == DeadScope::Prod && curr_sym.is_test {
                 continue;
             }
+            // Propagate liveness between a Markdown Document and its Sections
+            if curr_sym.lang == Language::Markdown {
+                if curr_sym.kind == SymbolKind::Document {
+                    if let Some(secs) = section_idxs_by_file.get(curr_sym.file.as_str()) {
+                        for &s_idx in secs {
+                            if !live[s_idx] {
+                                live[s_idx] = true;
+                                queue.push_back(s_idx);
+                            }
+                        }
+                    }
+                } else if curr_sym.kind == SymbolKind::Section
+                    && let Some(&d_idx) = doc_idx_by_file.get(curr_sym.file.as_str())
+                    && !live[d_idx]
+                {
+                    live[d_idx] = true;
+                    queue.push_back(d_idx);
+                }
+            }
             if let Some(out_edges) = graph.outgoing.get(&curr_sym.id) {
                 for &eidx in out_edges {
                     let edge = &graph.edges[eidx];
                     if edge.kind == EdgeKind::EnvRef {
+                        continue;
+                    }
+                    // Non-Interference Invariant (ADR-0004 §3.B):
+                    // Stale documentation must NEVER keep dead code alive.
+                    if edge.kind == EdgeKind::DocRef
+                        || (curr_sym.lang == Language::Markdown
+                            && matches!(edge.kind, EdgeKind::WireRpc | EdgeKind::CliExec))
+                    {
                         continue;
                     }
                     if let Some(&to_idx) = id_to_idx.get(edge.to.as_str())
@@ -200,32 +255,50 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
         }
 
         // Count active incoming references (excluding self-edges, EnvRef, and Implements)
-        let caller_count = graph
-            .incoming
-            .get(&sym.id)
-            .map(|edges| {
-                edges
-                    .iter()
-                    .filter(|&&eidx| {
-                        let e = &graph.edges[eidx];
-                        if e.from == sym.id
-                            || e.kind == EdgeKind::EnvRef
-                            || e.kind == EdgeKind::Implements
-                        {
-                            return false;
-                        }
-                        if opts.scope == DeadScope::Prod {
+        let count_incoming = |target_id: &str, target_file: &str, is_doc: bool| -> usize {
+            graph
+                .incoming
+                .get(target_id)
+                .map(|edges| {
+                    edges
+                        .iter()
+                        .filter(|&&eidx| {
+                            let e = &graph.edges[eidx];
+                            if e.from == target_id
+                                || e.kind == EdgeKind::EnvRef
+                                || e.kind == EdgeKind::Implements
+                            {
+                                return false;
+                            }
                             if let Some(src) = graph.symbols.get(&e.from) {
-                                if src.is_test {
+                                if is_doc && src.file == target_file {
+                                    return false;
+                                }
+                                if !is_doc
+                                    && (e.kind == EdgeKind::DocRef
+                                        || (src.lang == Language::Markdown
+                                            && matches!(e.kind, EdgeKind::WireRpc | EdgeKind::CliExec)))
+                                {
+                                    return false;
+                                }
+                                if opts.scope == DeadScope::Prod && src.is_test {
                                     return false;
                                 }
                             }
-                        }
-                        true
-                    })
-                    .count()
-            })
-            .unwrap_or(0);
+                            true
+                        })
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        let mut caller_count = count_incoming(&sym.id, &sym.file, sym.kind == SymbolKind::Document);
+        if sym.kind == SymbolKind::Document
+            && let Some(secs) = section_idxs_by_file.get(sym.file.as_str())
+        {
+            for &s_idx in secs {
+                caller_count += count_incoming(&sym_list[s_idx].id, &sym.file, true);
+            }
+        }
 
         let confidence = if sym.is_dynamic_candidate {
             Confidence::Heuristic
@@ -258,6 +331,101 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
         });
     }
 
+    // 4. Markdown broken links/anchors and stale code references (ADR-0004 §3.B)
+    if opts.kinds.includes_docs()
+        && opts
+            .langs
+            .as_ref()
+            .is_none_or(|ls| ls.contains(&Language::Markdown))
+    {
+        for link in &graph.unresolved_doc_links {
+            if link.confidence < opts.min_confidence {
+                continue;
+            }
+            if let Some(ref pf) = opts.path_filter
+                && !pf.is_match(&link.file)
+            {
+                continue;
+            }
+            if has_allowlist
+                && (opts.allowlist.contains(&link.file)
+                    || opts.allowlist.contains(&link.target)
+                    || opts
+                        .allowlist
+                        .contains(&format!("{}:{}", link.file, link.target)))
+            {
+                continue;
+            }
+            dead_list.push(DeadSymbol {
+                symbol: link.target.clone(),
+                kind: SymbolKind::Document,
+                lang: Language::Markdown,
+                file: link.file.clone(),
+                span: Span {
+                    start_line: link.line,
+                    end_line: link.line,
+                },
+                reason: link.reason.clone(),
+                confidence: link.confidence,
+            });
+        }
+
+        let mut seen_stale: HashSet<(String, String)> = HashSet::new();
+        for edge in &graph.edges {
+            if !matches!(edge.kind, EdgeKind::DocRef | EdgeKind::CliExec) {
+                continue;
+            }
+            let Some(&src_idx) = id_to_idx.get(edge.from.as_str()) else {
+                continue;
+            };
+            let src_sym = sym_list[src_idx];
+            if src_sym.lang != Language::Markdown || !live[src_idx] {
+                continue;
+            }
+            let Some(&dst_idx) = id_to_idx.get(edge.to.as_str()) else {
+                continue;
+            };
+            let dst_sym = sym_list[dst_idx];
+            if dst_sym.lang == Language::Markdown
+                || live[dst_idx]
+                || is_virtual_kind(dst_sym.kind)
+                || dst_sym.is_entrypoint
+                || (opts.scope == DeadScope::Prod && dst_sym.is_test)
+            {
+                continue;
+            }
+            let conf = edge.confidence.min(Confidence::Resolved);
+            if conf < opts.min_confidence {
+                continue;
+            }
+            if let Some(ref pf) = opts.path_filter
+                && !pf.is_match(&src_sym.file)
+            {
+                continue;
+            }
+            if has_allowlist
+                && (opts.allowlist.contains(&src_sym.file)
+                    || opts.allowlist.contains(&dst_sym.qualified_name))
+            {
+                continue;
+            }
+            if seen_stale.insert((src_sym.id.clone(), dst_sym.id.clone())) {
+                dead_list.push(DeadSymbol {
+                    symbol: format!("{} -> {}", src_sym.qualified_name, dst_sym.qualified_name),
+                    kind: src_sym.kind,
+                    lang: Language::Markdown,
+                    file: src_sym.file.clone(),
+                    span: Span {
+                        start_line: edge.line,
+                        end_line: edge.line,
+                    },
+                    reason: "stale_ref".to_string(),
+                    confidence: conf,
+                });
+            }
+        }
+    }
+
     sort_dead_symbols(&mut dead_list);
 
     DeadReport {
@@ -281,6 +449,7 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
         let is_allowlisted = has_allowlist
             && (opts.allowlist.contains(&sym.name)
                 || opts.allowlist.contains(&sym.qualified_name)
+                || opts.allowlist.contains(&sym.file)
                 || opts.allowlist.contains(&format!("{}:{}", sym.file, sym.name)));
         let is_root = sym.is_entrypoint
             || is_allowlisted
@@ -293,6 +462,25 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
         }
     }
 
+    let mut doc_idx_by_file: FxHashMap<&str, usize> = FxHashMap::default();
+    let mut section_idxs_by_file: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
+    for (idx, sym) in snap.symbols.iter().enumerate() {
+        if sym.lang == Language::Markdown {
+            match sym.kind {
+                SymbolKind::Document => {
+                    doc_idx_by_file.insert(sym.file.as_str(), idx);
+                }
+                SymbolKind::Section => {
+                    section_idxs_by_file
+                        .entry(sym.file.as_str())
+                        .or_default()
+                        .push(idx);
+                }
+                _ => {}
+            }
+        }
+    }
+
     let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut caller_counts: Vec<usize> = vec![0; n];
     for ce in &snap.edges {
@@ -301,15 +489,28 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
         if from >= n || to >= n {
             continue;
         }
-        if ce.kind != EdgeKind::EnvRef {
+        let from_is_md = snap.symbols[from].lang == Language::Markdown;
+        let to_is_md = snap.symbols[to].lang == Language::Markdown;
+        let skip_for_liveness = ce.kind == EdgeKind::EnvRef
+            || ce.kind == EdgeKind::DocRef
+            || (from_is_md && matches!(ce.kind, EdgeKind::WireRpc | EdgeKind::CliExec));
+        if !skip_for_liveness {
             outgoing[from].push(to);
         }
         if from != to
             && ce.kind != EdgeKind::EnvRef
             && ce.kind != EdgeKind::Implements
+            && !skip_for_liveness
+            && !(to_is_md && snap.symbols[from].file == snap.symbols[to].file)
             && !(opts.scope == DeadScope::Prod && snap.symbols[from].is_test)
         {
             caller_counts[to] += 1;
+            if to_is_md
+                && snap.symbols[to].kind == SymbolKind::Section
+                && let Some(&d_idx) = doc_idx_by_file.get(snap.symbols[to].file.as_str())
+            {
+                caller_counts[d_idx] += 1;
+            }
         }
     }
 
@@ -317,6 +518,25 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
         while let Some(curr_idx) = queue.pop_front() {
             if opts.scope == DeadScope::Prod && snap.symbols[curr_idx].is_test {
                 continue;
+            }
+            let curr_sym = &snap.symbols[curr_idx];
+            if curr_sym.lang == Language::Markdown {
+                if curr_sym.kind == SymbolKind::Document {
+                    if let Some(secs) = section_idxs_by_file.get(curr_sym.file.as_str()) {
+                        for &s_idx in secs {
+                            if !live[s_idx] {
+                                live[s_idx] = true;
+                                queue.push_back(s_idx);
+                            }
+                        }
+                    }
+                } else if curr_sym.kind == SymbolKind::Section
+                    && let Some(&d_idx) = doc_idx_by_file.get(curr_sym.file.as_str())
+                    && !live[d_idx]
+                {
+                    live[d_idx] = true;
+                    queue.push_back(d_idx);
+                }
             }
             for &to_idx in &outgoing[curr_idx] {
                 if !live[to_idx] {
@@ -407,6 +627,99 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
         });
     }
 
+    if opts.kinds.includes_docs()
+        && opts
+            .langs
+            .as_ref()
+            .is_none_or(|ls| ls.contains(&Language::Markdown))
+    {
+        for link in &snap.unresolved_doc_links {
+            if link.confidence < opts.min_confidence {
+                continue;
+            }
+            if let Some(ref pf) = opts.path_filter
+                && !pf.is_match(&link.file)
+            {
+                continue;
+            }
+            if has_allowlist
+                && (opts.allowlist.contains(&link.file)
+                    || opts.allowlist.contains(&link.target)
+                    || opts
+                        .allowlist
+                        .contains(&format!("{}:{}", link.file, link.target)))
+            {
+                continue;
+            }
+            dead_list.push(DeadSymbol {
+                symbol: link.target.clone(),
+                kind: SymbolKind::Document,
+                lang: Language::Markdown,
+                file: link.file.clone(),
+                span: Span {
+                    start_line: link.line,
+                    end_line: link.line,
+                },
+                reason: link.reason.clone(),
+                confidence: link.confidence,
+            });
+        }
+
+        let mut seen_stale: HashSet<(usize, usize)> = HashSet::new();
+        for ce in &snap.edges {
+            if !matches!(ce.kind, EdgeKind::DocRef | EdgeKind::CliExec) {
+                continue;
+            }
+            let src_idx = ce.from as usize;
+            let dst_idx = ce.to as usize;
+            if src_idx >= n || dst_idx >= n {
+                continue;
+            }
+            let src_sym = &snap.symbols[src_idx];
+            if src_sym.lang != Language::Markdown || !live[src_idx] {
+                continue;
+            }
+            let dst_sym = &snap.symbols[dst_idx];
+            if dst_sym.lang == Language::Markdown
+                || live[dst_idx]
+                || is_virtual_kind(dst_sym.kind)
+                || dst_sym.is_entrypoint
+                || (opts.scope == DeadScope::Prod && dst_sym.is_test)
+            {
+                continue;
+            }
+            let conf = ce.confidence.min(Confidence::Resolved);
+            if conf < opts.min_confidence {
+                continue;
+            }
+            if let Some(ref pf) = opts.path_filter
+                && !pf.is_match(&src_sym.file)
+            {
+                continue;
+            }
+            if has_allowlist
+                && (opts.allowlist.contains(&src_sym.file)
+                    || opts.allowlist.contains(&dst_sym.qualified_name))
+            {
+                continue;
+            }
+            if seen_stale.insert((src_idx, dst_idx)) {
+                dead_list.push(DeadSymbol {
+                    symbol: format!("{} -> {}", src_sym.qualified_name, dst_sym.qualified_name),
+                    kind: src_sym.kind,
+                    lang: Language::Markdown,
+                    file: src_sym.file.clone(),
+                    span: Span {
+                        start_line: ce.line as usize,
+                        end_line: ce.line as usize,
+                    },
+                    reason: "stale_ref".to_string(),
+                    confidence: conf,
+                });
+            }
+        }
+    }
+
     sort_dead_symbols(&mut dead_list);
 
     DeadReport {
@@ -420,9 +733,12 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
 
 fn dead_reason_rank(reason: &str) -> u8 {
     match reason {
-        "unreferenced" => 0,
-        "unreachable_cluster" => 1,
-        _ => 2,
+        "broken_link" => 0,
+        "broken_anchor" => 1,
+        "stale_ref" => 2,
+        "unreferenced" => 3,
+        "unreachable_cluster" => 4,
+        _ => 5,
     }
 }
 

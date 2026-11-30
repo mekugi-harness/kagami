@@ -1,19 +1,31 @@
 pub mod bash;
 pub mod go;
 pub mod justfile;
+pub mod markdown;
 pub mod rust;
 pub mod svelte;
 pub mod ts_js;
 
+use crate::config::MarkdownConfig;
 use crate::ir::{IrNode, LitClass, OpClass, UnOpClass};
 use crate::model::{
-    BridgeHint, BridgeKind, BridgeRole, Confidence, FileExtract, Language, Span, Symbol,
-    SymbolKind, Visibility,
+    BridgeHint, BridgeKind, BridgeRole, Confidence, FileExtract, Language, MarkdownImportRef,
+    Span, Symbol, SymbolKind, Visibility,
 };
 use anyhow::Result;
 use tree_sitter::Node;
 
 pub fn extract_file(rel_path: &str, lang: Language, src: &str, blake3_hex: String) -> Result<FileExtract> {
+    extract_file_with_config(rel_path, lang, src, blake3_hex, &MarkdownConfig::default())
+}
+
+pub fn extract_file_with_config(
+    rel_path: &str,
+    lang: Language,
+    src: &str,
+    blake3_hex: String,
+    md_cfg: &MarkdownConfig,
+) -> Result<FileExtract> {
     match lang {
         Language::Go => go::extract(rel_path, src, blake3_hex),
         Language::Rust => rust::extract(rel_path, src, blake3_hex),
@@ -23,6 +35,7 @@ pub fn extract_file(rel_path: &str, lang: Language, src: &str, blake3_hex: Strin
         Language::Bash => bash::extract(rel_path, src, blake3_hex, 0, None),
         Language::Just => justfile::extract(rel_path, src, blake3_hex),
         Language::JsonSchema => extract_json_schema(rel_path, src, blake3_hex),
+        Language::Markdown => markdown::extract(rel_path, src, blake3_hex, md_cfg),
     }
 }
 
@@ -177,7 +190,111 @@ fn extract_json_schema(rel_path: &str, src: &str, blake3_hex: String) -> Result<
         symbol_mod_scopes: std::collections::HashMap::new(),
         func_callback_params: std::collections::HashMap::new(),
         ts_star_reexports: Vec::new(),
+        total_lines: src.lines().count().max(1),
+        doc_refs: Vec::new(),
+        doc_units: Vec::new(),
+        md_imports: Vec::new(),
     })
+}
+
+pub(crate) fn is_markdown_path(s: &str) -> bool {
+    let clean = s.split(['?', '#']).next().unwrap_or(s);
+    let lower = clean.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".markdown")
+}
+
+fn find_enclosing_or_next_symbol(symbols: &[Symbol], line: usize) -> Option<String> {
+    let enclosing = symbols
+        .iter()
+        .filter(|s| s.span.start_line <= line && line <= s.span.end_line)
+        .min_by_key(|s| s.span.end_line.saturating_sub(s.span.start_line));
+    if let Some(s) = enclosing {
+        return Some(s.id.clone());
+    }
+    symbols
+        .iter()
+        .filter(|s| s.span.start_line >= line)
+        .min_by_key(|s| s.span.start_line)
+        .map(|s| s.id.clone())
+}
+
+pub(crate) fn extract_rust_md_imports(src: &str, symbols: &[Symbol]) -> Vec<MarkdownImportRef> {
+    let mut out = Vec::new();
+    for (idx, line) in src.lines().enumerate() {
+        let line_num = idx + 1;
+        for needle in ["include_str!", "include_bytes!"] {
+            let mut rest = line;
+            while let Some(pos) = rest.find(needle) {
+                let after = &rest[pos + needle.len()..];
+                if let Some(open) = after.find('(')
+                    && let Some(close) = after[open + 1..].find(')')
+                {
+                    let inner = after[open + 1..open + 1 + close].trim();
+                    let unquoted = strip_quotes(inner);
+                    if is_markdown_path(&unquoted) {
+                        out.push(MarkdownImportRef {
+                            from_symbol_id: find_enclosing_or_next_symbol(symbols, line_num),
+                            raw_path: unquoted,
+                            line: line_num,
+                            confidence: Confidence::Exact,
+                        });
+                    }
+                }
+                rest = &rest[pos + needle.len()..];
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn extract_go_md_imports(src: &str, symbols: &[Symbol]) -> Vec<MarkdownImportRef> {
+    let mut out = Vec::new();
+    for (idx, line) in src.lines().enumerate() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("//go:embed") {
+            let line_num = idx + 1;
+            for tok in rest.split_whitespace() {
+                let clean = tok.trim_matches('"').trim_matches('\x60');
+                if is_markdown_path(clean) {
+                    out.push(MarkdownImportRef {
+                        from_symbol_id: find_enclosing_or_next_symbol(symbols, line_num),
+                        raw_path: clean.to_string(),
+                        line: line_num,
+                        confidence: Confidence::Exact,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn extract_ts_md_imports(
+    imports: &[String],
+    src: &str,
+    line_offset: usize,
+    owner_symbol_id: Option<&str>,
+) -> Vec<MarkdownImportRef> {
+    let mut out = Vec::new();
+    for imp in imports {
+        let clean = imp.split(['?', '#']).next().unwrap_or(imp);
+        if !is_markdown_path(clean) {
+            continue;
+        }
+        let line = src
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.contains(imp.as_str()) || l.contains(clean))
+            .map(|(i, _)| i + 1 + line_offset)
+            .unwrap_or(1 + line_offset);
+        out.push(MarkdownImportRef {
+            from_symbol_id: owner_symbol_id.map(str::to_string),
+            raw_path: clean.to_string(),
+            line,
+            confidence: Confidence::Exact,
+        });
+    }
+    out
 }
 
 fn collect_json_wire_methods(val: &serde_json::Value, sym_id: &str, out: &mut Vec<BridgeHint>) {

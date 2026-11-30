@@ -11,3 +11,11 @@ ignore = [
 # Optional path to a dead-code allowlist file (relative to repo root or absolute).
 # If omitted, kagami automatically loads `.deadcode-allowlist` at the repo root when present.
 allowlist = ".deadcode-allowlist"
+
+[markdown]
+# Additional glob patterns treated as live Markdown document roots for `kagami dead`.
+roots = ["README.md", "docs/README.md", "docs/index.md"]
+# YAML frontmatter keys parsed as deterministic path/symbol/doc references.
+frontmatter_ref_keys = ["covers", "files", "symbols", "related", "supersedes"]
+# Fenced code block info tags excluded from reference/bridge/IR extraction.
+ignore_fence_tags = ["ignore", "pseudo", "text"]

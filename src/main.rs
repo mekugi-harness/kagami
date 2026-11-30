@@ -7,7 +7,7 @@ use kagami::graph::dead::{
 };
 use kagami::graph::scip::{apply_scip_overlay, load_scip_file};
 use kagami::graph::CodeGraph;
-use kagami::ir::similar::{find_similar, SimilarOptions};
+use kagami::ir::similar::{find_similar_all, SimilarOptions};
 use kagami::model::{Confidence, Language};
 use kagami::output::{render_blast, render_dead, render_similar, Format};
 use kagami::walker::discover_files;
@@ -96,6 +96,7 @@ impl From<CliDeadScope> for DeadScope {
 enum CliDeadKinds {
     Callables,
     Types,
+    Docs,
     All,
 }
 
@@ -104,6 +105,7 @@ impl From<CliDeadKinds> for DeadKinds {
         match k {
             CliDeadKinds::Callables => DeadKinds::Callables,
             CliDeadKinds::Types => DeadKinds::Types,
+            CliDeadKinds::Docs => DeadKinds::Docs,
             CliDeadKinds::All => DeadKinds::All,
         }
     }
@@ -132,8 +134,8 @@ enum Commands {
     BlastRadius {
         /// File path relative to repo root
         file_path: String,
-        /// Symbol name (or Type.Method / Type::method)
-        symbol: String,
+        /// Symbol name (or Type.Method / Type::method; optional for Markdown files, defaults to <doc>)
+        symbol: Option<String>,
         /// Max traversal depth (0 = unbounded)
         #[arg(long, default_value_t = 3)]
         depth: usize,
@@ -149,13 +151,16 @@ enum Commands {
         /// Exclude test symbols
         #[arg(long)]
         no_tests: bool,
+        /// Exclude Markdown documents and sections from results
+        #[arg(long)]
+        no_docs: bool,
     },
     /// Return symbols with no reachable call site
     Dead {
         /// Reachability scope (prod excludes test callers)
         #[arg(long, value_enum, default_value = "prod")]
         scope: CliDeadScope,
-        /// Comma-separated language filter (go,rust,ts,js,svelte,just,sh)
+        /// Comma-separated language filter (go,rust,ts,js,svelte,just,sh,md)
         #[arg(long)]
         lang: Option<String>,
         /// Explicit allowlist path (defaults to .deadcode-allowlist if present)
@@ -167,15 +172,21 @@ enum Commands {
         /// Minimum confidence level to report (heuristic, resolved, exact)
         #[arg(long = "min-confidence", value_enum, default_value = "heuristic")]
         min_confidence: CliConfidence,
-        /// Symbol kinds to report (callables: functions/methods/components/recipes; types: types/structs/interfaces/enums/traits/consts/vars; all: both)
-        #[arg(long, value_enum, default_value = "callables")]
-        kinds: CliDeadKinds,
+        /// Symbol kinds to report (callables, types, docs, all; defaults to callables, or docs when --lang md is passed)
+        #[arg(long, value_enum)]
+        kinds: Option<CliDeadKinds>,
         /// Max rows in markdown output (0 = unlimited)
         #[arg(long, default_value_t = 100)]
         limit: usize,
     },
     /// Return a JSON/Markdown table of structurally similar functions via canonical IR
     Similar {
+        /// Comma-separated language filter (go,rust,ts,js,svelte,just,sh,md)
+        #[arg(long)]
+        lang: Option<String>,
+        /// Exclude Markdown prose sections and fenced code blocks
+        #[arg(long)]
+        no_docs: bool,
         /// Minimum similarity score in [0.0, 1.0]
         #[arg(long = "min-similarity", default_value_t = 0.85)]
         min_similarity: f64,
@@ -212,13 +223,35 @@ fn main() -> Result<()> {
             no_cross_lang,
             include_env,
             no_tests,
+            no_docs,
         } => {
+            let norm_fp = file_path.trim_start_matches("./").replace('\\', "/");
+            let is_md = norm_fp.to_ascii_lowercase().ends_with(".md")
+                || norm_fp.to_ascii_lowercase().ends_with(".markdown");
+            let symbol_str = match symbol {
+                Some(s) => s,
+                None if is_md => "<doc>".to_string(),
+                None => {
+                    eprintln!("Error: symbol argument is required for non-Markdown file '{}'", file_path);
+                    std::process::exit(2);
+                }
+            };
             // Always index whole repo for blast-radius so cross-file/cross-lang callers are visible
             let files = discover_files(&root, &extra_ignores, path_filter.as_ref())?;
             let mut graph = if path_filter.is_some() {
-                CodeGraph::build_for_scoped_graph(&root, &files, !cli.no_cache)?
+                CodeGraph::build_for_scoped_graph_with_config(
+                    &root,
+                    &files,
+                    !cli.no_cache,
+                    &cfg.markdown,
+                )?
             } else {
-                CodeGraph::build_for_graph(&root, &files, !cli.no_cache)?
+                CodeGraph::build_for_graph_with_config(
+                    &root,
+                    &files,
+                    !cli.no_cache,
+                    &cfg.markdown,
+                )?
             };
             if let Some(ref tp) = test_paths {
                 graph.apply_test_paths(tp);
@@ -227,18 +260,25 @@ fn main() -> Result<()> {
                 let idx = load_scip_file(scip_path)?;
                 apply_scip_overlay(&mut graph, &idx, &root);
             }
-            let report = analyze_blast_radius(
+            let report = match analyze_blast_radius(
                 &graph,
                 &file_path,
-                &symbol,
+                &symbol_str,
                 &BlastOptions {
                     depth,
                     direction: direction.into(),
                     cross_lang: !no_cross_lang,
                     include_env,
                     include_tests: !no_tests,
+                    include_docs: !no_docs,
                 },
-            )?;
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    std::process::exit(2);
+                }
+            };
             print!("{}", render_blast(&report, fmt)?);
         }
         Commands::Dead {
@@ -260,6 +300,16 @@ fn main() -> Result<()> {
                     .filter_map(Language::parse)
                     .collect::<HashSet<_>>()
             });
+            let effective_kinds: DeadKinds = match kinds {
+                Some(k) => k.into(),
+                None => match langs.as_ref() {
+                    Some(ls) if ls.contains(&Language::Markdown) && ls.len() == 1 => {
+                        DeadKinds::Docs
+                    }
+                    Some(ls) if ls.contains(&Language::Markdown) => DeadKinds::All,
+                    _ => DeadKinds::Callables,
+                },
+            };
             let allow_path = allowlist.or_else(|| cfg.dead.allowlist.as_ref().map(PathBuf::from));
             let allow = load_allowlist(&root, allow_path.as_deref());
             let dead_opts = DeadOptions {
@@ -269,11 +319,12 @@ fn main() -> Result<()> {
                 include_clusters: !no_clusters,
                 path_filter,
                 min_confidence: min_confidence.into(),
-                kinds: kinds.into(),
+                kinds: effective_kinds,
             };
             let (t_build, t_pre_dead, report) = if !cli.no_cache
                 && cli.scip_files.is_empty()
-                && let Some(mut snap) = CodeGraph::try_load_cached_snapshot(&root, &files)
+                && let Some(mut snap) =
+                    CodeGraph::try_load_cached_snapshot_with_config(&root, &files, &cfg.markdown)
             {
                 let tb = t0.elapsed();
                 if let Some(ref tp) = test_paths {
@@ -287,7 +338,12 @@ fn main() -> Result<()> {
                 let rep = analyze_dead_snapshot(&snap, &dead_opts);
                 (tb, tp_dead, rep)
             } else {
-                let mut graph = CodeGraph::build_for_graph(&root, &files, !cli.no_cache)?;
+                let mut graph = CodeGraph::build_for_graph_with_config(
+                    &root,
+                    &files,
+                    !cli.no_cache,
+                    &cfg.markdown,
+                )?;
                 let tb = t0.elapsed();
                 if let Some(ref tp) = test_paths {
                     graph.apply_test_paths(tp);
@@ -310,6 +366,8 @@ fn main() -> Result<()> {
             print!("{}", render_dead(&report, fmt, limit)?);
         }
         Commands::Similar {
+            lang,
+            no_docs,
             min_similarity,
             min_nodes,
             cross_lang,
@@ -317,20 +375,33 @@ fn main() -> Result<()> {
             limit,
         } => {
             let files = discover_files(&root, &extra_ignores, path_filter.as_ref())?;
-            let graph = CodeGraph::build(&root, &files, !cli.no_cache)?;
+            let graph = CodeGraph::build_with_config(&root, &files, !cli.no_cache, &cfg.markdown)?;
+            let langs = lang.map(|l| {
+                l.split(',')
+                    .filter_map(Language::parse)
+                    .collect::<HashSet<_>>()
+            });
             let all_funcs: Vec<_> = graph
                 .extracts
                 .iter()
                 .flat_map(|e| e.ir_funcs.iter().cloned())
                 .collect();
-            let pairs = find_similar(
+            let all_doc_units: Vec<_> = graph
+                .extracts
+                .iter()
+                .flat_map(|e| e.doc_units.iter().cloned())
+                .collect();
+            let pairs = find_similar_all(
                 &all_funcs,
+                &all_doc_units,
                 &SimilarOptions {
                     min_similarity: min_similarity.clamp(0.0, 1.0),
                     min_nodes,
                     cross_lang,
                     strict_literals,
                     limit,
+                    langs,
+                    include_docs: !no_docs,
                 },
             );
             print!("{}", render_similar(&pairs, fmt)?);

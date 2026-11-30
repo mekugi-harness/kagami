@@ -1,5 +1,6 @@
 use crate::graph::CodeGraph;
-use crate::model::{Confidence, EdgeKind, Language, Span, Symbol};
+use crate::lang::markdown::github_slug;
+use crate::model::{Confidence, EdgeKind, Language, Span, Symbol, SymbolKind};
 use anyhow::{bail, Result};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -18,6 +19,7 @@ pub struct BlastOptions {
     pub cross_lang: bool,
     pub include_env: bool,
     pub include_tests: bool,
+    pub include_docs: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -50,13 +52,29 @@ pub fn analyze_blast_radius(
     opts: &BlastOptions,
 ) -> Result<BlastRadiusReport> {
     let norm_file = file_path.trim_start_matches("./").replace('\\', "/");
+    let is_md_query = norm_file.to_ascii_lowercase().ends_with(".md")
+        || norm_file.to_ascii_lowercase().ends_with(".markdown");
+    let effective_query = if is_md_query && symbol_query.trim().is_empty() {
+        "<doc>"
+    } else {
+        symbol_query.trim()
+    };
+    let stripped_hash = effective_query.strip_prefix('#').unwrap_or(effective_query);
+    let slug_query = if is_md_query && effective_query != "<doc>" {
+        Some(github_slug(stripped_hash))
+    } else {
+        None
+    };
 
     let mut matches: Vec<&Symbol> = graph
         .symbols
         .values()
         .filter(|s| {
             (s.file == norm_file || s.file.ends_with(&format!("/{}", norm_file)))
-                && (s.name == symbol_query || s.qualified_name == symbol_query)
+                && (s.name == effective_query
+                    || s.qualified_name == effective_query
+                    || s.name == stripped_hash
+                    || slug_query.as_deref().is_some_and(|sq| !sq.is_empty() && s.name == sq))
         })
         .collect();
 
@@ -67,7 +85,8 @@ pub fn analyze_blast_radius(
             .values()
             .filter(|s| {
                 (s.file == norm_file || s.file.ends_with(&format!("/{}", norm_file)))
-                    && (s.qualified_name.ends_with(symbol_query) || s.name.contains(symbol_query))
+                    && (s.qualified_name.ends_with(effective_query)
+                        || s.name.contains(stripped_hash))
             })
             .collect();
     }
@@ -75,7 +94,7 @@ pub fn analyze_blast_radius(
     if matches.is_empty() {
         bail!(
             "symbol '{}' not found in '{}'",
-            symbol_query,
+            effective_query,
             norm_file
         );
     }
@@ -83,22 +102,124 @@ pub fn analyze_blast_radius(
     let target = matches[0].clone();
 
     let mut visited: HashSet<(String, &'static str)> = HashSet::new();
-    visited.insert((target.id.clone(), "caller"));
-    visited.insert((target.id.clone(), "callee"));
+    let mut seed_ids: Vec<String> = vec![target.id.clone()];
+    if target.lang == Language::Markdown {
+        match target.kind {
+            SymbolKind::Document => {
+                // Querying <doc> unions refs across all sections in the document
+                for s in graph.symbols.values() {
+                    if s.file == target.file && s.kind == SymbolKind::Section {
+                        seed_ids.push(s.id.clone());
+                    }
+                }
+            }
+            SymbolKind::Section => {
+                // Querying #slug includes the section and its nested subsections
+                for s in graph.symbols.values() {
+                    if s.file == target.file
+                        && s.kind == SymbolKind::Section
+                        && s.id != target.id
+                        && s.span.start_line >= target.span.start_line
+                        && s.span.end_line <= target.span.end_line
+                    {
+                        seed_ids.push(s.id.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for sid in &seed_ids {
+        visited.insert((sid.clone(), "caller"));
+        visited.insert((sid.clone(), "callee"));
+    }
 
     let mut queue: VecDeque<(String, usize, &'static str)> = VecDeque::new();
     if matches!(opts.direction, Direction::Callers | Direction::Both) {
-        queue.push_back((target.id.clone(), 0, "caller"));
+        for sid in &seed_ids {
+            queue.push_back((sid.clone(), 0, "caller"));
+        }
     }
     if matches!(opts.direction, Direction::Callees | Direction::Both) {
-        queue.push_back((target.id.clone(), 0, "callee"));
+        for sid in &seed_ids {
+            queue.push_back((sid.clone(), 0, "callee"));
+        }
     }
 
     let mut impacts = Vec::new();
 
+    // File Anchor Rule (ADR-0004 §2): when querying a code symbol, surface file-level DocRefs
+    // targeting its file at hop 1 with via_bridge = Some("FileRef:<path>") without sibling fan-out.
+    if target.lang != Language::Markdown
+        && opts.include_docs
+        && opts.cross_lang
+        && matches!(opts.direction, Direction::Callers | Direction::Both)
+        && (opts.depth == 0 || opts.depth >= 1)
+    {
+        for fdr in &graph.file_doc_refs {
+            if fdr.target_file != target.file {
+                continue;
+            }
+            let Some(src_sym) = graph.symbols.get(&fdr.from_symbol_id) else {
+                continue;
+            };
+            if !opts.include_tests && src_sym.is_test {
+                continue;
+            }
+            if visited.insert((src_sym.id.clone(), "caller")) {
+                impacts.push(ImpactItem {
+                    hop: 1,
+                    direction: "caller".to_string(),
+                    symbol: src_sym.qualified_name.clone(),
+                    file: src_sym.file.clone(),
+                    lang: src_sym.lang,
+                    span: src_sym.span,
+                    edge_kind: EdgeKind::DocRef,
+                    confidence: fdr.confidence,
+                    cross_lang: true,
+                    via_bridge: Some(format!("FileRef:{}", target.file)),
+                    is_test: src_sym.is_test,
+                });
+                queue.push_back((src_sym.id.clone(), 1, "caller"));
+            }
+        }
+    }
+
     while let Some((curr_id, dist, dir)) = queue.pop_front() {
         if opts.depth > 0 && dist >= opts.depth {
             continue;
+        }
+        // When traversing callees from a Markdown node, also surface file-level FileDocRefs
+        if dir == "callee"
+            && opts.cross_lang
+            && let Some(curr_sym) = graph.symbols.get(&curr_id)
+            && curr_sym.lang == Language::Markdown
+        {
+            for fdr in &graph.file_doc_refs {
+                if fdr.from_symbol_id != curr_id {
+                    continue;
+                }
+                let anchor_key = format!("FileRef:{}", fdr.target_file);
+                if visited.insert((anchor_key.clone(), "callee")) {
+                    impacts.push(ImpactItem {
+                        hop: dist + 1,
+                        direction: "callee".to_string(),
+                        symbol: fdr.target_file.clone(),
+                        file: fdr.target_file.clone(),
+                        lang: fdr.target_lang,
+                        span: Span {
+                            start_line: 1,
+                            end_line: 1,
+                        },
+                        edge_kind: EdgeKind::DocRef,
+                        confidence: fdr.confidence,
+                        cross_lang: true,
+                        via_bridge: Some(anchor_key),
+                        is_test: false,
+                    });
+                }
+            }
         }
         let edge_indices = if dir == "caller" {
             graph.incoming.get(&curr_id)
@@ -117,6 +238,9 @@ pub fn analyze_blast_radius(
             }
             let next_id = if dir == "caller" { &edge.from } else { &edge.to };
             let Some(next_sym) = graph.symbols.get(next_id) else { continue };
+            if !opts.include_docs && next_sym.lang == Language::Markdown {
+                continue;
+            }
             if !opts.include_tests && next_sym.is_test {
                 continue;
             }

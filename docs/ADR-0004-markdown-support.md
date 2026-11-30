@@ -1,7 +1,7 @@
 # ADR-0004: Deterministic Markdown Support (`blast-radius`, `dead`, `similar`)
 
 ## Status
-Proposed
+Accepted
 
 ## Context
 Polyglot repositories contain substantial operational and architectural knowledge in Markdown (`.md`, `.markdown`): `README.md` guides, ADRs, specs, contracts, runbooks, and agent/skill definitions (`AGENTS.md`, `CLAUDE.md`, `SKILL.md`). Today `kagami` indexes code, Svelte templates, `justfile` recipes, shell scripts, and JSON Schemas, leaving Markdown invisible to impact analysis, dead-artifact detection, and duplication detection.

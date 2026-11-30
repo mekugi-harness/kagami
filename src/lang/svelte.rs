@@ -163,6 +163,7 @@ pub fn extract(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtr
         &mut bridges,
     );
 
+    let md_imports = crate::lang::extract_ts_md_imports(&imports, src, 0, Some(&comp_id));
     Ok(FileExtract {
         file: rel_path.to_string(),
         lang: Language::Svelte,
@@ -189,6 +190,10 @@ pub fn extract(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtr
         symbol_mod_scopes: HashMap::new(),
         func_callback_params: HashMap::new(),
         ts_star_reexports: Vec::new(),
+        total_lines: src.lines().count().max(1),
+        doc_refs: Vec::new(),
+        doc_units: Vec::new(),
+        md_imports,
     })
 }
 
