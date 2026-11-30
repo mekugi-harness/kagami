@@ -433,7 +433,11 @@ fn scan_assignment_end(lines: &[&str], start_idx: usize, rhs_first_line: &str) -
             return idx;
         }
         if idx + 1 >= lines.len() {
-            return idx;
+            return if frames.is_empty() && paren_depth == 0 && brace_depth == 0 {
+                idx
+            } else {
+                start_idx
+            };
         }
         idx += 1;
     }
@@ -480,5 +484,37 @@ fn match_just_quote_open(bytes: &[u8], k: usize) -> Option<(JustQuote, bool, usi
         Some((JustQuote::Backtick, false, 1))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unterminated_export_interpolation_recovers_and_preserves_following_recipes() {
+        let src = "\
+export BROKEN := f\"{{ unclosed\"
+
+build:
+    cargo build
+";
+        let ext = extract("justfile", src, String::new()).unwrap();
+        let broken = ext.symbols.iter().find(|s| s.name == "BROKEN").unwrap();
+        assert_eq!(
+            broken.span,
+            Span {
+                start_line: 1,
+                end_line: 1
+            }
+        );
+        let build = ext.symbols.iter().find(|s| s.name == "build").unwrap();
+        assert_eq!(
+            build.span,
+            Span {
+                start_line: 3,
+                end_line: 4
+            }
+        );
     }
 }
