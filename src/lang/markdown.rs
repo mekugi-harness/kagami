@@ -943,29 +943,20 @@ fn extract_fenced_code_block(
                     sub.symbols.iter().map(|s| s.name.clone()).collect();
 
                 // Map imported local bindings to their module/package qualifiers so fenced
-                // `use` / `import` statements resolve deterministically at `Resolved` confidence.
+                // `use` / `import` statements (including function-local Rust `use` statements)
+                // resolve deterministically at `Resolved` confidence.
                 let mut rust_use_map: HashMap<String, (String, String)> = HashMap::new();
                 if fence_lang == Language::Rust {
-                    for u in &sub.rust_uses {
-                        if u.local_name == "*" || u.local_name == "self" || u.target_path.is_empty()
-                        {
+                    for (local_name, target_path, use_line) in extract_rust_fence_uses(body) {
+                        if local_name == "*" || local_name == "self" || target_path.is_empty() {
                             continue;
                         }
-                        if let Some((mod_path, orig_name)) = u.target_path.rsplit_once("::")
+                        if let Some((mod_path, orig_name)) = target_path.rsplit_once("::")
                             && !mod_path.is_empty()
                             && !orig_name.is_empty()
                             && orig_name != "*"
                             && orig_name != "self"
                         {
-                            let use_line = body
-                                .lines()
-                                .enumerate()
-                                .find(|(_, l)| {
-                                    l.contains("use ")
-                                        && (l.contains(orig_name) || l.contains(&u.local_name))
-                                })
-                                .map(|(idx, _)| idx + 1)
-                                .unwrap_or(1);
                             doc_refs.push(RawDocRef::FenceRef {
                                 from_symbol_id: owner_id.to_string(),
                                 lang: Language::Rust,
@@ -973,10 +964,8 @@ fn extract_fenced_code_block(
                                 qualifier: Some(mod_path.to_string()),
                                 line: use_line + line_offset,
                             });
-                            rust_use_map.insert(
-                                u.local_name.clone(),
-                                (mod_path.to_string(), orig_name.to_string()),
-                            );
+                            rust_use_map
+                                .insert(local_name, (mod_path.to_string(), orig_name.to_string()));
                         }
                     }
                 }
@@ -1134,4 +1123,117 @@ fn lower_top_level_bash_fence(
     };
     func.is_doc_fence = true;
     Some(func)
+}
+
+/// Extract all Rust `use` bindings from a fenced code block (both top-level and function-local)
+/// with exact 1-based line numbers relative to the fence body.
+fn extract_rust_fence_uses(src: &str) -> Vec<(String, String, usize)> {
+    let mut parser = tree_sitter::Parser::new();
+    if parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let Some(tree) = parser.parse(src, None) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    collect_rust_fence_use_decls(tree.root_node(), src, &mut out);
+    out
+}
+
+fn collect_rust_fence_use_decls(
+    node: tree_sitter::Node<'_>,
+    src: &str,
+    out: &mut Vec<(String, String, usize)>,
+) {
+    if node.kind() == "use_declaration" {
+        if let Some(arg) = node.child_by_field_name("argument") {
+            let line = node.start_position().row + 1;
+            expand_rust_fence_use_tree(arg, src, "", line, out);
+        }
+        return;
+    }
+    let mut cursor = node.walk();
+    for ch in node.children(&mut cursor) {
+        collect_rust_fence_use_decls(ch, src, out);
+    }
+}
+
+fn expand_rust_fence_use_tree(
+    node: tree_sitter::Node<'_>,
+    src: &str,
+    prefix: &str,
+    line: usize,
+    out: &mut Vec<(String, String, usize)>,
+) {
+    let text = node.utf8_text(src.as_bytes()).unwrap_or("").trim();
+    match node.kind() {
+        "identifier" | "crate" | "super" | "self" => {
+            let full = if prefix.is_empty() {
+                text.to_string()
+            } else if text == "self" {
+                prefix.to_string()
+            } else {
+                format!("{}::{}", prefix, text)
+            };
+            let local = full.rsplit("::").next().unwrap_or(&full).to_string();
+            out.push((local, full, line));
+        }
+        "scoped_identifier" => {
+            let full = if prefix.is_empty() {
+                text.to_string()
+            } else {
+                format!("{}::{}", prefix, text)
+            };
+            let local = full.rsplit("::").next().unwrap_or(&full).to_string();
+            out.push((local, full, line));
+        }
+        "use_as_clause" => {
+            if let (Some(path_n), Some(alias_n)) = (
+                node.child_by_field_name("path"),
+                node.child_by_field_name("alias"),
+            ) {
+                let path_txt = path_n.utf8_text(src.as_bytes()).unwrap_or("").trim();
+                let alias_txt = alias_n.utf8_text(src.as_bytes()).unwrap_or("").trim();
+                let full = if prefix.is_empty() {
+                    path_txt.to_string()
+                } else if path_txt == "self" {
+                    prefix.to_string()
+                } else {
+                    format!("{}::{}", prefix, path_txt)
+                };
+                if !alias_txt.is_empty() && alias_txt != "_" {
+                    out.push((alias_txt.to_string(), full, line));
+                }
+            }
+        }
+        "scoped_use_list" => {
+            let path_part = node
+                .child_by_field_name("path")
+                .and_then(|n| n.utf8_text(src.as_bytes()).ok())
+                .map(str::trim)
+                .unwrap_or("");
+            let next_prefix = if prefix.is_empty() {
+                path_part.to_string()
+            } else if path_part.is_empty() {
+                prefix.to_string()
+            } else {
+                format!("{}::{}", prefix, path_part)
+            };
+            if let Some(list) = node.child_by_field_name("list") {
+                expand_rust_fence_use_tree(list, src, &next_prefix, line, out);
+            }
+        }
+        "use_list" => {
+            let mut cursor = node.walk();
+            for ch in node.children(&mut cursor) {
+                if ch.is_named() {
+                    expand_rust_fence_use_tree(ch, src, prefix, ch.start_position().row + 1, out);
+                }
+            }
+        }
+        _ => {}
+    }
 }

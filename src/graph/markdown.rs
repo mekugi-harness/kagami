@@ -123,6 +123,7 @@ pub fn resolve_markdown_graph(
     by_file_name: &HashMap<(&str, &str), String>,
     by_lang_name: &HashMap<(Language, &str), Vec<String>>,
     by_lang_qname: &HashMap<(Language, &str), Vec<String>>,
+    rust_crate_src_dirs: &HashMap<String, String>,
     edges: &mut Vec<Edge>,
     seen: &mut FxHashSet<(String, String, EdgeKind)>,
 ) -> MarkdownResolutionResult {
@@ -239,6 +240,8 @@ pub fn resolve_markdown_graph(
         }
     };
 
+    let go_modules = discover_go_modules(root, extracts, &mut watched_paths, &mut seen_watched);
+
     // 1. Forward linking for every Markdown file
     for ext in extracts {
         if ext.lang != Language::Markdown {
@@ -316,7 +319,12 @@ pub fn resolve_markdown_graph(
                         .get(resolved_file.as_str())
                         .copied()
                         .unwrap_or(1);
-                    if start_l == 0 || start_l > max_lines || end_l > max_lines {
+                    if start_l == 0
+                        || end_l == 0
+                        || end_l < start_l
+                        || start_l > max_lines
+                        || end_l > max_lines
+                    {
                         push_unresolved(
                             from_symbol_id,
                             &ext.file,
@@ -416,7 +424,12 @@ pub fn resolve_markdown_graph(
                             .get(resolved.as_str())
                             .copied()
                             .unwrap_or(1);
-                        if start_l == 0 || start_l > max_lines || end_l > max_lines {
+                        if start_l == 0
+                            || end_l == 0
+                            || end_l < start_l
+                            || start_l > max_lines
+                            || end_l > max_lines
+                        {
                             push_unresolved(
                                 from_symbol_id,
                                 &ext.file,
@@ -863,7 +876,8 @@ pub fn resolve_markdown_graph(
                         .iter()
                         .filter_map(|id| symbols.get(id))
                         .filter(|s| {
-                            s.kind != SymbolKind::Method && rust_mod_path_matches_file(q, &s.file)
+                            s.kind != SymbolKind::Method
+                                && rust_mod_path_matches_file(q, &s.file, rust_crate_src_dirs)
                         })
                         .collect();
                     let preferred: Vec<&Symbol> = if cands.len() > 1 {
@@ -907,7 +921,7 @@ pub fn resolve_markdown_graph(
                     let cands: Vec<&Symbol> = ids
                         .iter()
                         .filter_map(|id| symbols.get(id))
-                        .filter(|s| go_import_matches_symbol(q, s))
+                        .filter(|s| go_import_matches_symbol(q, s, &go_modules))
                         .collect();
                     if let Some(target) = narrow_unique_candidate(
                         &cands,
@@ -977,30 +991,17 @@ pub fn resolve_markdown_graph(
             let Some(from_id) = from_id else {
                 continue;
             };
-            if imp.raw_path.contains('*')
-                || imp.raw_path.contains('?')
-                || imp.raw_path.contains('[')
-            {
-                let pat = resolve_lexical_path(&ext.file, &imp.raw_path);
-                if let Ok(glob) = GlobBuilder::new(&pat).literal_separator(true).build() {
-                    let matcher = glob.compile_matcher();
-                    let mut matched_docs: Vec<(&str, &str)> = doc_by_file
-                        .iter()
-                        .filter(|&(&doc_file, _)| matcher.is_match(doc_file))
-                        .map(|(&doc_file, &doc_id)| (doc_file, doc_id))
-                        .collect();
-                    matched_docs.sort_unstable_by_key(|&(doc_file, _)| doc_file);
-                    for (_, doc_id) in matched_docs {
-                        push_edge(
-                            from_id.clone(),
-                            doc_id.to_string(),
-                            EdgeKind::Imports,
-                            imp.confidence,
-                            &ext.file,
-                            imp.line,
-                            true,
-                        );
-                    }
+            if ext.lang == Language::Go {
+                for doc_id in match_go_embed_docs(&ext.file, &imp.raw_path, &doc_by_file) {
+                    push_edge(
+                        from_id.clone(),
+                        doc_id.to_string(),
+                        EdgeKind::Imports,
+                        imp.confidence,
+                        &ext.file,
+                        imp.line,
+                        true,
+                    );
                 }
                 continue;
             }
@@ -1027,6 +1028,165 @@ pub fn resolve_markdown_graph(
     }
 }
 
+/// Discover Go module root directories and their `module` paths from `go.mod` files.
+/// Returned sorted by longest `mod_dir` first so nested modules win over parent modules.
+fn discover_go_modules(
+    root: Option<&Path>,
+    extracts: &[FileExtract],
+    watched: &mut Vec<(String, bool)>,
+    seen_watched: &mut HashSet<String>,
+) -> Vec<(String, String)> {
+    let Some(repo_root) = root else {
+        return Vec::new();
+    };
+    let mut checked_dirs: HashSet<String> = HashSet::new();
+    let mut modules: Vec<(String, String)> = Vec::new();
+
+    for ext in extracts {
+        if ext.lang != Language::Go {
+            continue;
+        }
+        let mut dir = ext
+            .file
+            .rsplit_once('/')
+            .map(|(d, _)| d.to_string())
+            .unwrap_or_default();
+        loop {
+            if !checked_dirs.insert(dir.clone()) {
+                break;
+            }
+            let rel_mod = if dir.is_empty() {
+                "go.mod".to_string()
+            } else {
+                format!("{}/go.mod", dir)
+            };
+            let full = repo_root.join(&rel_mod);
+            let exists = full.is_file();
+            if seen_watched.insert(rel_mod.clone()) {
+                watched.push((rel_mod, exists));
+            }
+            if exists
+                && let Ok(content) = std::fs::read_to_string(&full)
+                && let Some(mod_path) = parse_go_mod_module_path(&content)
+            {
+                modules.push((dir.clone(), mod_path));
+            }
+            if dir.is_empty() {
+                break;
+            }
+            dir = dir
+                .rsplit_once('/')
+                .map(|(parent, _)| parent.to_string())
+                .unwrap_or_default();
+        }
+    }
+
+    modules.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    modules
+}
+
+fn parse_go_mod_module_path(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("module")
+            && rest.starts_with([' ', '\t'])
+        {
+            let without_comment = rest.split("//").next().unwrap_or(rest).trim();
+            let path = without_comment.trim_matches('"').trim_matches('`').trim();
+            if !path.is_empty() {
+                return Some(path.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Match a Go `//go:embed` pattern (literal file, directory, or Go `path.Match` glob)
+/// against indexed Markdown documents.
+fn match_go_embed_docs<'a>(
+    current_file: &str,
+    raw_pattern: &str,
+    doc_by_file: &HashMap<&str, &'a str>,
+) -> Vec<&'a str> {
+    let (include_hidden, pat_raw) = match raw_pattern.strip_prefix("all:") {
+        Some(rest) => (true, rest),
+        None => (false, raw_pattern),
+    };
+    let pat_norm = resolve_lexical_path(current_file, pat_raw);
+    if pat_norm.is_empty() {
+        return Vec::new();
+    }
+    let is_glob = pat_norm.contains('*') || pat_norm.contains('?') || pat_norm.contains('[');
+    let mut matched: Vec<(&str, &'a str)> = Vec::new();
+
+    if !is_glob {
+        if let Some(&doc_id) = doc_by_file.get(pat_norm.as_str()) {
+            matched.push((pat_norm.as_str(), doc_id));
+        }
+        let dir_prefix = format!("{}/", pat_norm);
+        for (&doc_file, &doc_id) in doc_by_file {
+            if let Some(tail) = doc_file.strip_prefix(&dir_prefix)
+                && (include_hidden
+                    || !tail
+                        .split('/')
+                        .any(|seg| seg.starts_with('.') || seg.starts_with('_')))
+            {
+                matched.push((doc_file, doc_id));
+            }
+        }
+    } else {
+        let go_glob = collapse_go_glob_stars(&pat_norm);
+        if let Ok(glob) = GlobBuilder::new(&go_glob).literal_separator(true).build() {
+            let matcher = glob.compile_matcher();
+            for (&doc_file, &doc_id) in doc_by_file {
+                if matcher.is_match(doc_file) {
+                    matched.push((doc_file, doc_id));
+                    continue;
+                }
+                // In Go, `//go:embed guides/*` also recursively embeds any matched subdirectory.
+                for (pos, b) in doc_file.bytes().enumerate() {
+                    if b == b'/' {
+                        let ancestor = &doc_file[..pos];
+                        let tail = &doc_file[pos + 1..];
+                        if matcher.is_match(ancestor)
+                            && (include_hidden
+                                || !tail
+                                    .split('/')
+                                    .any(|seg| seg.starts_with('.') || seg.starts_with('_')))
+                        {
+                            matched.push((doc_file, doc_id));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    matched.sort_unstable_by_key(|&(doc_file, _)| doc_file);
+    matched.dedup_by_key(|&mut (doc_file, _)| doc_file);
+    matched.into_iter().map(|(_, id)| id).collect()
+}
+
+/// Collapse consecutive `*` runs into a single `*` so Go's `path.Match` semantics hold
+/// (`**` matches a single path segment in Go, never zero or multiple directories).
+fn collapse_go_glob_stars(pat: &str) -> String {
+    let mut out = String::with_capacity(pat.len());
+    let mut prev_star = false;
+    for ch in pat.chars() {
+        if ch == '*' {
+            if !prev_star {
+                out.push('*');
+                prev_star = true;
+            }
+        } else {
+            out.push(ch);
+            prev_star = false;
+        }
+    }
+    out
+}
+
 fn rust_crate_dir_name(sym_file: &str) -> Option<String> {
     let (prefix, _) = sym_file.split_once("/src/")?;
     let dir = prefix.rsplit('/').next().unwrap_or(prefix);
@@ -1037,7 +1197,33 @@ fn rust_crate_dir_name(sym_file: &str) -> Option<String> {
     }
 }
 
-fn rust_mod_path_matches_file(q: &str, sym_file: &str) -> bool {
+fn rust_file_mod_segs<'a>(sym_file: &'a str, src_dir: Option<&str>) -> Option<Vec<&'a str>> {
+    let rel = if let Some(sd) = src_dir {
+        if sd.is_empty() {
+            sym_file
+        } else {
+            sym_file.strip_prefix(&format!("{}/", sd))?
+        }
+    } else if let Some((_, rest)) = sym_file.split_once("/src/") {
+        rest
+    } else if let Some(rest) = sym_file.strip_prefix("src/") {
+        rest
+    } else {
+        sym_file
+    };
+    let no_ext = rel.strip_suffix(".rs").unwrap_or(rel);
+    let mut segs: Vec<&str> = no_ext.split('/').filter(|s| !s.is_empty()).collect();
+    if matches!(segs.last().copied(), Some("mod" | "lib" | "main")) {
+        segs.pop();
+    }
+    Some(segs)
+}
+
+fn rust_mod_path_matches_file(
+    q: &str,
+    sym_file: &str,
+    rust_crate_src_dirs: &HashMap<String, String>,
+) -> bool {
     let raw_segs: Vec<&str> = q.split("::").filter(|s| !s.is_empty()).collect();
     if raw_segs.is_empty() {
         return false;
@@ -1055,19 +1241,23 @@ fn rust_mod_path_matches_file(q: &str, sym_file: &str) -> bool {
         return false;
     }
 
-    let after_src = if let Some((_, rest)) = sym_file.split_once("/src/") {
-        rest
-    } else if let Some(rest) = sym_file.strip_prefix("src/") {
-        rest
-    } else {
-        sym_file
-    };
-    let no_ext = after_src.strip_suffix(".rs").unwrap_or(after_src);
-    let mut file_segs: Vec<&str> = no_ext.split('/').filter(|s| !s.is_empty()).collect();
-    if matches!(file_segs.last().copied(), Some("mod" | "lib" | "main")) {
-        file_segs.pop();
+    if !had_crate_prefix && !rust_crate_src_dirs.is_empty() {
+        let Some(first) = q_segs.first() else {
+            return false;
+        };
+        let crate_ident = first.replace('-', "_");
+        let Some(src_dir) = rust_crate_src_dirs.get(&crate_ident) else {
+            return false;
+        };
+        let Some(file_segs) = rust_file_mod_segs(sym_file, Some(src_dir.as_str())) else {
+            return false;
+        };
+        return q_segs[1..] == file_segs[..];
     }
 
+    let Some(file_segs) = rust_file_mod_segs(sym_file, None) else {
+        return false;
+    };
     if file_segs.is_empty() {
         if had_crate_prefix && q_segs.is_empty() {
             return true;
@@ -1085,7 +1275,7 @@ fn rust_mod_path_matches_file(q: &str, sym_file: &str) -> bool {
     !had_crate_prefix && q_segs.len() == file_segs.len() + 1 && q_segs[1..] == file_segs
 }
 
-fn go_import_matches_symbol(q: &str, sym: &Symbol) -> bool {
+fn go_import_matches_symbol(q: &str, sym: &Symbol, go_modules: &[(String, String)]) -> bool {
     if sym.kind == SymbolKind::Method {
         return false;
     }
@@ -1093,11 +1283,31 @@ fn go_import_matches_symbol(q: &str, sym: &Symbol) -> bool {
         return sym.package_or_module == q;
     }
     let dir = sym.file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    // When go.mod is present for this file, require an exact module import path match so
+    // external examples (e.g. `example.com/vendor/tools`) never match local root packages.
+    for (mod_dir, mod_path) in go_modules {
+        if mod_dir.is_empty() {
+            let expected = if dir.is_empty() {
+                mod_path.clone()
+            } else {
+                format!("{}/{}", mod_path, dir)
+            };
+            return q == expected;
+        }
+        if dir == mod_dir {
+            return q == mod_path;
+        }
+        if let Some(sub) = dir.strip_prefix(&format!("{}/", mod_dir)) {
+            return q == format!("{}/{}", mod_path, sub);
+        }
+    }
+    if dir.is_empty() {
+        return false;
+    }
     let imp_tail = q.split('/').skip(1).collect::<Vec<_>>().join("/");
     dir == q
         || (!imp_tail.is_empty() && (dir == imp_tail || dir.ends_with(&format!("/{}", imp_tail))))
-        || (!dir.is_empty() && q.ends_with(&format!("/{}", dir)))
-        || (dir.is_empty() && q.split('/').count() <= 3)
+        || q.ends_with(&format!("/{}", dir))
 }
 
 fn resolve_fence_import_target(
@@ -1223,7 +1433,7 @@ fn parse_line_fragment(frag: &str) -> Option<(usize, usize)> {
     if let Some((a, b)) = rest.split_once("-L") {
         let start = a.parse::<usize>().ok()?;
         let end = b.parse::<usize>().ok()?;
-        Some((start, end.max(start)))
+        Some((start, end))
     } else {
         let line = rest.parse::<usize>().ok()?;
         Some((line, line))

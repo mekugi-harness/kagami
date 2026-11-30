@@ -252,18 +252,90 @@ pub(crate) fn extract_go_md_imports(src: &str, symbols: &[Symbol]) -> Vec<Markdo
     for (idx, line) in src.lines().enumerate() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("//go:embed") {
+            // Go requires whitespace immediately after //go:embed
+            if !rest.starts_with([' ', '\t']) {
+                continue;
+            }
             let line_num = idx + 1;
-            for tok in rest.split_whitespace() {
-                let raw_tok = tok.trim_matches('"').trim_matches('\x60');
-                let clean = raw_tok.strip_prefix("all:").unwrap_or(raw_tok);
-                if is_markdown_path(clean) {
+            for pat in parse_go_embed_patterns(rest) {
+                if !pat.is_empty() {
                     out.push(MarkdownImportRef {
                         from_symbol_id: find_enclosing_or_next_symbol(symbols, line_num),
-                        raw_path: clean.to_string(),
+                        raw_path: pat,
                         line: line_num,
                         confidence: Confidence::Exact,
                     });
                 }
+            }
+        }
+    }
+    out
+}
+
+/// Tokenize a `//go:embed` directive argument list, respecting Go double-quoted (`"..."`)
+/// and raw backtick-quoted (`` `...` ``) patterns that may contain spaces.
+fn parse_go_embed_patterns(rest: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = rest.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if ch == '"' {
+            chars.next();
+            let mut buf = String::new();
+            let mut closed = false;
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(esc) = chars.next() {
+                        match esc {
+                            'n' => buf.push('\n'),
+                            't' => buf.push('\t'),
+                            'r' => buf.push('\r'),
+                            '\\' => buf.push('\\'),
+                            '"' => buf.push('"'),
+                            other => {
+                                buf.push('\\');
+                                buf.push(other);
+                            }
+                        }
+                    }
+                } else if c == '"' {
+                    closed = true;
+                    break;
+                } else {
+                    buf.push(c);
+                }
+            }
+            if closed && !buf.is_empty() {
+                out.push(buf);
+            }
+        } else if ch == '`' {
+            chars.next();
+            let mut buf = String::new();
+            let mut closed = false;
+            for c in chars.by_ref() {
+                if c == '`' {
+                    closed = true;
+                    break;
+                }
+                buf.push(c);
+            }
+            if closed && !buf.is_empty() {
+                out.push(buf);
+            }
+        } else {
+            let mut buf = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() {
+                    break;
+                }
+                buf.push(c);
+                chars.next();
+            }
+            if !buf.is_empty() {
+                out.push(buf);
             }
         }
     }

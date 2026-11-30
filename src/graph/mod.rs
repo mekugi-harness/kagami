@@ -397,6 +397,10 @@ impl CodeGraph {
 
         let go_index = GoTypeIndex::build(&extracts, &symbols, &by_pkg_name);
         let t_go = t0.elapsed();
+        let rust_crate_src_dirs: HashMap<String, String> = crate_roots
+            .iter()
+            .map(|(k, v)| (k.clone(), v.src_dir.clone()))
+            .collect();
         let rust_index = RustTypeIndex::build(&extracts, &symbols, crate_roots);
         let t_rust = t0.elapsed();
         let ts_index = TsClassIndex::build(&extracts, &known_files, &symbols);
@@ -519,6 +523,7 @@ impl CodeGraph {
             &by_file_name,
             &by_lang_name,
             &by_lang_qname,
+            &rust_crate_src_dirs,
             &mut edges,
             &mut seen,
         );
