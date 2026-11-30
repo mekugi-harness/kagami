@@ -180,31 +180,38 @@ pub fn find_similar(funcs: &[IrFunc], opts: &SimilarOptions) -> Vec<SimilarPair>
         };
 
         if score >= opts.min_similarity {
+            let (left, right) = if (
+                a.func.file.as_str(),
+                a.func.span.start_line,
+                a.func.name.as_str(),
+            ) <= (
+                b.func.file.as_str(),
+                b.func.span.start_line,
+                b.func.name.as_str(),
+            ) {
+                (a, b)
+            } else {
+                (b, a)
+            };
             results.push(SimilarPair {
                 score,
                 match_kind,
-                symbol_a: a.func.name.clone(),
-                file_a: a.func.file.clone(),
-                lang_a: a.func.lang,
-                span_a: a.func.span,
-                symbol_b: b.func.name.clone(),
-                file_b: b.func.file.clone(),
-                lang_b: b.func.lang,
-                span_b: b.func.span,
-                ir_nodes_a: a.nodes,
-                ir_nodes_b: b.nodes,
+                symbol_a: left.func.name.clone(),
+                file_a: left.func.file.clone(),
+                lang_a: left.func.lang,
+                span_a: left.func.span,
+                symbol_b: right.func.name.clone(),
+                file_b: right.func.file.clone(),
+                lang_b: right.func.lang,
+                span_b: right.func.span,
+                ir_nodes_a: left.nodes,
+                ir_nodes_b: right.nodes,
                 reason,
             });
         }
     }
 
-    results.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| (b.ir_nodes_a + b.ir_nodes_b).cmp(&(a.ir_nodes_a + a.ir_nodes_b)))
-            .then_with(|| a.file_a.cmp(&b.file_a))
-    });
+    sort_similar_pairs(&mut results);
     if opts.limit > 0 && results.len() > opts.limit {
         results.truncate(opts.limit);
     }
@@ -230,13 +237,7 @@ pub fn find_similar_all(
         results.extend(find_similar_docs(doc_units, &unlimited));
     }
 
-    results.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| (b.ir_nodes_a + b.ir_nodes_b).cmp(&(a.ir_nodes_a + a.ir_nodes_b)))
-            .then_with(|| a.file_a.cmp(&b.file_a))
-    });
+    sort_similar_pairs(&mut results);
     if opts.limit > 0 && results.len() > opts.limit {
         results.truncate(opts.limit);
     }
@@ -405,21 +406,34 @@ pub fn find_similar_docs(doc_units: &[DocUnit], opts: &SimilarOptions) -> Vec<Si
                 };
                 matched_doc_file_pairs.insert(pair_key);
             }
+            let (left, right) = if (
+                a.unit.file.as_str(),
+                a.unit.span.start_line,
+                a.unit.name.as_str(),
+            ) <= (
+                b.unit.file.as_str(),
+                b.unit.span.start_line,
+                b.unit.name.as_str(),
+            ) {
+                (a, b)
+            } else {
+                (b, a)
+            };
             raw_matches.push((
                 is_doc_pair,
                 SimilarPair {
                     score,
                     match_kind,
-                    symbol_a: a.unit.name.clone(),
-                    file_a: a.unit.file.clone(),
+                    symbol_a: left.unit.name.clone(),
+                    file_a: left.unit.file.clone(),
                     lang_a: Language::Markdown,
-                    span_a: a.unit.span,
-                    symbol_b: b.unit.name.clone(),
-                    file_b: b.unit.file.clone(),
+                    span_a: left.unit.span,
+                    symbol_b: right.unit.name.clone(),
+                    file_b: right.unit.file.clone(),
                     lang_b: Language::Markdown,
-                    span_b: b.unit.span,
-                    ir_nodes_a: a.tokens,
-                    ir_nodes_b: b.tokens,
+                    span_b: right.unit.span,
+                    ir_nodes_a: left.tokens,
+                    ir_nodes_b: right.tokens,
                     reason,
                 },
             ));
@@ -442,17 +456,27 @@ pub fn find_similar_docs(doc_units: &[DocUnit], opts: &SimilarOptions) -> Vec<Si
         .map(|(_, p)| p)
         .collect();
 
+    sort_similar_pairs(&mut results);
+    if opts.limit > 0 && results.len() > opts.limit {
+        results.truncate(opts.limit);
+    }
+    results
+}
+
+fn sort_similar_pairs(results: &mut [SimilarPair]) {
     results.sort_by(|a, b| {
         b.score
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| (b.ir_nodes_a + b.ir_nodes_b).cmp(&(a.ir_nodes_a + a.ir_nodes_b)))
             .then_with(|| a.file_a.cmp(&b.file_a))
+            .then_with(|| a.span_a.start_line.cmp(&b.span_a.start_line))
+            .then_with(|| a.symbol_a.cmp(&b.symbol_a))
+            .then_with(|| a.file_b.cmp(&b.file_b))
+            .then_with(|| a.span_b.start_line.cmp(&b.span_b.start_line))
+            .then_with(|| a.symbol_b.cmp(&b.symbol_b))
+            .then_with(|| a.match_kind.cmp(&b.match_kind))
     });
-    if opts.limit > 0 && results.len() > opts.limit {
-        results.truncate(opts.limit);
-    }
-    results
 }
 
 fn hash_str_slice(tag: &str, items: &[String]) -> u64 {

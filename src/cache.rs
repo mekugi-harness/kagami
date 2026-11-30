@@ -88,6 +88,10 @@ pub struct GraphManifest {
     pub fingerprint: [u8; 32],
     pub files: Vec<ManifestEntry>,
     pub cargo_manifests: Vec<CargoManifestEntry>,
+    /// Non-indexed paths whose filesystem existence influenced Markdown graph resolution
+    /// (unindexed link targets and package-root marker candidates beside READMEs).
+    #[serde(default)]
+    pub watched_paths: Vec<(String, bool)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

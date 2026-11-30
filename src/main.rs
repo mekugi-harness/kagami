@@ -232,7 +232,10 @@ fn main() -> Result<()> {
                 Some(s) => s,
                 None if is_md => "<doc>".to_string(),
                 None => {
-                    eprintln!("Error: symbol argument is required for non-Markdown file '{}'", file_path);
+                    eprintln!(
+                        "Error: symbol argument is required for non-Markdown file '{}'",
+                        file_path
+                    );
                     std::process::exit(2);
                 }
             };
@@ -375,7 +378,8 @@ fn main() -> Result<()> {
             limit,
         } => {
             let files = discover_files(&root, &extra_ignores, path_filter.as_ref())?;
-            let graph = CodeGraph::build_with_config(&root, &files, !cli.no_cache, &cfg.markdown)?;
+            let graph =
+                CodeGraph::build_with_config(&root, &files, !cli.no_cache, &cfg.markdown)?;
             let langs = lang.map(|l| {
                 l.split(',')
                     .filter_map(Language::parse)

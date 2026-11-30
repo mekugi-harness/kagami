@@ -19,23 +19,39 @@ const ROOT_DOC_NAMES: &[&str] = &[
     "claude.md",
 ];
 
-/// Mark live Markdown document roots (is_entrypoint = true) according to ADR-0004 §3.B.
+/// Mark live Markdown document roots (is_entrypoint = true) according to ADR-0004 §3.B,
+/// returning any package-marker paths checked on disk so cache validation can track them.
 pub fn mark_markdown_roots(
     root: Option<&Path>,
     symbols: &mut HashMap<String, Symbol>,
     extra_roots: Option<&GlobSet>,
-) {
+) -> Vec<(String, bool)> {
+    let mut watched: Vec<(String, bool)> = Vec::new();
+    let mut seen_watched: HashSet<String> = HashSet::new();
     for sym in symbols.values_mut() {
         if sym.lang != Language::Markdown || sym.kind != SymbolKind::Document {
             continue;
         }
-        if is_markdown_root(&sym.file, root, extra_roots) {
+        if is_markdown_root(
+            &sym.file,
+            root,
+            extra_roots,
+            &mut watched,
+            &mut seen_watched,
+        ) {
             sym.is_entrypoint = true;
         }
     }
+    watched
 }
 
-fn is_markdown_root(rel_path: &str, root: Option<&Path>, extra_roots: Option<&GlobSet>) -> bool {
+fn is_markdown_root(
+    rel_path: &str,
+    root: Option<&Path>,
+    extra_roots: Option<&GlobSet>,
+    watched: &mut Vec<(String, bool)>,
+    seen_watched: &mut HashSet<String>,
+) -> bool {
     if let Some(gs) = extra_roots
         && gs.is_match(rel_path)
     {
@@ -64,11 +80,18 @@ fn is_markdown_root(rel_path: &str, root: Option<&Path>, extra_roots: Option<&Gl
         && let Some((dir, _)) = rel_path.rsplit_once('/')
         && let Some(repo_root) = root
     {
-        let abs_dir = repo_root.join(dir);
-        if abs_dir.join("Cargo.toml").exists()
-            || abs_dir.join("go.mod").exists()
-            || abs_dir.join("package.json").exists()
-        {
+        let mut found = false;
+        for marker in ["Cargo.toml", "go.mod", "package.json"] {
+            let rel_marker = format!("{}/{}", dir, marker);
+            let exists = repo_root.join(&rel_marker).exists();
+            if seen_watched.insert(rel_marker.clone()) {
+                watched.push((rel_marker, exists));
+            }
+            if exists {
+                found = true;
+            }
+        }
+        if found {
             return true;
         }
     }
@@ -78,6 +101,7 @@ fn is_markdown_root(rel_path: &str, root: Option<&Path>, extra_roots: Option<&Gl
 pub struct MarkdownResolutionResult {
     pub unresolved_doc_links: Vec<UnresolvedDocLink>,
     pub file_doc_refs: Vec<FileDocRef>,
+    pub watched_paths: Vec<(String, bool)>,
 }
 
 /// Resolve Markdown forward links (Tiers 1, 2, 3, 5) and Code -> Markdown reverse imports.
@@ -146,6 +170,8 @@ pub fn resolve_markdown_graph(
     let mut seen_unresolved: HashSet<(String, usize, String, String)> = HashSet::new();
     let mut file_doc_refs: Vec<FileDocRef> = Vec::new();
     let mut seen_file_refs: HashSet<(String, String)> = HashSet::new();
+    let mut watched_paths: Vec<(String, bool)> = Vec::new();
+    let mut seen_watched: HashSet<String> = HashSet::new();
 
     let mut push_edge = |from: String,
                          to: String,
@@ -309,7 +335,15 @@ pub fn resolve_markdown_graph(
                     push_file_ref(from_symbol_id, &resolved_file, *line, Confidence::Exact);
                 }
             } else {
-                let exists_on_disk = root.is_some_and(|r| r.join(&resolved_file).exists());
+                let exists_on_disk = if let Some(r) = root {
+                    let ex = r.join(&resolved_file).exists();
+                    if seen_watched.insert(resolved_file.clone()) {
+                        watched_paths.push((resolved_file.clone(), ex));
+                    }
+                    ex
+                } else {
+                    false
+                };
                 if !exists_on_disk {
                     push_unresolved(
                         from_symbol_id,
@@ -466,7 +500,15 @@ pub fn resolve_markdown_graph(
                 );
                 continue;
             }
-            let exists_on_disk = root.is_some_and(|r| r.join(&resolved).exists());
+            let exists_on_disk = if let Some(r) = root {
+                let ex = r.join(&resolved).exists();
+                if seen_watched.insert(resolved.clone()) {
+                    watched_paths.push((resolved.clone(), ex));
+                }
+                ex
+            } else {
+                false
+            };
             if !exists_on_disk {
                 push_unresolved(
                     from_symbol_id,
@@ -693,6 +735,28 @@ pub fn resolve_markdown_graph(
                 continue;
             };
             if let Some(q) = qualifier {
+                // For TS/JS fenced imports, qualifier may be a module path (e.g. "./engine" or "../api/client").
+                if matches!(*lang, Language::TypeScript | Language::JavaScript)
+                    && (q.starts_with('.') || q.starts_with('/') || q.contains('/'))
+                    && let Some(sym_id) = resolve_fence_import_target(
+                        &ext.file,
+                        q,
+                        target_name,
+                        known_files,
+                        by_file_name,
+                    )
+                {
+                    push_edge(
+                        from_symbol_id.clone(),
+                        sym_id,
+                        EdgeKind::DocRef,
+                        Confidence::Resolved,
+                        &ext.file,
+                        *line,
+                        true,
+                    );
+                    continue;
+                }
                 let sep = if *lang == Language::Rust { "::" } else { "." };
                 let qname = format!("{}{}{}", q, sep, target_name);
                 if let Some(ids) = by_lang_qname.get(&(*lang, qname.as_str())) {
@@ -784,7 +848,57 @@ pub fn resolve_markdown_graph(
     MarkdownResolutionResult {
         unresolved_doc_links,
         file_doc_refs,
+        watched_paths,
     }
+}
+
+fn resolve_fence_import_target(
+    current_file: &str,
+    import_spec: &str,
+    target_name: &str,
+    known_files: &HashSet<&str>,
+    by_file_name: &HashMap<(&str, &str), String>,
+) -> Option<String> {
+    let clean = import_spec
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(import_spec)
+        .trim_end_matches(".js")
+        .trim_end_matches(".ts");
+    let base_candidates = [
+        resolve_lexical_path(current_file, clean),
+        clean
+            .trim_start_matches("./")
+            .trim_start_matches('/')
+            .to_string(),
+    ];
+    let exts = ["", ".ts", ".tsx", ".js", ".jsx", "/index.ts", "/index.js"];
+    for base in &base_candidates {
+        for ext in exts {
+            let cand = format!("{}{}", base, ext);
+            if known_files.contains(cand.as_str())
+                && let Some(sym_id) = by_file_name.get(&(cand.as_str(), target_name))
+            {
+                return Some(sym_id.clone());
+            }
+        }
+    }
+    let leaf = clean.trim_start_matches("./").trim_start_matches("../");
+    let mut matched_id: Option<String> = None;
+    for ext in exts {
+        let suffix = format!("/{}{}", leaf, ext);
+        for &kf in known_files {
+            if (kf == format!("{}{}", leaf, ext) || kf.ends_with(&suffix))
+                && let Some(sym_id) = by_file_name.get(&(kf, target_name))
+            {
+                if matched_id.is_some() {
+                    return None;
+                }
+                matched_id = Some(sym_id.clone());
+            }
+        }
+    }
+    matched_id
 }
 
 fn narrow_unique_candidate<'a>(

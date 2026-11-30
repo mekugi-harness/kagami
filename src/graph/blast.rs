@@ -66,27 +66,59 @@ pub fn analyze_blast_radius(
         None
     };
 
-    let mut matches: Vec<&Symbol> = graph
+    // Resolve exact file path matches before considering suffix matches; report ambiguity if
+    // suffix-only queries match multiple distinct files.
+    let exact_file_syms: Vec<&Symbol> = graph
         .symbols
         .values()
+        .filter(|s| s.file == norm_file)
+        .collect();
+    let candidate_file_syms: Vec<&Symbol> = if !exact_file_syms.is_empty() {
+        exact_file_syms
+    } else {
+        let suffix = format!("/{}", norm_file);
+        let suffix_syms: Vec<&Symbol> = graph
+            .symbols
+            .values()
+            .filter(|s| s.file.ends_with(&suffix))
+            .collect();
+        let mut distinct_files: Vec<&str> = suffix_syms
+            .iter()
+            .map(|s| s.file.as_str())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        distinct_files.sort_unstable();
+        if distinct_files.len() > 1 {
+            bail!(
+                "ambiguous file path '{}'; matches multiple files: {}",
+                norm_file,
+                distinct_files.join(", ")
+            );
+        }
+        suffix_syms
+    };
+
+    let mut matches: Vec<&Symbol> = candidate_file_syms
+        .iter()
+        .copied()
         .filter(|s| {
-            (s.file == norm_file || s.file.ends_with(&format!("/{}", norm_file)))
-                && (s.name == effective_query
-                    || s.qualified_name == effective_query
-                    || s.name == stripped_hash
-                    || slug_query.as_deref().is_some_and(|sq| !sq.is_empty() && s.name == sq))
+            s.name == effective_query
+                || s.qualified_name == effective_query
+                || (is_md_query && s.name == stripped_hash)
+                || slug_query
+                    .as_deref()
+                    .is_some_and(|sq| !sq.is_empty() && s.name == sq)
         })
         .collect();
 
-    if matches.is_empty() {
-        // Fallback: allow suffix match like Type.Method vs Method
-        matches = graph
-            .symbols
-            .values()
+    if matches.is_empty() && !is_md_query {
+        // Fallback for code symbols: allow suffix match like Type.Method vs Method
+        matches = candidate_file_syms
+            .iter()
+            .copied()
             .filter(|s| {
-                (s.file == norm_file || s.file.ends_with(&format!("/{}", norm_file)))
-                    && (s.qualified_name.ends_with(effective_query)
-                        || s.name.contains(stripped_hash))
+                s.qualified_name.ends_with(effective_query) || s.name.contains(stripped_hash)
             })
             .collect();
     }
@@ -190,6 +222,35 @@ pub fn analyze_blast_radius(
         if opts.depth > 0 && dist >= opts.depth {
             continue;
         }
+        // Expand Markdown Document <-> Section containment during transitive traversal
+        // (same hop distance, preserving direction):
+        // - caller on Section also checks incoming edges on its parent Document
+        // - callee on Document also checks outgoing edges and file_doc_refs of its Sections
+        let mut expanded_ids: Vec<String> = vec![curr_id.clone()];
+        if let Some(curr_sym) = graph.symbols.get(&curr_id)
+            && curr_sym.lang == Language::Markdown
+        {
+            if dir == "caller" && curr_sym.kind == SymbolKind::Section {
+                for s in graph.symbols.values() {
+                    if s.file == curr_sym.file
+                        && s.kind == SymbolKind::Document
+                        && s.id != curr_id
+                    {
+                        expanded_ids.push(s.id.clone());
+                    }
+                }
+            } else if dir == "callee" && curr_sym.kind == SymbolKind::Document {
+                for s in graph.symbols.values() {
+                    if s.file == curr_sym.file
+                        && s.kind == SymbolKind::Section
+                        && s.id != curr_id
+                    {
+                        expanded_ids.push(s.id.clone());
+                    }
+                }
+            }
+        }
+
         // When traversing callees from a Markdown node, also surface file-level FileDocRefs
         if dir == "callee"
             && opts.cross_lang
@@ -197,7 +258,7 @@ pub fn analyze_blast_radius(
             && curr_sym.lang == Language::Markdown
         {
             for fdr in &graph.file_doc_refs {
-                if fdr.from_symbol_id != curr_id {
+                if !expanded_ids.iter().any(|eid| eid == &fdr.from_symbol_id) {
                     continue;
                 }
                 let anchor_key = format!("FileRef:{}", fdr.target_file);
@@ -221,14 +282,15 @@ pub fn analyze_blast_radius(
                 }
             }
         }
-        let edge_indices = if dir == "caller" {
-            graph.incoming.get(&curr_id)
-        } else {
-            graph.outgoing.get(&curr_id)
-        };
-        let Some(edge_indices) = edge_indices else { continue };
+        for eid in &expanded_ids {
+            let edge_indices = if dir == "caller" {
+                graph.incoming.get(eid)
+            } else {
+                graph.outgoing.get(eid)
+            };
+            let Some(edge_indices) = edge_indices else { continue };
 
-        for &eidx in edge_indices {
+            for &eidx in edge_indices {
             let edge = &graph.edges[eidx];
             if !opts.cross_lang && edge.cross_lang {
                 continue;
@@ -260,6 +322,7 @@ pub fn analyze_blast_radius(
                 });
                 queue.push_back((next_id.clone(), dist + 1, dir));
             }
+        }
         }
     }
 

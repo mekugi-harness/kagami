@@ -45,6 +45,7 @@ pub struct CodeGraph {
     pub interface_impls: Vec<InterfaceImpl>,
     pub unresolved_doc_links: Vec<UnresolvedDocLink>,
     pub file_doc_refs: Vec<FileDocRef>,
+    pub watched_paths: Vec<(String, bool)>,
 }
 
 impl CodeGraph {
@@ -281,6 +282,7 @@ impl CodeGraph {
                 fingerprint,
                 files: manifest_entries,
                 cargo_manifests: cargo_entries,
+                watched_paths: g.watched_paths.clone(),
             };
             // Only reached on graph cache miss/corrupt/stale; always persist fresh graph snapshot.
             if let Some(snap) = GraphSnapshot::from_graph_parts(
@@ -352,7 +354,7 @@ impl CodeGraph {
                 symbols.insert(sym.id.clone(), sym.clone());
             }
         }
-        markdown::mark_markdown_roots(root, &mut symbols, md_extra_roots);
+        let mut watched_paths = markdown::mark_markdown_roots(root, &mut symbols, md_extra_roots);
 
         for ext in &extracts {
             for sym in &ext.symbols {
@@ -520,6 +522,9 @@ impl CodeGraph {
             &mut edges,
             &mut seen,
         );
+        watched_paths.extend(md_res.watched_paths);
+        watched_paths.sort();
+        watched_paths.dedup();
 
         let (outgoing, incoming) = build_adjacency_lists(&symbols, &edges);
         if prof {
@@ -544,6 +549,7 @@ impl CodeGraph {
             interface_impls,
             unresolved_doc_links: md_res.unresolved_doc_links,
             file_doc_refs: md_res.file_doc_refs,
+            watched_paths,
         }
     }
 }
@@ -618,6 +624,7 @@ fn try_load_cached_graph(
         interface_impls: parts.interface_impls,
         unresolved_doc_links: parts.unresolved_doc_links,
         file_doc_refs: parts.file_doc_refs,
+        watched_paths: Vec::new(),
     })
 }
 
@@ -637,6 +644,11 @@ fn try_load_validated_snapshot(
     let expected_fp = compute_repo_fingerprint(&manifest.files, &manifest.cargo_manifests, md_fp);
     if manifest.fingerprint != expected_fp {
         return None;
+    }
+    for (rel_path, existed) in &manifest.watched_paths {
+        if root.join(rel_path).exists() != *existed {
+            return None;
+        }
     }
     for (df, entry) in files.iter().zip(manifest.files.iter()) {
         if df.rel_path != entry.rel_path || df.lang != entry.lang {

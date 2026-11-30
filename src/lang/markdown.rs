@@ -102,6 +102,7 @@ pub fn extract(
     let mut headings: Vec<HeadingEntry> = Vec::new();
     {
         let mut slug_counts: HashMap<String, usize> = HashMap::new();
+        let mut used_slugs: HashSet<String> = HashSet::new();
         let mut in_heading: Option<(u8, usize, String)> = None;
         for (event, range) in Parser::new_ext(src, options).into_offset_iter() {
             match event {
@@ -122,13 +123,20 @@ pub fn extract(
                         } else {
                             base_slug
                         };
-                        let count = slug_counts.entry(base_slug.clone()).or_insert(0);
-                        let slug = if *count == 0 {
+                        let slug = if !used_slugs.contains(&base_slug) {
+                            slug_counts.entry(base_slug.clone()).or_insert(1);
                             base_slug
                         } else {
-                            format!("{}-{}", base_slug, *count)
+                            let counter = slug_counts.entry(base_slug.clone()).or_insert(1);
+                            let mut cand = format!("{}-{}", base_slug, *counter);
+                            while used_slugs.contains(&cand) {
+                                *counter += 1;
+                                cand = format!("{}-{}", base_slug, *counter);
+                            }
+                            *counter += 1;
+                            cand
                         };
-                        *count += 1;
+                        used_slugs.insert(slug.clone());
                         let qualified_name = format!("{}#{}", rel_path, slug);
                         let symbol_id = make_symbol_id(rel_path, &qualified_name, start_line);
                         headings.push(HeadingEntry {
@@ -551,15 +559,46 @@ fn parse_local_link_target(raw: &str) -> Option<(String, Option<String>)> {
         return None;
     }
     let (before_hash, fragment) = match trimmed.split_once('#') {
-        Some((p, f)) => (p, Some(f.to_string())),
+        Some((p, f)) => (p, Some(percent_decode(f))),
         None => (trimmed, None),
     };
     let path_no_query = before_hash.split('?').next().unwrap_or(before_hash);
-    let decoded = path_no_query.replace("%20", " ");
+    let decoded = percent_decode(path_no_query);
     if decoded.is_empty() && fragment.is_none() {
         return None;
     }
     Some((decoded, fragment))
+}
+
+fn percent_decode(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn extract_yaml_frontmatter_refs(
@@ -901,23 +940,82 @@ fn extract_fenced_code_block(
                     b.line += line_offset;
                     bridges.push(b);
                 }
-                for (fi, mut f) in sub.ir_funcs.into_iter().enumerate() {
-                    f.symbol_id = owner_id.to_string();
-                    f.name = if fi == 0 {
-                        format!("{}#fence[{}]", owner_qname, fence_idx)
-                    } else {
-                        format!("{}#fence[{}]::{}", owner_qname, fence_idx, f.name)
-                    };
-                    f.file = rel_path.to_string();
-                    f.span.start_line += line_offset;
-                    f.span.end_line += line_offset;
-                    f.is_doc_fence = true;
-                    ir_funcs.push(f);
+                if !sub.ir_funcs.is_empty() {
+                    for (fi, mut f) in sub.ir_funcs.into_iter().enumerate() {
+                        f.symbol_id = owner_id.to_string();
+                        f.name = if fi == 0 {
+                            format!("{}#fence[{}]", owner_qname, fence_idx)
+                        } else {
+                            format!("{}#fence[{}]::{}", owner_qname, fence_idx, f.name)
+                        };
+                        f.file = rel_path.to_string();
+                        f.span.start_line += line_offset;
+                        f.span.end_line += line_offset;
+                        f.is_doc_fence = true;
+                        ir_funcs.push(f);
+                    }
+                } else if let Some(top_ir) = lower_statement_only_code_fence(
+                    rel_path,
+                    fence_lang,
+                    body,
+                    line_offset,
+                    owner_id,
+                    owner_qname,
+                    fence_idx,
+                ) {
+                    ir_funcs.push(top_ir);
                 }
             }
         }
         _ => {}
     }
+}
+
+/// Lower a statement-only fenced code block (Rust/Go/TS/JS without an explicit function wrapper)
+/// into a synthetic doc-embedded IrFunc while keeping it completely out of symbol tables.
+fn lower_statement_only_code_fence(
+    rel_path: &str,
+    lang: Language,
+    body: &str,
+    line_offset: usize,
+    owner_id: &str,
+    owner_qname: &str,
+    fence_idx: usize,
+) -> Option<IrFunc> {
+    let wrapped = match lang {
+        Language::Rust => format!("fn __kagami_fence__() {{\n{}\n}}\n", body),
+        Language::Go => format!("package main\nfunc __kagami_fence__() {{\n{}\n}}\n", body),
+        Language::TypeScript | Language::JavaScript => {
+            format!("function __kagami_fence__() {{\n{}\n}}\n", body)
+        }
+        _ => return None,
+    };
+    let sub = match lang {
+        Language::Rust => rust::extract(rel_path, &wrapped, String::new()).ok()?,
+        Language::Go => go::extract(rel_path, &wrapped, String::new()).ok()?,
+        Language::TypeScript => {
+            ts_js::extract(rel_path, &wrapped, String::new(), Language::TypeScript, 0).ok()?
+        }
+        Language::JavaScript => {
+            ts_js::extract(rel_path, &wrapped, String::new(), Language::JavaScript, 0).ok()?
+        }
+        _ => return None,
+    };
+    let mut func = sub.ir_funcs.into_iter().next()?;
+    if matches!(func.body, IrNode::Seq(ref v) if v.is_empty()) {
+        return None;
+    }
+    let body_lines = body.lines().count().max(1);
+    func.symbol_id = owner_id.to_string();
+    func.name = format!("{}#fence[{}]", owner_qname, fence_idx);
+    func.file = rel_path.to_string();
+    func.lang = lang;
+    func.span = Span {
+        start_line: line_offset + 1,
+        end_line: line_offset + body_lines,
+    };
+    func.is_doc_fence = true;
+    Some(func)
 }
 
 /// Lower a top-level bash fenced snippet (without explicit function wrapper) into a doc-embedded IrFunc

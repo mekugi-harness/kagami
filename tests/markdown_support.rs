@@ -926,3 +926,348 @@ Links to [CLI Note](docs/cli_note.md).
         callees
     );
 }
+
+#[test]
+fn test_pr21_review_regressions() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    // 1. Transitive doc containment + exact path preference + unknown anchor rejection
+    write_file(
+        root,
+        "src/setup.rs",
+        "pub fn init_setup() -> i32 {\n    1\n}\n",
+    );
+    write_file(
+        root,
+        "README.md",
+        "# Root\n\nSee [Guide](docs/guide.md) and [Café](docs/guide.md#caf%C3%A9).\n",
+    );
+    write_file(
+        root,
+        "docs/guide.md",
+        r#"# Guide
+
+## Setup
+
+Calls [init]( ../src/setup.rs#L1 ).
+
+## Setup
+
+Second setup.
+
+## Setup-1
+
+Explicit setup-1 heading must not collide with second Setup.
+
+## Café
+
+Unicode heading.
+
+## Install Linux
+
+Only linux section exists.
+"#,
+    );
+    write_file(root, "docs/index.md", "# Root Index\n");
+    write_file(root, "packages/app/docs/index.md", "# Package Index\n");
+
+    // 2. TS re-export module importing Markdown
+    write_file(root, "web/help_doc.md", "# Help Doc\n");
+    write_file(
+        root,
+        "web/help.ts",
+        "import help from './help_doc.md?raw';\nexport default help;\n",
+    );
+
+    // 3. TS fenced named import + statement-only TS fences for similar
+    write_file(
+        root,
+        "web/client.ts",
+        "export function buildClient(url: string) { return url; }\n",
+    );
+    write_file(
+        root,
+        "docs/example_a.md",
+        r#"# Example A
+
+```ts
+import { buildClient } from "../web/client";
+const endpoint = "https://api.example.com";
+const client = buildClient(endpoint);
+if (client) {
+    console.log(client);
+}
+```
+"#,
+    );
+    write_file(
+        root,
+        "docs/example_b.md",
+        r#"# Example B
+
+```ts
+import { buildClient } from "../web/client";
+const endpoint = "https://api.example.com";
+const client = buildClient(endpoint);
+if (client) {
+    console.log(client);
+}
+```
+"#,
+    );
+
+    let cfg = KagamiConfig::default();
+    let files = discover_files(root, &cfg.build_ignore_globset().unwrap(), None).unwrap();
+    let graph = CodeGraph::build_with_config(root, &files, false, &cfg.markdown).unwrap();
+
+    // Transitive callers at depth 2: init_setup <- docs/guide.md#setup <- README.md#root
+    let callers = analyze_blast_radius(
+        &graph,
+        "src/setup.rs",
+        "init_setup",
+        &BlastOptions {
+            depth: 2,
+            direction: Direction::Callers,
+            cross_lang: true,
+            include_env: false,
+            include_tests: true,
+            include_docs: true,
+        },
+    )
+    .unwrap();
+    let caller_syms: Vec<&str> = callers.impacts.iter().map(|i| i.symbol.as_str()).collect();
+    assert!(
+        caller_syms.contains(&"docs/guide.md#setup"),
+        "callers: {:?}",
+        caller_syms
+    );
+    assert!(
+        caller_syms.contains(&"README.md#root"),
+        "transitive README caller missing: {:?}",
+        caller_syms
+    );
+
+    // Transitive callees at depth 2: README.md -> docs/guide.md -> init_setup
+    let callees = analyze_blast_radius(
+        &graph,
+        "README.md",
+        "<doc>",
+        &BlastOptions {
+            depth: 2,
+            direction: Direction::Callees,
+            cross_lang: true,
+            include_env: false,
+            include_tests: true,
+            include_docs: true,
+        },
+    )
+    .unwrap();
+    let callee_syms: Vec<&str> = callees.impacts.iter().map(|i| i.symbol.as_str()).collect();
+    assert!(
+        callee_syms.contains(&"init_setup"),
+        "transitive callee init_setup missing: {:?}",
+        callee_syms
+    );
+
+    // Duplicate heading collision avoidance: Setup, Setup, Setup-1 must produce 3 distinct slugs
+    let guide_slugs: Vec<&str> = graph
+        .symbols
+        .values()
+        .filter(|s| s.file == "docs/guide.md" && s.kind == SymbolKind::Section)
+        .map(|s| s.name.as_str())
+        .collect();
+    let unique_slugs: HashSet<&str> = guide_slugs.iter().copied().collect();
+    assert_eq!(
+        guide_slugs.len(),
+        unique_slugs.len(),
+        "colliding slugs: {:?}",
+        guide_slugs
+    );
+    assert!(unique_slugs.contains("setup") && unique_slugs.contains("setup-1"));
+
+    // Percent-encoded #caf%C3%A9 must NOT be reported as broken_anchor
+    assert!(
+        !graph
+            .unresolved_doc_links
+            .iter()
+            .any(|l| l.target.contains("caf")),
+        "encoded #caf%C3%A9 should resolve: {:?}",
+        graph.unresolved_doc_links
+    );
+
+    // Exact path preference: docs/index.md must select docs/index.md, NOT packages/app/docs/index.md
+    let idx_report = analyze_blast_radius(
+        &graph,
+        "docs/index.md",
+        "<doc>",
+        &BlastOptions {
+            depth: 1,
+            direction: Direction::Both,
+            cross_lang: true,
+            include_env: false,
+            include_tests: true,
+            include_docs: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(idx_report.target.file, "docs/index.md");
+
+    // Unknown anchor #install must fail instead of substring-matching #install-linux
+    let missing_anchor = analyze_blast_radius(
+        &graph,
+        "docs/guide.md",
+        "#install",
+        &BlastOptions {
+            depth: 1,
+            direction: Direction::Both,
+            cross_lang: true,
+            include_env: false,
+            include_tests: true,
+            include_docs: true,
+        },
+    );
+    assert!(
+        missing_anchor.is_err(),
+        "unknown #install anchor must error"
+    );
+
+    // TS import-and-re-export module keeps web/help_doc.md linked
+    let help_callers = analyze_blast_radius(
+        &graph,
+        "web/help_doc.md",
+        "<doc>",
+        &BlastOptions {
+            depth: 1,
+            direction: Direction::Callers,
+            cross_lang: true,
+            include_env: false,
+            include_tests: true,
+            include_docs: true,
+        },
+    )
+    .unwrap();
+    assert!(
+        help_callers
+            .impacts
+            .iter()
+            .any(|i| i.file == "web/help.ts" && i.edge_kind == EdgeKind::Imports),
+        "expected web/help.ts Imports caller: {:?}",
+        help_callers.impacts
+    );
+
+    // TS fenced named import resolves to buildClient
+    let client_callers = analyze_blast_radius(
+        &graph,
+        "web/client.ts",
+        "buildClient",
+        &BlastOptions {
+            depth: 1,
+            direction: Direction::Callers,
+            cross_lang: true,
+            include_env: false,
+            include_tests: true,
+            include_docs: true,
+        },
+    )
+    .unwrap();
+    assert!(
+        client_callers
+            .impacts
+            .iter()
+            .any(|i| i.file == "docs/example_a.md"),
+        "expected docs/example_a.md fenced import caller: {:?}",
+        client_callers.impacts
+    );
+
+    // Statement-only TS fences match in similar
+    let all_funcs: Vec<_> = graph
+        .extracts
+        .iter()
+        .flat_map(|e| e.ir_funcs.iter().cloned())
+        .collect();
+    let all_docs: Vec<_> = graph
+        .extracts
+        .iter()
+        .flat_map(|e| e.doc_units.iter().cloned())
+        .collect();
+    let pairs = find_similar_all(
+        &all_funcs,
+        &all_docs,
+        &SimilarOptions {
+            min_similarity: 0.85,
+            min_nodes: 4,
+            cross_lang: false,
+            strict_literals: false,
+            limit: 20,
+            langs: None,
+            include_docs: true,
+        },
+    );
+    assert!(
+        pairs.iter().any(|p| p.match_kind == "exact-doc-ir"
+            && ((p.file_a == "docs/example_a.md" && p.file_b == "docs/example_b.md")
+                || (p.file_a == "docs/example_b.md" && p.file_b == "docs/example_a.md"))),
+        "expected statement-only TS fences to match: {:?}",
+        pairs
+    );
+}
+
+#[test]
+fn test_warm_cache_invalidation_on_unindexed_asset_and_package_marker() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    write_file(root, "README.md", "# Root\n\nSee [Diagram](diagram.svg).\n");
+    write_file(root, "packages/ui/README.md", "# UI Package\n");
+
+    let cfg = KagamiConfig::default();
+    let files = discover_files(root, &cfg.build_ignore_globset().unwrap(), None).unwrap();
+    let doc_opts = DeadOptions {
+        scope: DeadScope::Prod,
+        langs: Some(HashSet::from([Language::Markdown])),
+        allowlist: HashSet::new(),
+        include_clusters: true,
+        path_filter: None,
+        min_confidence: Confidence::Heuristic,
+        kinds: DeadKinds::Docs,
+    };
+
+    // Initial cold build: diagram.svg missing (broken_link), packages/ui/README.md orphaned
+    let g1 = CodeGraph::build_for_graph_with_config(root, &files, true, &cfg.markdown).unwrap();
+    let r1 = analyze_dead(&g1, &doc_opts);
+    assert!(
+        r1.symbols
+            .iter()
+            .any(|s| s.symbol == "diagram.svg" && s.reason == "broken_link")
+    );
+    assert!(
+        r1.symbols
+            .iter()
+            .any(|s| s.symbol == "packages/ui/README.md" && s.reason == "unreferenced")
+    );
+
+    // Create diagram.svg and packages/ui/package.json WITHOUT modifying any .md file!
+    write_file(root, "diagram.svg", "<svg/>");
+    write_file(root, "packages/ui/package.json", "{}");
+
+    // Warm cache MUST invalidate!
+    assert!(
+        CodeGraph::try_load_cached_snapshot_with_config(root, &files, &cfg.markdown).is_none(),
+        "snapshot cache must invalidate when unindexed asset or package marker is created"
+    );
+    let g2 = CodeGraph::build_for_graph_with_config(root, &files, true, &cfg.markdown).unwrap();
+    let r2 = analyze_dead(&g2, &doc_opts);
+    assert_eq!(
+        r2.total_dead, 0,
+        "expected 0 dead after asset and package.json created: {:?}",
+        r2.symbols
+    );
+
+    // Delete diagram.svg -> warm cache MUST invalidate again!
+    fs::remove_file(root.join("diagram.svg")).unwrap();
+    assert!(
+        CodeGraph::try_load_cached_snapshot_with_config(root, &files, &cfg.markdown).is_none(),
+        "snapshot cache must invalidate when watched asset is deleted"
+    );
+}
