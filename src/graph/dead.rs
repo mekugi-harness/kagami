@@ -525,7 +525,6 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
             continue;
         }
         let from_is_md = snap.symbols[from].lang == Language::Markdown;
-        let to_is_md = snap.symbols[to].lang == Language::Markdown;
         let skip_for_liveness = ce.kind == EdgeKind::EnvRef
             || ce.kind == EdgeKind::DocRef
             || (from_is_md && matches!(ce.kind, EdgeKind::WireRpc | EdgeKind::CliExec));
