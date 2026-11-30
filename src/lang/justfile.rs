@@ -127,18 +127,22 @@ pub fn extract(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtr
                         seen_first_recipe = true;
                         let is_default_recipe = pending_default || is_first_recipe;
                         let start_line = line_num;
+                        let mut last_body_line = start_line;
                         let mut body_lines = Vec::new();
                         let mut j = i + 1;
                         while j < lines.len() {
                             let bl = lines[j];
                             if bl.starts_with(' ') || bl.starts_with('\t') || bl.trim().is_empty() {
                                 body_lines.push(bl.trim_start().trim_start_matches('@'));
+                                if !bl.trim().is_empty() {
+                                    last_body_line = j + 1;
+                                }
                                 j += 1;
                             } else {
                                 break;
                             }
                         }
-                        let end_line = j.max(start_line);
+                        let end_line = last_body_line;
                         let id = make_symbol_id(rel_path, &name, start_line);
                         symbols.push(Symbol {
                             id: id.clone(),

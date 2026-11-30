@@ -48,9 +48,16 @@ pub fn node_text<'a>(node: Node<'a>, src: &'a str) -> &'a str {
 }
 
 pub fn node_span(node: Node<'_>, line_offset: usize) -> Span {
+    let start = node.start_position();
+    let end = node.end_position();
+    let end_row = if end.column == 0 && end.row > start.row {
+        end.row - 1
+    } else {
+        end.row
+    };
     Span {
-        start_line: node.start_position().row + 1 + line_offset,
-        end_line: node.end_position().row + 1 + line_offset,
+        start_line: start.row + 1 + line_offset,
+        end_line: end_row + 1 + line_offset,
     }
 }
 
@@ -133,6 +140,7 @@ pub fn strip_quotes(s: &str) -> String {
 }
 
 fn extract_json_schema(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtract> {
+    let total_lines = src.lines().count().max(1);
     let mut symbols = Vec::new();
     let mut bridges = Vec::new();
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(src) {
@@ -145,7 +153,10 @@ fn extract_json_schema(rel_path: &str, src: &str, blake3_hex: String) -> Result<
                 kind: SymbolKind::WireContract,
                 lang: Language::JsonSchema,
                 file: rel_path.to_string(),
-                span: Span { start_line: 1, end_line: 1 },
+                span: Span {
+                    start_line: 1,
+                    end_line: total_lines,
+                },
                 visibility: Visibility::Public,
                 is_test: false,
                 is_entrypoint: true,
@@ -190,7 +201,7 @@ fn extract_json_schema(rel_path: &str, src: &str, blake3_hex: String) -> Result<
         symbol_mod_scopes: std::collections::HashMap::new(),
         func_callback_params: std::collections::HashMap::new(),
         ts_star_reexports: Vec::new(),
-        total_lines: src.lines().count().max(1),
+        total_lines,
         doc_refs: Vec::new(),
         doc_units: Vec::new(),
         md_imports: Vec::new(),
