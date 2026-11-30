@@ -1472,10 +1472,11 @@ fn test_review_round2_wildcard_full_path_recursive_submodules_and_trailing_slash
     git(&parent, &["init", "-b", "main"]);
     write_file(&parent, ".gitignore", ".worktrees/\n");
     write_file(&parent, "src/main.rs", "fn main() {}\n");
-    // Parent file matched by `libs/*/src/lib.rs` ONLY when `*` spans `/`
+    // Isolated directory `packages/` with ONLY ONE submodule (`packages/dep`) plus a parent file
+    // matched by `packages/*/src/lib.rs` ONLY when `*` spans `/` (`packages/app/nested/src/lib.rs`).
     write_file(
         &parent,
-        "libs/app/packages/src/lib.rs",
+        "packages/app/nested/src/lib.rs",
         "pub fn parent_nested_pkg() -> i32 { 1 }\n",
     );
     // Parent regular file beside submodule `libs/pkg-dep/` for trailing-slash `libs/pkg-*/` test
@@ -1487,7 +1488,7 @@ fn test_review_round2_wildcard_full_path_recursive_submodules_and_trailing_slash
     git(&parent, &["add", "."]);
     git(&parent, &["commit", "-m", "init parent"]);
 
-    // Add submodule `libs/dep` and `libs/pkg-dep`
+    // Add submodule `packages/dep` and `libs/pkg-dep`
     let dep_src = dir.path().join("sub_dep_src");
     fs::create_dir_all(&dep_src).unwrap();
     git(&dep_src, &["init", "-b", "main"]);
@@ -1506,7 +1507,12 @@ fn test_review_round2_wildcard_full_path_recursive_submodules_and_trailing_slash
 
     git(
         &parent,
-        &["submodule", "add", dep_src.to_str().unwrap(), "libs/dep"],
+        &[
+            "submodule",
+            "add",
+            dep_src.to_str().unwrap(),
+            "packages/dep",
+        ],
     );
     git(
         &parent,
@@ -1533,20 +1539,26 @@ fn test_review_round2_wildcard_full_path_recursive_submodules_and_trailing_slash
 
     let bin = env!("CARGO_BIN_EXE_kagami");
 
-    // 1. `*` spanning `/` matches parent `libs/app/packages/src/lib.rs` AND submodule `libs/dep/src/lib.rs` -> multi-root conflict!
+    // 1. `*` spanning `/` matches parent `packages/app/nested/src/lib.rs` AND the sole submodule
+    //    `packages/dep/src/lib.rs` -> multi-root conflict naming BOTH parent and packages/dep!
     let span_sep = Command::new(bin)
         .current_dir(&parent)
-        .args(["--no-cache", "dead", "--path", "libs/*/src/lib.rs"])
+        .args(["--no-cache", "dead", "--path", "packages/*/src/lib.rs"])
         .output()
         .unwrap();
     assert!(
         !span_sep.status.success(),
-        "libs/*/src/lib.rs spanning parent + submodule must fail with multi-root error"
+        "packages/*/src/lib.rs spanning parent + single submodule must fail with multi-root error"
     );
+    let span_stderr = String::from_utf8_lossy(&span_sep.stderr);
+    let canon_parent = parent.canonicalize().unwrap();
+    let canon_pkg_dep = parent.join("packages/dep").canonicalize().unwrap();
     assert!(
-        String::from_utf8_lossy(&span_sep.stderr).contains("multiple git roots"),
-        "expected multi-root conflict stderr, got: {}",
-        String::from_utf8_lossy(&span_sep.stderr)
+        span_stderr.contains("multiple git roots")
+            && span_stderr.contains(&canon_parent.display().to_string())
+            && span_stderr.contains(&canon_pkg_dep.display().to_string()),
+        "expected multi-root conflict naming parent and packages/dep, got: {}",
+        span_stderr
     );
 
     // 2. Trailing slash `libs/pkg-*/` must NOT count regular file `libs/pkg-config.rs` as a base conflict -> selects `libs/pkg-dep`!
@@ -1663,5 +1675,247 @@ fn test_review_round2_wildcard_full_path_recursive_submodules_and_trailing_slash
                 && s["file"].as_str() == Some("src/solo.rs")),
         "expected solo_dead_fn from .worktrees_solo/**: {}",
         rec_solo_json
+    );
+}
+
+#[test]
+fn test_review_round3_dir_scope_zero_dir_globstar_unmatched_bracket_and_build_wt() {
+    let dir = TempDir::new().unwrap();
+    let parent = dir.path().join("repo");
+    fs::create_dir_all(&parent).unwrap();
+    git(&parent, &["init", "-b", "main"]);
+    write_file(&parent, ".gitignore", ".worktrees/\n");
+    write_file(&parent, "src/main.rs", "fn main() {}\n");
+    git(&parent, &["add", "."]);
+    git(&parent, &["commit", "-m", "init"]);
+
+    // Submodule at `vendor/sdk` for zero-dir & nonzero-dir `**` split test
+    let sdk_src = dir.path().join("sdk_src");
+    fs::create_dir_all(&sdk_src).unwrap();
+    git(&sdk_src, &["init", "-b", "main"]);
+    write_file(
+        &sdk_src,
+        "src/lib.rs",
+        "pub fn sdk_root_dead() -> i32 { 1 }\n",
+    );
+    write_file(
+        &sdk_src,
+        "nested/sdk/src/deep.rs",
+        "pub fn sdk_deep_dead() -> i32 { 2 }\n",
+    );
+    git(&sdk_src, &["add", "."]);
+    git(&sdk_src, &["commit", "-m", "init sdk"]);
+    git(
+        &parent,
+        &["submodule", "add", sdk_src.to_str().unwrap(), "vendor/sdk"],
+    );
+    git(&parent, &["commit", "-m", "add sdk"]);
+
+    // Single worktree `.worktrees/pr-1`
+    git(
+        &parent,
+        &["worktree", "add", "-b", "pr-1", ".worktrees/pr-1"],
+    );
+    let wt1 = parent.join(".worktrees/pr-1");
+    write_file(&wt1, "src/lib.rs", "pub fn wt_src_dead() -> i32 { 10 }\n");
+    write_file(
+        &wt1,
+        "other/other.rs",
+        "pub fn wt_other_dead() -> i32 { 11 }\n",
+    );
+    write_file(
+        &wt1,
+        "src/routes/[id]/+page.ts",
+        "function wildBracketDeadFn() { return 1; }\n",
+    );
+    write_file(
+        &wt1,
+        "src/routes/i/+page.ts",
+        "function wildDecoyDeadFn() { return 2; }\n",
+    );
+
+    // Worktree literally named `build` under `.worktrees/build`
+    git(
+        &parent,
+        &["worktree", "add", "-b", "build-branch", ".worktrees/build"],
+    );
+    let wt_build = parent.join(".worktrees/build");
+    write_file(
+        &wt_build,
+        "src/lib.rs",
+        "pub fn wt_build_dead() -> i32 { 20 }\n",
+    );
+
+    let bin = env!("CARGO_BIN_EXE_kagami");
+
+    // 1. Bare directory checkout glob `.worktrees/pr-*/src` scopes to `src/**` inside `pr-1`
+    //    and excludes `other/other.rs`.
+    let dir_scope = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "dead",
+            "--path",
+            ".worktrees/pr-*/src",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dir_scope.status.success(),
+        "bare directory checkout glob failed: {}",
+        String::from_utf8_lossy(&dir_scope.stderr)
+    );
+    let dir_json: serde_json::Value = serde_json::from_slice(&dir_scope.stdout).unwrap();
+    let dir_syms = dir_json["symbols"].as_array().unwrap();
+    assert!(
+        dir_syms
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("wt_src_dead")),
+        "expected wt_src_dead under .worktrees/pr-*/src: {}",
+        dir_json
+    );
+    assert!(
+        !dir_syms
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("wt_other_dead")),
+        "other/other.rs must be excluded by .worktrees/pr-*/src: {}",
+        dir_json
+    );
+
+    // 2. Recursive `vendor/**/sdk/src/*.rs` preserves BOTH zero-dir (`src/lib.rs`) and
+    //    nonzero-dir (`nested/sdk/src/deep.rs`) matches inside `vendor/sdk`.
+    let rec_sdk = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "dead",
+            "--path",
+            "vendor/**/sdk/src/*.rs",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rec_sdk.status.success(),
+        "vendor/**/sdk/src/*.rs failed: {}",
+        String::from_utf8_lossy(&rec_sdk.stderr)
+    );
+    let rec_sdk_json: serde_json::Value = serde_json::from_slice(&rec_sdk.stdout).unwrap();
+    let sdk_syms = rec_sdk_json["symbols"].as_array().unwrap();
+    assert!(
+        sdk_syms
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("sdk_root_dead")
+                && s["file"].as_str() == Some("src/lib.rs")),
+        "zero-dir ** match src/lib.rs must not be dropped: {}",
+        rec_sdk_json
+    );
+    assert!(
+        sdk_syms
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("sdk_deep_dead")
+                && s["file"].as_str() == Some("nested/sdk/src/deep.rs")),
+        "nonzero-dir ** match nested/sdk/src/deep.rs must be retained: {}",
+        rec_sdk_json
+    );
+
+    // 3. Matching filter + unmatched filter for the same worktree must NOT trigger multi-root conflict.
+    let mixed_match = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "dead",
+            "--path",
+            ".worktrees/pr-*/src/*.rs",
+            "--path",
+            ".worktrees/pr-*/src/*.go",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        mixed_match.status.success(),
+        "matching + empty filter for same worktree must not fail: {}",
+        String::from_utf8_lossy(&mixed_match.stderr)
+    );
+    let mixed_json: serde_json::Value = serde_json::from_slice(&mixed_match.stdout).unwrap();
+    assert!(
+        mixed_json["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("wt_src_dead")),
+        "expected wt_src_dead when second filter matches 0 files: {}",
+        mixed_json
+    );
+
+    // 4. Wildcard checkout name + literal bracket route `.worktrees/pr-*/src/routes/[id]/+page.ts`
+    //    matches `[id]` literally and excludes decoy `i`.
+    let wild_bracket = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "dead",
+            "--path",
+            ".worktrees/pr-*/src/routes/[id]/+page.ts",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        wild_bracket.status.success(),
+        "wildcard + literal [id] bracket route failed: {}",
+        String::from_utf8_lossy(&wild_bracket.stderr)
+    );
+    let wb_json: serde_json::Value = serde_json::from_slice(&wild_bracket.stdout).unwrap();
+    let wb_syms = wb_json["symbols"].as_array().unwrap();
+    assert!(
+        wb_syms
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("wildBracketDeadFn")),
+        "expected wildBracketDeadFn from literal [id] route: {}",
+        wb_json
+    );
+    assert!(
+        !wb_syms
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("wildDecoyDeadFn")),
+        "decoy route i must not match literal [id]: {}",
+        wb_json
+    );
+
+    // 5. Worktree named `build` matched via `.worktrees/bu*/src/lib.rs` must NOT be pruned.
+    let build_wt = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "dead",
+            "--path",
+            ".worktrees/bu*/src/lib.rs",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build_wt.status.success(),
+        ".worktrees/bu*/src/lib.rs failed: {}",
+        String::from_utf8_lossy(&build_wt.stderr)
+    );
+    let build_json: serde_json::Value = serde_json::from_slice(&build_wt.stdout).unwrap();
+    assert!(
+        build_json["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("wt_build_dead")
+                && s["file"].as_str() == Some("src/lib.rs")),
+        "expected wt_build_dead from .worktrees/build worktree: {}",
+        build_json
     );
 }
