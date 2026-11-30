@@ -123,7 +123,7 @@ pub fn resolve_markdown_graph(
     by_file_name: &HashMap<(&str, &str), String>,
     by_lang_name: &HashMap<(Language, &str), Vec<String>>,
     by_lang_qname: &HashMap<(Language, &str), Vec<String>>,
-    rust_crate_src_dirs: &HashMap<String, String>,
+    rust_crate_src_dirs: &HashMap<String, (String, String)>,
     edges: &mut Vec<Edge>,
     seen: &mut FxHashSet<(String, String, EdgeKind)>,
 ) -> MarkdownResolutionResult {
@@ -992,7 +992,14 @@ pub fn resolve_markdown_graph(
                 continue;
             };
             if ext.lang == Language::Go {
-                for doc_id in match_go_embed_docs(&ext.file, &imp.raw_path, &doc_by_file) {
+                for doc_id in match_go_embed_docs(
+                    root,
+                    &ext.file,
+                    &imp.raw_path,
+                    &doc_by_file,
+                    &mut watched_paths,
+                    &mut seen_watched,
+                ) {
                     push_edge(
                         from_id.clone(),
                         doc_id.to_string(),
@@ -1101,17 +1108,61 @@ fn parse_go_mod_module_path(content: &str) -> Option<String> {
     None
 }
 
+/// Check whether `doc_file` crosses a nested Go module boundary (`go.mod` in an intermediate
+/// subdirectory strictly below the embedding Go file's directory). Go's `//go:embed` skips
+/// subdirectories containing their own `go.mod`.
+fn crosses_nested_go_module(
+    root: Option<&Path>,
+    embed_dir: &str,
+    doc_file: &str,
+    watched: &mut Vec<(String, bool)>,
+    seen_watched: &mut HashSet<String>,
+) -> bool {
+    let Some(repo_root) = root else {
+        return false;
+    };
+    let rel = if embed_dir.is_empty() {
+        doc_file
+    } else if let Some(rest) = doc_file.strip_prefix(&format!("{}/", embed_dir)) {
+        rest
+    } else {
+        return false;
+    };
+    let mut acc = embed_dir.to_string();
+    let segs: Vec<&str> = rel.split('/').collect();
+    // Only check intermediate directories strictly below `embed_dir` (exclude the filename itself).
+    for seg in segs.iter().take(segs.len().saturating_sub(1)) {
+        if !acc.is_empty() {
+            acc.push('/');
+        }
+        acc.push_str(seg);
+        let rel_mod = format!("{}/go.mod", acc);
+        let exists = repo_root.join(&rel_mod).is_file();
+        if seen_watched.insert(rel_mod.clone()) {
+            watched.push((rel_mod, exists));
+        }
+        if exists {
+            return true;
+        }
+    }
+    false
+}
+
 /// Match a Go `//go:embed` pattern (literal file, directory, or Go `path.Match` glob)
-/// against indexed Markdown documents.
+/// against indexed Markdown documents, respecting Go's nested-module exclusion rule.
 fn match_go_embed_docs<'a>(
+    root: Option<&Path>,
     current_file: &str,
     raw_pattern: &str,
     doc_by_file: &HashMap<&str, &'a str>,
+    watched: &mut Vec<(String, bool)>,
+    seen_watched: &mut HashSet<String>,
 ) -> Vec<&'a str> {
     let (include_hidden, pat_raw) = match raw_pattern.strip_prefix("all:") {
         Some(rest) => (true, rest),
         None => (false, raw_pattern),
     };
+    let embed_dir = current_file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
     let pat_norm = resolve_lexical_path(current_file, pat_raw);
     if pat_norm.is_empty() {
         return Vec::new();
@@ -1120,7 +1171,9 @@ fn match_go_embed_docs<'a>(
     let mut matched: Vec<(&str, &'a str)> = Vec::new();
 
     if !is_glob {
-        if let Some(&doc_id) = doc_by_file.get(pat_norm.as_str()) {
+        if let Some(&doc_id) = doc_by_file.get(pat_norm.as_str())
+            && !crosses_nested_go_module(root, embed_dir, &pat_norm, watched, seen_watched)
+        {
             matched.push((pat_norm.as_str(), doc_id));
         }
         let dir_prefix = format!("{}/", pat_norm);
@@ -1130,6 +1183,7 @@ fn match_go_embed_docs<'a>(
                     || !tail
                         .split('/')
                         .any(|seg| seg.starts_with('.') || seg.starts_with('_')))
+                && !crosses_nested_go_module(root, embed_dir, doc_file, watched, seen_watched)
             {
                 matched.push((doc_file, doc_id));
             }
@@ -1140,7 +1194,9 @@ fn match_go_embed_docs<'a>(
             let matcher = glob.compile_matcher();
             for (&doc_file, &doc_id) in doc_by_file {
                 if matcher.is_match(doc_file) {
-                    matched.push((doc_file, doc_id));
+                    if !crosses_nested_go_module(root, embed_dir, doc_file, watched, seen_watched) {
+                        matched.push((doc_file, doc_id));
+                    }
                     continue;
                 }
                 // In Go, `//go:embed guides/*` also recursively embeds any matched subdirectory.
@@ -1154,7 +1210,15 @@ fn match_go_embed_docs<'a>(
                                     .split('/')
                                     .any(|seg| seg.starts_with('.') || seg.starts_with('_')))
                         {
-                            matched.push((doc_file, doc_id));
+                            if !crosses_nested_go_module(
+                                root,
+                                embed_dir,
+                                doc_file,
+                                watched,
+                                seen_watched,
+                            ) {
+                                matched.push((doc_file, doc_id));
+                            }
                             break;
                         }
                     }
@@ -1219,10 +1283,17 @@ fn rust_file_mod_segs<'a>(sym_file: &'a str, src_dir: Option<&str>) -> Option<Ve
     Some(segs)
 }
 
+fn is_rust_binary_file(sym_file: &str) -> bool {
+    sym_file == "main.rs"
+        || sym_file.ends_with("/main.rs")
+        || sym_file.starts_with("src/bin/")
+        || sym_file.contains("/src/bin/")
+}
+
 fn rust_mod_path_matches_file(
     q: &str,
     sym_file: &str,
-    rust_crate_src_dirs: &HashMap<String, String>,
+    rust_crate_src_dirs: &HashMap<String, (String, String)>,
 ) -> bool {
     let raw_segs: Vec<&str> = q.split("::").filter(|s| !s.is_empty()).collect();
     if raw_segs.is_empty() {
@@ -1246,13 +1317,24 @@ fn rust_mod_path_matches_file(
             return false;
         };
         let crate_ident = first.replace('-', "_");
-        let Some(src_dir) = rust_crate_src_dirs.get(&crate_ident) else {
+        if let Some((src_dir, lib_file)) = rust_crate_src_dirs.get(&crate_ident) {
+            if is_rust_binary_file(sym_file) {
+                return false;
+            }
+            if q_segs.len() == 1 {
+                return !lib_file.is_empty() && sym_file == lib_file;
+            }
+            let Some(file_segs) = rust_file_mod_segs(sym_file, Some(src_dir.as_str())) else {
+                return false;
+            };
+            return q_segs[1..] == file_segs[..];
+        }
+        // Not a known Cargo crate name: allow exact module-relative match (e.g. `use api::run_api;`
+        // matching `src/api.rs`), while rejecting unknown-crate paths like `other_crate::api::run_api`.
+        let Some(file_segs) = rust_file_mod_segs(sym_file, None) else {
             return false;
         };
-        let Some(file_segs) = rust_file_mod_segs(sym_file, Some(src_dir.as_str())) else {
-            return false;
-        };
-        return q_segs[1..] == file_segs[..];
+        return !file_segs.is_empty() && q_segs == file_segs;
     }
 
     let Some(file_segs) = rust_file_mod_segs(sym_file, None) else {
@@ -1263,8 +1345,9 @@ fn rust_mod_path_matches_file(
             return true;
         }
         if !had_crate_prefix && q_segs.len() == 1 {
-            return rust_crate_dir_name(sym_file)
-                .is_some_and(|cd| cd == q_segs[0].replace('-', "_"));
+            return !is_rust_binary_file(sym_file)
+                && rust_crate_dir_name(sym_file)
+                    .is_some_and(|cd| cd == q_segs[0].replace('-', "_"));
         }
         return false;
     }
@@ -1272,7 +1355,10 @@ fn rust_mod_path_matches_file(
     if q_segs == file_segs {
         return true;
     }
-    !had_crate_prefix && q_segs.len() == file_segs.len() + 1 && q_segs[1..] == file_segs
+    !had_crate_prefix
+        && !is_rust_binary_file(sym_file)
+        && q_segs.len() == file_segs.len() + 1
+        && q_segs[1..] == file_segs
 }
 
 fn go_import_matches_symbol(q: &str, sym: &Symbol, go_modules: &[(String, String)]) -> bool {

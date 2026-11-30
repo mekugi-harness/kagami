@@ -1989,6 +1989,11 @@ pub fn main() {
 }
 "#,
     );
+    write_file(
+        root,
+        "src/main.rs",
+        "pub fn root_entry() -> &'static str {\n    \"binary\"\n}\n\nfn main() {\n    let _ = root_entry();\n}\n",
+    );
     write_file(root, "src/api.rs", "pub fn run_api() -> i32 {\n    42\n}\n");
     write_file(
         root,
@@ -2001,7 +2006,7 @@ pub fn main() {
         "# Unlinked Guide 1\n\nMust NOT match Rust include_str!(\"guide[1].md\").\n",
     );
 
-    // 2. Go module with root package + rich //go:embed patterns
+    // 2. Go module with root package + rich //go:embed patterns + nested go.mod boundary
     write_file(root, "go.mod", "module example.com/myrepo\n\ngo 1.22\n");
     write_file(
         root,
@@ -2025,6 +2030,16 @@ func main() {
     );
     write_file(root, "all_docs/top.md", "# Top\n");
     write_file(root, "all_docs/sub/nested.md", "# Nested\n");
+    write_file(
+        root,
+        "all_docs/submod/go.mod",
+        "module example.com/submod\n\ngo 1.22\n",
+    );
+    write_file(
+        root,
+        "all_docs/submod/module_doc.md",
+        "# Submodule Doc\n\nInside a nested Go module; parent //go:embed must skip it.\n",
+    );
     write_file(root, "chapters/chapter1.md", "# Chapter 1\n");
     write_file(root, "release notes/v1.md", "# Release v1\n");
     write_file(root, "notes/v1.md", "# Unrelated Notes\n");
@@ -2050,7 +2065,15 @@ Bad [reversed anchor](src/api.rs#L2-L0).
 use other_crate::api::run_api;
 ```
 
+## Module Relative Rust Import
+
+```rust
+use api::run_api;
+```
+
 ## Root Rust Crate Item
+
+Also mentions `src/main.rs` so section scoping would prefer `main.rs` if binary wasn't excluded.
 
 ```rust
 use my_crate::root_entry;
@@ -2106,7 +2129,7 @@ func demo() {
         include_docs: true,
     };
 
-    // Wrong crate must NOT link; function-local alias MUST link at Resolved
+    // Wrong crate must NOT link; module-relative and function-local alias MUST link at Resolved
     let blast_api = analyze_blast_radius(&graph, "src/api.rs", "run_api", &caller_opts).unwrap();
     assert!(
         !blast_api
@@ -2116,6 +2139,12 @@ func demo() {
         "other_crate::api::run_api must not match local src/api.rs: {:?}",
         blast_api.impacts
     );
+    let mod_rel = blast_api
+        .impacts
+        .iter()
+        .find(|i| i.symbol == "README.md#module-relative-rust-import")
+        .expect("module-relative `use api::run_api;` must resolve to src/api.rs::run_api");
+    assert_eq!(mod_rel.confidence, Confidence::Resolved);
     let fn_local = blast_api
         .impacts
         .iter()
@@ -2123,7 +2152,7 @@ func demo() {
         .expect("function-local aliased Rust `use` must resolve to src/api.rs::run_api");
     assert_eq!(fn_local.confidence, Confidence::Resolved);
 
-    // Root src/lib.rs export via crate name MUST link at Resolved
+    // Root src/lib.rs export via crate name MUST link to lib.rs, NEVER to binary src/main.rs
     let blast_root =
         analyze_blast_radius(&graph, "src/lib.rs", "root_entry", &caller_opts).unwrap();
     let root_crate_impact = blast_root
@@ -2132,6 +2161,16 @@ func demo() {
         .find(|i| i.symbol == "README.md#root-rust-crate-item")
         .expect("use my_crate::root_entry must resolve to root src/lib.rs::root_entry");
     assert_eq!(root_crate_impact.confidence, Confidence::Resolved);
+    let blast_main_root =
+        analyze_blast_radius(&graph, "src/main.rs", "root_entry", &caller_opts).unwrap();
+    assert!(
+        !blast_main_root
+            .impacts
+            .iter()
+            .any(|i| i.symbol == "README.md#root-rust-crate-item" && i.via_bridge.is_none()),
+        "use my_crate::root_entry must not emit a direct DocRef to binary src/main.rs: {:?}",
+        blast_main_root.impacts
+    );
 
     // External Go import must NOT match local root package; exact local module import MUST match
     let blast_go_root =
@@ -2151,7 +2190,8 @@ func demo() {
         .expect("local example.com/myrepo import must match local tools.go");
     assert_eq!(local_go_impact.confidence, Confidence::Resolved);
 
-    // Dead docs check: literal bracket include_str!, Go embed patterns, and #L2-L0 broken_anchor
+    // Dead docs check: literal bracket include_str!, Go embed patterns + nested go.mod boundary,
+    // and #L2-L0 broken_anchor
     let doc_opts = DeadOptions {
         scope: DeadScope::Prod,
         langs: Some(HashSet::from([Language::Markdown])),
@@ -2200,7 +2240,12 @@ func demo() {
                 items
             );
         }
-        for orphan_doc in ["notes/v1.md", "deep/intro.md", "deep/one/two/intro.md"] {
+        for orphan_doc in [
+            "all_docs/submod/module_doc.md",
+            "notes/v1.md",
+            "deep/intro.md",
+            "deep/one/two/intro.md",
+        ] {
             assert!(
                 items
                     .iter()
@@ -2223,4 +2268,22 @@ func demo() {
             rep.symbols
         );
     }
+
+    // Editing go.mod module path in place MUST invalidate warm snapshot cache and drop old link
+    write_file(root, "go.mod", "module example.com/renamed\n\ngo 1.22\n");
+    assert!(
+        CodeGraph::try_load_cached_snapshot_with_config(root, &files, &cfg.markdown).is_none(),
+        "editing go.mod content must invalidate warm snapshot cache"
+    );
+    let graph2 = CodeGraph::build_for_graph_with_config(root, &files, true, &cfg.markdown).unwrap();
+    let blast_go_after =
+        analyze_blast_radius(&graph2, "tools.go", "LocalRootTool", &caller_opts).unwrap();
+    assert!(
+        !blast_go_after
+            .impacts
+            .iter()
+            .any(|i| i.symbol == "README.md#local-go-example"),
+        "after go.mod rename, old example.com/myrepo fence must no longer link: {:?}",
+        blast_go_after.impacts
+    );
 }
