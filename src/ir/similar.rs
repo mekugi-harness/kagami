@@ -175,6 +175,9 @@ pub fn find_similar_cancellable(
         if indices.len() < 2 {
             continue;
         }
+        if has_focus && !indices.iter().any(|&i| is_focused[i]) {
+            continue;
+        }
         if has_focus {
             if indices.len() <= 64 {
                 for (i, &idx_i) in indices.iter().enumerate() {
@@ -243,6 +246,9 @@ pub fn find_similar_cancellable(
         }
         for indices in buckets.values() {
             if indices.len() < 2 {
+                continue;
+            }
+            if has_focus && !indices.iter().any(|&i| is_focused[i]) {
                 continue;
             }
             if indices.len() <= 64 {
@@ -517,6 +523,9 @@ pub fn find_similar_docs_cancellable(
         if indices.len() < 2 {
             continue;
         }
+        if has_focus && !indices.iter().any(|&i| is_focused[i]) {
+            continue;
+        }
         if has_focus {
             if indices.len() <= 64 {
                 for (i, &idx_i) in indices.iter().enumerate() {
@@ -578,6 +587,9 @@ pub fn find_similar_docs_cancellable(
         }
         for indices in buckets.values() {
             if indices.len() < 2 {
+                continue;
+            }
+            if has_focus && !indices.iter().any(|&i| is_focused[i]) {
                 continue;
             }
             if indices.len() <= 64 {

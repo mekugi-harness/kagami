@@ -1948,7 +1948,7 @@ pub(crate) fn extract_ts_binding_names(
         Ok(tree) => tree,
         Err(crate::lang::ParseFailure::Cancelled) => return Err(CancelledError.into()),
         Err(err @ crate::lang::ParseFailure::TimedOut) => {
-            return Err(parse_failure_to_anyhow(err, rel_path, "TypeScript", control));
+            return Err(parse_failure_to_anyhow(err, "TypeScript", rel_path, control));
         }
         Err(crate::lang::ParseFailure::Failed) => return Ok(HashSet::new()),
     };

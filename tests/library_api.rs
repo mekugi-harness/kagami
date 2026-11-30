@@ -822,7 +822,7 @@ fn test_cli_similar_path_whole_repo_and_bracket_routes() {
     );
     write(
         "src/routes/i/+page.ts",
-        "function decoyDeadI(): number { return 9; }\n",
+        "import { loadById } from '../[id]/+page';\nfunction decoyDeadI(): number { return loadById() + 9; }\n",
     );
     write("vendor/lib/a.ts", unrelated);
     write("vendor/lib/b.ts", unrelated);
