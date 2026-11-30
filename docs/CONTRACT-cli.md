@@ -9,33 +9,36 @@
 
 ## Commands
 
-### 1. `kagami blast-radius <file_path> <symbol>`
-Returns the resolved symbol, its direct references, and transitive relationships across languages.
+### 1. `kagami blast-radius <file_path> [symbol]`
+Returns the resolved symbol (or Markdown document/section), its direct references, and transitive relationships across languages.
 - `<file_path>`: Path relative to `--root` (or absolute path inside `--root`).
-- `<symbol>`: Symbol name, `Type.Method`, or `Type::method`.
+- `[symbol]`: Symbol name, `Type.Method`, or `Type::method`. For Markdown files (`.md`/`.markdown`), optional (defaults to `<doc>`) and also accepts `#slug` or heading text.
 - `--depth <N>`: Max traversal hops (default: `3`; `0` = unbounded).
 - `--direction <callers|callees|both>`: Traversal direction (default: `both`).
-- `--no-cross-lang`: Disable cross-language bridge traversal.
+- `--no-cross-lang`: Disable cross-language bridge traversal (also excludes `md <-> code` edges when querying code).
 - `--include-env`: Include `EnvKey` bridge edges.
 - `--no-tests`: Exclude test files/functions from results.
+- `--no-docs`: Exclude Markdown (`md`) documents and sections from results.
 - `--format <md|json>`: Output format (default: `md`).
 - **Exit codes**: `0` on success, `2` if file or symbol not found.
 
 ### 2. `kagami dead`
-Returns symbols with no reachable call site.
+Returns symbols with no reachable call site (and, for Markdown docs, orphaned documents, broken links/anchors, and stale code references).
 - `--scope <prod|all>`: `prod` excludes test callers from keeping production code alive (default: `prod`); `all` treats tests as live roots.
-- `--lang <go,rust,ts,js,svelte,just,sh>`: Restrict reported symbols to selected languages.
+- `--lang <go,rust,ts,js,svelte,just,sh,md>`: Restrict reported symbols to selected languages (passing `md` auto-enables `--kinds docs` when `--kinds` is omitted).
 - `--allowlist <path>`: Allowlist file (auto-detects `.deadcode-allowlist` at repo root if present).
 - `--include-clusters`: Also report unreachable call cycles (`unreachable_cluster`, default: `true`).
-- `--min-confidence <heuristic|resolved|exact>`: Minimum confidence level to report (default: `heuristic`; use `resolved` to filter out dynamic-dispatch / interface / trait `Heuristic` candidates; `dead` currently emits `Heuristic` and `Resolved` findings).
-- `--kinds <callables|types|all>`: Symbol kinds to report (default: `callables`, reporting functions, methods, recipes, and components; `types` reports types, structs, interfaces, enums, traits, consts, and vars; `all` reports both).
+- `--min-confidence <heuristic|resolved|exact>`: Minimum confidence level to report (default: `heuristic`; use `resolved` to filter out dynamic-dispatch / interface / trait `Heuristic` candidates; `dead` emits `Heuristic`, `Resolved`, and `Exact` findings such as broken Markdown links/anchors).
+- `--kinds <callables|types|docs|all>`: Symbol kinds to report (default: `callables`, reporting functions, methods, recipes, and components; `types` reports types, structs, interfaces, enums, traits, consts, and vars; `docs` reports orphaned Markdown `Document`s (`unreferenced`/`unreachable_cluster`), `broken_link`/`broken_anchor`, and `stale_ref` findings; `all` reports all categories).
 - `--format <md|json>`: Output format (default: `md`).
 
 ### 3. `kagami similar`
-Returns a JSON array or Markdown table of structurally similar functions/recipes.
+Returns a JSON array or Markdown table of structurally similar functions/recipes, duplicated Markdown sections/documents, and duplicated fenced code blocks.
+- `--lang <go,rust,ts,js,svelte,just,sh,md>`: Restrict compared units to selected languages (default: all indexed languages, including Markdown).
+- `--no-docs`: Exclude Markdown prose sections and fenced code blocks from similarity comparison.
 - `--min-similarity <0.0-1.0>`: Minimum similarity score (default: `0.85`).
-- `--min-nodes <N>`: Minimum canonical IR node count to consider (default: `12`).
-- `--cross-lang`: Compare functions across different languages (default: `false`, intra-language only).
-- `--strict-literals`: Preserve exact literal values instead of type-class bucketing (default: `false`).
+- `--min-nodes <N>`: Minimum canonical IR node count per function (or mapped minimum normalized token/shingle count for Markdown units; default: `12`).
+- `--cross-lang`: Compare functions across different languages and compare Markdown fenced code blocks against real source code (default: `false`, intra-language and `md <-> md` only).
+- `--strict-literals`: Preserve exact literal values instead of type-class / volatile-literal (`<VER>`, `<DATE>`, `<URL>`, `<NUM>`) bucketing (default: `false`).
 - `--limit <N>`: Max pairs to output (default: `100`).
 - `--format <md|json>`: Output format (default: `md`).

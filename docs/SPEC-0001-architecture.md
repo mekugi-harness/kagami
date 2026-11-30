@@ -10,16 +10,21 @@
    - `svelte.rs`: splits `<script>` blocks to `ts_js.rs` with line remapping; extracts template component tags, event handlers, and runes.
    - `bash.rs`: shell functions, sourced files, external command invocations, env exports/reads, IR lowering.
    - `justfile.rs`: recipes, dependencies, aliases, variables, exported env vars; delegates recipe bodies to `bash.rs`.
+   - `markdown.rs` *(proposed, ADR-0004)*: CommonMark/GFM + YAML frontmatter via `pulldown-cmark`; emits `Document` and `Section` symbols (GitHub anchor slugs), relative `DocLink`/`DocRef` links, frontmatter/directive refs, backtick path/symbol spans, `DocUnit` prose units, and delegates fenced code blocks to `bash.rs` (bridges) and `rust.rs`/`go.rs`/`ts_js.rs` (reference-only mode + IR lowering).
 4. **Graph & Bridges (`graph/`)**:
    - Resolves intra-language references by file-local scope → package/module/import scope → global unique-name fallback (tagged `heuristic`).
    - Materializes `WireContract`, `ExecTarget`, and `EnvKey` bridge nodes linking symbols across languages.
+   - Resolves Markdown `DocLink` / `DocRef` deterministically (exact link/frontmatter → section-scoped → unique global code-shaped ident; file-only code refs via file anchors without sibling fan-out) and Code → Markdown `Imports` (`include_str!`, `//go:embed`, TS/Svelte `.md` imports, shell/just `.md` args).
 5. **Analyzers**:
-   - `blast.rs`: Bounded BFS over incoming/outgoing edges from target symbol(s), grouping impacts by hop distance, language, edge kind, and confidence.
-   - `dead.rs`: Root-seeded mark-and-sweep reachability across the unified graph (including cross-language bridges), separating `unreferenced` symbols from `unreachable_cluster` cycles and honoring `.deadcode-allowlist`.
-   - `ir/similar.rs`: Canonicalizes IR, indexes exact hashes + WL/CFG MinHash LSH, scores candidate pairs, and formats JSON or Markdown tables.
+   - `blast.rs`: Bounded BFS over incoming/outgoing edges from target symbol(s) or Markdown documents/sections, grouping impacts by hop distance, language, edge kind, and confidence (includes Markdown by default; opt-out via `--no-docs`).
+   - `dead.rs`: Root-seeded mark-and-sweep reachability across the unified graph (including cross-language bridges, while ignoring outgoing `Markdown` edges during code liveness so stale docs never keep dead code alive), separating `unreferenced` symbols from `unreachable_cluster` cycles, honoring `.deadcode-allowlist`, and supporting `--kinds docs` for orphaned documents, `broken_link`/`broken_anchor`, and `stale_ref` findings.
+   - `ir/similar.rs`: Canonicalizes IR, indexes exact hashes + WL/CFG MinHash LSH, scores candidate pairs, and runs parallel Markdown prose (`DocUnit` lexical k-shingles + low-weight block structure with containment dedup) and fenced-code `IrFunc` similarity tracks, formatting JSON or Markdown tables.
 
 ## 2. Configuration (`.kagami.toml`, optional)
 - `ignore`: additional glob patterns to exclude.
 - `dead.allowlist`: path to allowlist file (defaults to `.deadcode-allowlist` if present).
 - `dead.include_tests`: default scope (`prod` vs `all`).
 - `bridges.wire_prefixes`: optional RPC namespace prefixes.
+- `markdown.roots`: additional glob patterns treated as live Markdown document roots.
+- `markdown.frontmatter_ref_keys`: YAML frontmatter keys parsed as deterministic path/symbol/doc references (default: `["covers", "files", "symbols", "related", "supersedes"]`).
+- `markdown.ignore_fence_tags`: fenced code block info tags excluded from reference/IR extraction (default: `["ignore", "pseudo", "text"]`).
