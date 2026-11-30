@@ -200,6 +200,314 @@ impl ResolvedPathFilter {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedTargetRoot {
+    /// Effective repository root (either the canonicalized base root or a nested git worktree/submodule root).
+    pub root: PathBuf,
+    /// `--path` filters rebased relative to `root` (empty when unrestricted or none provided).
+    pub paths: Vec<String>,
+    /// Optional target file (e.g. `blast-radius <file_path>`) rebased relative to `root`.
+    pub file_path: Option<String>,
+}
+
+struct SingleTarget {
+    root: PathBuf,
+    rebased: String,
+    is_nested: bool,
+    raw: String,
+}
+
+fn canonicalize_with_tail(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = path.canonicalize() {
+        return Some(canon);
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while !cur.exists() {
+        let name = cur.file_name()?;
+        tail.push(name.to_os_string());
+        cur = cur.parent()?;
+    }
+    let mut resolved = cur.canonicalize().ok()?;
+    for comp in tail.into_iter().rev() {
+        resolved.push(comp);
+    }
+    Some(resolved)
+}
+
+fn clean_rel_components(rel: &Path) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for c in rel.components() {
+        match c {
+            std::path::Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                parts.pop()?;
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn strip_path_under_base(base_root: &Path, raw: &str) -> Option<(String, bool)> {
+    let raw_path = Path::new(raw);
+    let trailing_slash = raw.ends_with('/') || raw.ends_with('\\');
+
+    if raw_path.is_absolute() {
+        let has_parent_dir = raw_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+        let rel = if !has_parent_dir {
+            raw_path
+                .strip_prefix(base_root)
+                .map(Path::to_path_buf)
+                .ok()
+                .or_else(|| {
+                    canonicalize_with_tail(raw_path)
+                        .and_then(|canon| canon.strip_prefix(base_root).ok().map(Path::to_path_buf))
+                })?
+        } else {
+            canonicalize_with_tail(raw_path)
+                .and_then(|canon| canon.strip_prefix(base_root).ok().map(Path::to_path_buf))
+                .or_else(|| raw_path.strip_prefix(base_root).map(Path::to_path_buf).ok())?
+        };
+        let joined = clean_rel_components(&rel)?;
+        return Some((joined, trailing_slash));
+    }
+
+    let norm = raw.replace('\\', "/");
+    let has_parent_dir = norm.split('/').any(|part| part == "..");
+    if has_parent_dir {
+        let joined_fs = base_root.join(&norm);
+        if joined_fs.exists() {
+            let canon = joined_fs.canonicalize().ok()?;
+            let rel = canon.strip_prefix(base_root).ok()?;
+            let joined = clean_rel_components(rel)?;
+            return Some((joined, trailing_slash));
+        }
+        let mut parts: Vec<&str> = Vec::new();
+        for part in norm.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop()?;
+                }
+                other => parts.push(other),
+            }
+        }
+        return Some((parts.join("/"), trailing_slash));
+    }
+
+    let cleaned = norm
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect::<Vec<_>>()
+        .join("/");
+    Some((cleaned, trailing_slash))
+}
+
+fn resolve_single_target(base_root: &Path, raw: &str) -> SingleTarget {
+    if raw.trim().is_empty() {
+        return SingleTarget {
+            root: base_root.to_path_buf(),
+            rebased: raw.to_string(),
+            is_nested: false,
+            raw: raw.to_string(),
+        };
+    }
+
+    let Some((rel_clean, trailing_slash)) = strip_path_under_base(base_root, raw) else {
+        return SingleTarget {
+            root: base_root.to_path_buf(),
+            rebased: raw.to_string(),
+            is_nested: false,
+            raw: raw.to_string(),
+        };
+    };
+
+    if rel_clean.is_empty() {
+        return SingleTarget {
+            root: base_root.to_path_buf(),
+            rebased: String::new(),
+            is_nested: false,
+            raw: raw.to_string(),
+        };
+    }
+
+    let full_candidate = base_root.join(&rel_clean);
+    let probe_path = if full_candidate.exists() {
+        full_candidate
+    } else {
+        let mut cur = base_root.to_path_buf();
+        for part in rel_clean.split('/') {
+            let next = cur.join(part);
+            if has_glob_meta(part) && !next.exists() {
+                break;
+            }
+            cur = next;
+        }
+        cur
+    };
+
+    let start_dir = if probe_path.is_file() {
+        probe_path.parent().unwrap_or(base_root)
+    } else {
+        probe_path.as_path()
+    };
+
+    let mut nested_root: Option<PathBuf> = None;
+    let mut dir = start_dir;
+    while dir != base_root && dir.starts_with(base_root) {
+        if dir.join(".git").exists() {
+            nested_root = Some(dir.to_path_buf());
+            break;
+        }
+        let Some(parent) = dir.parent() else {
+            break;
+        };
+        dir = parent;
+    }
+
+    if let Some(nr) = nested_root {
+        let nested_rel = nr
+            .strip_prefix(base_root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        let rebased_clean = if rel_clean == nested_rel {
+            ""
+        } else {
+            rel_clean
+                .strip_prefix(&format!("{nested_rel}/"))
+                .unwrap_or(&rel_clean)
+        };
+        let rebased = if rebased_clean.is_empty() {
+            String::new()
+        } else if trailing_slash {
+            format!("{rebased_clean}/")
+        } else {
+            rebased_clean.to_string()
+        };
+        let canonical_nr = nr.canonicalize().unwrap_or(nr);
+        SingleTarget {
+            root: canonical_nr,
+            rebased,
+            is_nested: true,
+            raw: raw.to_string(),
+        }
+    } else {
+        let rebased = if trailing_slash {
+            format!("{rel_clean}/")
+        } else {
+            rel_clean
+        };
+        SingleTarget {
+            root: base_root.to_path_buf(),
+            rebased,
+            is_nested: false,
+            raw: raw.to_string(),
+        }
+    }
+}
+
+fn format_multi_root_error(entries: &[(&str, &Path)]) -> anyhow::Error {
+    let mut details = String::new();
+    for (raw, root) in entries {
+        details.push_str(&format!("\n  - '{}' -> {}", raw, root.display()));
+    }
+    anyhow::anyhow!(
+        "target paths span multiple git roots:{}\nRun kagami separately per git root or pass --root explicitly.",
+        details
+    )
+}
+
+/// Detect whether `--path` arguments or a command target file (e.g. `blast-radius <file_path>`)
+/// resolve inside a nested git worktree or submodule strictly below `base_root`, and rebase
+/// all targets relative to that effective root. Returns an error if targets span multiple
+/// distinct git roots.
+pub fn resolve_target_root(
+    base_root: &Path,
+    paths: &[String],
+    file_path: Option<&str>,
+) -> Result<ResolvedTargetRoot> {
+    let canonical_base = base_root
+        .canonicalize()
+        .unwrap_or_else(|_| base_root.to_path_buf());
+
+    if paths.is_empty() && file_path.is_none() {
+        return Ok(ResolvedTargetRoot {
+            root: canonical_base,
+            paths: Vec::new(),
+            file_path: None,
+        });
+    }
+
+    let resolved_paths: Vec<SingleTarget> = paths
+        .iter()
+        .map(|p| resolve_single_target(&canonical_base, p))
+        .collect();
+    let resolved_file = file_path.map(|fp| resolve_single_target(&canonical_base, fp));
+
+    let mut distinct_roots: Vec<&Path> = Vec::new();
+    for t in &resolved_paths {
+        if !distinct_roots.contains(&t.root.as_path()) {
+            distinct_roots.push(t.root.as_path());
+        }
+    }
+    if distinct_roots.len() > 1 {
+        let entries: Vec<(&str, &Path)> = resolved_paths
+            .iter()
+            .map(|t| (t.raw.as_str(), t.root.as_path()))
+            .collect();
+        return Err(format_multi_root_error(&entries));
+    }
+
+    let path_root = distinct_roots.first().copied();
+    let (effective_root, rebased_file) = match resolved_file {
+        Some(rf) => match path_root {
+            Some(pr) if rf.root.as_path() == pr => (pr.to_path_buf(), Some(rf.rebased)),
+            Some(pr)
+                if !rf.is_nested
+                    && pr != canonical_base.as_path()
+                    && !Path::new(&rf.raw).is_absolute()
+                    && !rf.rebased.is_empty()
+                    && !canonical_base.join(&rf.rebased).exists() =>
+            {
+                // Suffix-only or nested-relative `blast-radius <file_path>` paired with `--path`
+                // targeting a nested git root (e.g. `kagami --path .worktrees/pr-1/ blast-radius lib.rs sym`).
+                (pr.to_path_buf(), Some(rf.rebased))
+            }
+            Some(_) => {
+                let mut entries: Vec<(&str, &Path)> = resolved_paths
+                    .iter()
+                    .map(|t| (t.raw.as_str(), t.root.as_path()))
+                    .collect();
+                entries.push((rf.raw.as_str(), rf.root.as_path()));
+                return Err(format_multi_root_error(&entries));
+            }
+            None => (rf.root, Some(rf.rebased)),
+        },
+        None => (
+            path_root
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| canonical_base.clone()),
+            None,
+        ),
+    };
+
+    let final_paths = if resolved_paths.iter().any(|t| t.rebased.is_empty()) {
+        Vec::new()
+    } else {
+        resolved_paths.into_iter().map(|t| t.rebased).collect()
+    };
+
+    Ok(ResolvedTargetRoot {
+        root: effective_root,
+        paths: final_paths,
+        file_path: rebased_file,
+    })
+}
+
 pub fn resolve_path_filters(
     root: Option<&Path>,
     patterns: &[String],

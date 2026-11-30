@@ -1,6 +1,6 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
-use kagami::config::{load_allowlist, resolve_path_filters, KagamiConfig};
+use kagami::config::{load_allowlist, resolve_path_filters, resolve_target_root, KagamiConfig};
 use kagami::graph::blast::{analyze_blast_radius, BlastOptions, Direction};
 use kagami::graph::dead::{
     analyze_dead, analyze_dead_snapshot, DeadKinds, DeadOptions, DeadScope,
@@ -25,7 +25,8 @@ struct Cli {
     #[arg(long, global = true, default_value = ".")]
     root: PathBuf,
 
-    /// Restrict scope to matching relative path globs (repeatable)
+    /// Restrict scope to matching relative path globs (repeatable; targets inside a nested git
+    /// worktree or submodule re-root analysis to that checkout, and multi-root targets error)
     #[arg(long = "path", global = true)]
     paths: Vec<String>,
 
@@ -207,11 +208,17 @@ enum Commands {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let root = cli.root.canonicalize().unwrap_or(cli.root.clone());
+    let base_root = cli.root.canonicalize().unwrap_or(cli.root.clone());
+    let target_file = match &cli.command {
+        Commands::BlastRadius { file_path, .. } => Some(file_path.as_str()),
+        _ => None,
+    };
+    let target = resolve_target_root(&base_root, &cli.paths, target_file)?;
+    let root = target.root;
     let cfg = KagamiConfig::load(&root)?;
     let extra_ignores = cfg.build_ignore_globset()?;
     let test_paths = cfg.build_test_paths_globset()?;
-    let resolved_paths = resolve_path_filters(Some(&root), &cli.paths)?;
+    let resolved_paths = resolve_path_filters(Some(&root), &target.paths)?;
     let fmt: Format = cli.format.into();
 
     match cli.command {
@@ -225,6 +232,7 @@ fn main() -> Result<()> {
             no_tests,
             no_docs,
         } => {
+            let file_path = target.file_path.unwrap_or(file_path);
             let norm_fp = file_path.trim_start_matches("./").replace('\\', "/");
             let is_md = norm_fp.to_ascii_lowercase().ends_with(".md")
                 || norm_fp.to_ascii_lowercase().ends_with(".markdown");
@@ -313,7 +321,17 @@ fn main() -> Result<()> {
                     _ => DeadKinds::Callables,
                 },
             };
-            let allow_path = allowlist.or_else(|| cfg.dead.allowlist.as_ref().map(PathBuf::from));
+            let allow_path = allowlist
+                .map(|p| {
+                    if p.is_relative() && root != base_root {
+                        let from_base = base_root.join(&p);
+                        if from_base.exists() {
+                            return from_base;
+                        }
+                    }
+                    p
+                })
+                .or_else(|| cfg.dead.allowlist.as_ref().map(PathBuf::from));
             let allow = load_allowlist(&root, allow_path.as_deref());
             let dead_opts = DeadOptions {
                 scope: scope.into(),

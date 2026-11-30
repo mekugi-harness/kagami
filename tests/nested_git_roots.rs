@@ -1,0 +1,1178 @@
+use kagami::config::resolve_target_root;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use tempfile::TempDir;
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Test User")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test User")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "protocol.file.allow=always",
+        ])
+        .args(args)
+        .output()
+        .expect("git command should spawn");
+    assert!(
+        out.status.success(),
+        "git {:?} in {} failed:\nstdout: {}\nstderr: {}",
+        args,
+        dir.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn write_file(root: &Path, rel: &str, content: &str) {
+    let p = root.join(rel);
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(p, content).unwrap();
+}
+
+const DUP_BODY_RUST: &str = r#"
+pub fn compute_metric(items: &[i32], bias: i32) -> i32 {
+    let mut acc = bias;
+    for &x in items {
+        if x > 10 {
+            acc += x * 2;
+        } else if x > 0 {
+            acc += x + 1;
+        } else {
+            acc -= 1;
+        }
+    }
+    acc
+}
+"#;
+
+#[test]
+fn test_worktree_dead_similar_blast_radius_isolation_and_configs() {
+    let dir = TempDir::new().unwrap();
+    let parent = dir.path().join("repo");
+    fs::create_dir_all(&parent).unwrap();
+
+    git(&parent, &["init", "-b", "main"]);
+
+    // Parent repo files: main calls worktree_dead_fn and target_fn so any cross-branch leakage
+    // would falsely mark worktree_dead_fn live or leak parent_caller into blast-radius.
+    write_file(&parent, ".gitignore", ".worktrees/\nwt_ignored/\n");
+    write_file(&parent, ".ignore", "wt_ignored/\n");
+    write_file(
+        &parent,
+        ".kagami.toml",
+        "ignore = [\"src/ignored_in_parent.rs\"]\n",
+    );
+    write_file(&parent, ".deadcode-allowlist", "worktree_dead_fn\n");
+    write_file(
+        &parent,
+        "src/main.rs",
+        &format!(
+            r#"
+mod lib;
+
+fn parent_caller() {{
+    lib::worktree_dead_fn();
+    lib::target_fn();
+}}
+
+fn main() {{
+    parent_caller();
+    let _ = compute_metric(&[1, 2, 3], 5);
+}}
+{DUP_BODY_RUST}
+"#
+        ),
+    );
+    write_file(
+        &parent,
+        "src/lib.rs",
+        r#"
+pub fn worktree_dead_fn() -> i32 {
+    1
+}
+
+pub fn target_fn() -> i32 {
+    2
+}
+"#,
+    );
+    git(&parent, &["add", "."]);
+    git(&parent, &["commit", "-m", "init main"]);
+
+    // Create two real git worktrees: one under META_DIRS `.worktrees/`, one under gitignored + `.ignore` dir.
+    git(
+        &parent,
+        &["worktree", "add", "-b", "pr-112", ".worktrees/pr-112"],
+    );
+    git(
+        &parent,
+        &["worktree", "add", "-b", "feat", "wt_ignored/feat"],
+    );
+
+    let wt = parent.join(".worktrees/pr-112");
+    assert!(
+        wt.join(".git").is_file(),
+        "worktree should have a .git file"
+    );
+
+    // Customize pr-112 worktree: worktree_dead_fn is NOT called in this branch!
+    write_file(&wt, ".kagami.toml", "ignore = [\"src/ignored_in_wt.rs\"]\n");
+    write_file(&wt, ".deadcode-allowlist", "worktree_allowlisted_fn\n");
+    write_file(&wt, "custom.allowlist", "worktree_dead_fn\n");
+    write_file(
+        &wt,
+        "src/main.rs",
+        r#"
+mod lib;
+mod peer;
+
+fn main() {
+    peer::wt_caller();
+}
+"#,
+    );
+    write_file(
+        &wt,
+        "src/lib.rs",
+        &format!(
+            r#"
+pub fn worktree_dead_fn() -> i32 {{
+    42
+}}
+
+pub fn worktree_allowlisted_fn() -> i32 {{
+    7
+}}
+
+pub fn target_fn() -> i32 {{
+    99
+}}
+{DUP_BODY_RUST}
+"#
+        ),
+    );
+    write_file(
+        &wt,
+        "src/peer.rs",
+        r#"
+use crate::lib::target_fn;
+
+pub fn wt_caller() -> i32 {
+    target_fn()
+}
+
+pub fn compute_metric_peer(vals: &[i32], offset: i32) -> i32 {
+    let mut total = offset;
+    for &v in vals {
+        if v > 10 {
+            total += v * 2;
+        } else if v > 0 {
+            total += v + 1;
+        } else {
+            total -= 1;
+        }
+    }
+    total
+}
+"#,
+    );
+    write_file(
+        &wt,
+        "src/ignored_in_wt.rs",
+        "pub fn ignored_in_wt_dead() -> i32 { 1 }\n",
+    );
+    write_file(
+        &wt,
+        "src/ignored_in_parent.rs",
+        "pub fn dead_in_parent_ignored_file() -> i32 { 2 }\n",
+    );
+    write_file(
+        &wt,
+        "src/routes/[id]/+page.ts",
+        "function deadBracketRouteFn() { return 1; }\n",
+    );
+    write_file(
+        &wt,
+        "src/routes/i/+page.ts",
+        "function deadDecoyRouteFn() { return 2; }\n",
+    );
+
+    // Customize wt_ignored/feat worktree
+    let wt_ign = parent.join("wt_ignored/feat");
+    write_file(&wt_ign, ".deadcode-allowlist", "");
+    write_file(
+        &wt_ign,
+        "src/main.rs",
+        r#"
+mod lib;
+fn main() {
+    lib::feat_live();
+}
+"#,
+    );
+    write_file(
+        &wt_ign,
+        "src/lib.rs",
+        &format!(
+            r#"
+pub fn feat_live() -> i32 {{ 1 }}
+pub fn feat_dead() -> i32 {{ 2 }}
+{DUP_BODY_RUST}
+"#
+        ),
+    );
+    write_file(
+        &wt_ign,
+        "src/dup.rs",
+        r#"
+pub fn compute_metric_copy(vals: &[i32], offset: i32) -> i32 {
+    let mut total = offset;
+    for &v in vals {
+        if v > 10 {
+            total += v * 2;
+        } else if v > 0 {
+            total += v + 1;
+        } else {
+            total -= 1;
+        }
+    }
+    total
+}
+"#,
+    );
+
+    let bin = env!("CARGO_BIN_EXE_kagami");
+
+    // 1. Omitted --root (default `.` via current_dir) with caching enabled:
+    //    `kagami dead --path .worktrees/pr-112/src/lib.rs`
+    let dead_out = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "dead",
+            "--path",
+            ".worktrees/pr-112/src/lib.rs",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dead_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dead_out.stderr)
+    );
+    let dead_json: serde_json::Value = serde_json::from_slice(&dead_out.stdout).unwrap();
+    assert!(
+        dead_json["total_symbols"].as_u64().unwrap() > 0,
+        "expected non-zero indexed symbols in worktree: {}",
+        dead_json
+    );
+    let dead_syms = dead_json["symbols"].as_array().unwrap();
+    assert!(
+        dead_syms.iter().any(|s| {
+            s["symbol"].as_str() == Some("worktree_dead_fn")
+                && s["file"].as_str() == Some("src/lib.rs")
+        }),
+        "expected worktree_dead_fn at rebased src/lib.rs (no parent caller/allowlist leakage): {}",
+        dead_json
+    );
+    assert!(
+        !dead_syms
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("worktree_allowlisted_fn")),
+        "worktree .deadcode-allowlist must be respected: {}",
+        dead_json
+    );
+    assert!(
+        !dead_syms
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("target_fn")),
+        "target_fn called by wt_caller must remain live: {}",
+        dead_json
+    );
+    // Cache isolation: worktree `.kagami/` has binary cache files; parent `.kagami/` untouched.
+    assert!(
+        wt.join(".kagami/cache.bin").exists() && wt.join(".kagami/graph.bin").exists(),
+        "expected isolated cache under worktree .kagami/"
+    );
+    assert!(
+        !parent.join(".kagami").exists(),
+        "parent .kagami/ must remain untouched when re-rooted to worktree"
+    );
+
+    // 2. Directory-level --path .worktrees/pr-112 (whole worktree) + .kagami.toml isolation
+    let whole_wt_out = Command::new(bin)
+        .args([
+            "--root",
+            parent.to_str().unwrap(),
+            "--no-cache",
+            "--path",
+            ".worktrees/pr-112",
+            "--path",
+            ".worktrees/pr-112/src/lib.rs",
+            "--format",
+            "json",
+            "dead",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        whole_wt_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&whole_wt_out.stderr)
+    );
+    let whole_wt_json: serde_json::Value = serde_json::from_slice(&whole_wt_out.stdout).unwrap();
+    let whole_syms = whole_wt_json["symbols"].as_array().unwrap();
+    assert!(
+        whole_syms.iter().any(|s| {
+            s["symbol"].as_str() == Some("dead_in_parent_ignored_file")
+                && s["file"].as_str() == Some("src/ignored_in_parent.rs")
+        }),
+        "parent .kagami.toml ignore must not apply inside worktree: {}",
+        whole_wt_json
+    );
+    assert!(
+        !whole_syms
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("ignored_in_wt_dead")),
+        "worktree .kagami.toml ignore must apply inside worktree: {}",
+        whole_wt_json
+    );
+
+    // 3. Glob pattern and literal [id] bracket route inside worktree
+    let glob_out = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "dead",
+            "--path",
+            ".worktrees/pr-112/src/**/*.rs",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(glob_out.status.success());
+    let glob_json: serde_json::Value = serde_json::from_slice(&glob_out.stdout).unwrap();
+    assert!(
+        glob_json["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("worktree_dead_fn")),
+        "glob --path inside worktree should match worktree_dead_fn: {}",
+        glob_json
+    );
+
+    let bracket_out = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "dead",
+            "--path",
+            ".worktrees/pr-112/src/routes/[id]/+page.ts",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(bracket_out.status.success());
+    let bracket_json: serde_json::Value = serde_json::from_slice(&bracket_out.stdout).unwrap();
+    let bracket_syms = bracket_json["symbols"].as_array().unwrap();
+    assert!(
+        bracket_syms
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("deadBracketRouteFn")),
+        "expected literal [id] route match inside worktree: {}",
+        bracket_json
+    );
+    assert!(
+        !bracket_syms
+            .iter()
+            .any(|s| s["file"].as_str() == Some("src/routes/i/+page.ts")),
+        "decoy route i must not match literal [id] inside worktree: {}",
+        bracket_json
+    );
+
+    // 4. `similar --path .worktrees/pr-112/src/lib.rs` (no cross-branch leakage from parent)
+    let sim_out = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "similar",
+            "--path",
+            ".worktrees/pr-112/src/lib.rs",
+            "--min-nodes",
+            "8",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sim_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&sim_out.stderr)
+    );
+    let sim_pairs: serde_json::Value = serde_json::from_slice(&sim_out.stdout).unwrap();
+    let sim_arr = sim_pairs.as_array().unwrap();
+    assert!(
+        sim_arr.iter().any(|p| {
+            let a = p["file_a"].as_str().unwrap();
+            let b = p["file_b"].as_str().unwrap();
+            (a == "src/lib.rs" && b == "src/peer.rs") || (b == "src/lib.rs" && a == "src/peer.rs")
+        }),
+        "expected src/lib.rs <-> src/peer.rs duplicate inside worktree: {}",
+        sim_pairs
+    );
+    assert!(
+        !sim_arr.iter().any(|p| {
+            p["file_a"].as_str() == Some("src/main.rs")
+                || p["file_b"].as_str() == Some("src/main.rs")
+        }),
+        "parent src/main.rs duplicate must not leak into worktree similar: {}",
+        sim_pairs
+    );
+
+    // 5. `blast-radius .worktrees/pr-112/src/lib.rs target_fn` (and scoped + suffix variants)
+    let blast_out = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "blast-radius",
+            ".worktrees/pr-112/src/lib.rs",
+            "target_fn",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        blast_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&blast_out.stderr)
+    );
+    let blast_json: serde_json::Value = serde_json::from_slice(&blast_out.stdout).unwrap();
+    assert_eq!(blast_json["target"]["file"].as_str(), Some("src/lib.rs"));
+    let impacts = blast_json["impacts"].as_array().unwrap();
+    assert!(
+        impacts
+            .iter()
+            .any(|i| i["symbol"].as_str() == Some("wt_caller")
+                && i["file"].as_str() == Some("src/peer.rs")),
+        "expected wt_caller in worktree blast-radius: {}",
+        blast_json
+    );
+    assert!(
+        !impacts
+            .iter()
+            .any(|i| i["symbol"].as_str() == Some("parent_caller")),
+        "parent_caller must not leak into worktree blast-radius: {}",
+        blast_json
+    );
+
+    // Scoped blast-radius with both --path and file_path in worktree
+    let scoped_blast_out = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "--path",
+            ".worktrees/pr-112/src/",
+            "blast-radius",
+            ".worktrees/pr-112/src/lib.rs",
+            "target_fn",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        scoped_blast_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&scoped_blast_out.stderr)
+    );
+    let scoped_blast_json: serde_json::Value =
+        serde_json::from_slice(&scoped_blast_out.stdout).unwrap();
+    assert_eq!(
+        scoped_blast_json["target"]["file"].as_str(),
+        Some("src/lib.rs")
+    );
+
+    // Suffix-only file_path with --path targeting worktree must not falsely conflict
+    let suffix_blast_out = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "--path",
+            ".worktrees/pr-112/",
+            "blast-radius",
+            "peer.rs",
+            "wt_caller",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        suffix_blast_out.status.success(),
+        "suffix blast-radius inside worktree failed: {}",
+        String::from_utf8_lossy(&suffix_blast_out.stderr)
+    );
+    let suffix_blast_json: serde_json::Value =
+        serde_json::from_slice(&suffix_blast_out.stdout).unwrap();
+    assert_eq!(
+        suffix_blast_json["target"]["file"].as_str(),
+        Some("src/peer.rs")
+    );
+
+    // 6. Custom gitignored + `.ignore`-ignored worktree (`wt_ignored/feat`) across all 3 commands
+    let ign_dead = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "dead",
+            "--path",
+            "wt_ignored/feat/src/lib.rs",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(ign_dead.status.success());
+    let ign_dead_json: serde_json::Value = serde_json::from_slice(&ign_dead.stdout).unwrap();
+    assert!(ign_dead_json["total_symbols"].as_u64().unwrap() > 0);
+    assert!(
+        ign_dead_json["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("feat_dead")
+                && s["file"].as_str() == Some("src/lib.rs")),
+        "gitignored/.ignore worktree dead should find feat_dead: {}",
+        ign_dead_json
+    );
+
+    let ign_sim = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "similar",
+            "--path",
+            "wt_ignored/feat/src/lib.rs",
+            "--min-nodes",
+            "8",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(ign_sim.status.success());
+    let ign_sim_json: serde_json::Value = serde_json::from_slice(&ign_sim.stdout).unwrap();
+    assert!(
+        ign_sim_json.as_array().unwrap().iter().any(|p| {
+            let a = p["file_a"].as_str().unwrap();
+            let b = p["file_b"].as_str().unwrap();
+            (a == "src/lib.rs" && b == "src/dup.rs") || (b == "src/lib.rs" && a == "src/dup.rs")
+        }),
+        "gitignored/.ignore worktree similar should find src/lib.rs <-> src/dup.rs: {}",
+        ign_sim_json
+    );
+
+    let ign_blast = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "blast-radius",
+            "wt_ignored/feat/src/lib.rs",
+            "feat_live",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(ign_blast.status.success());
+    let ign_blast_json: serde_json::Value = serde_json::from_slice(&ign_blast.stdout).unwrap();
+    assert_eq!(
+        ign_blast_json["target"]["file"].as_str(),
+        Some("src/lib.rs")
+    );
+    assert!(
+        ign_blast_json["impacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["symbol"].as_str() == Some("main")),
+        "gitignored/.ignore worktree blast-radius should find main caller: {}",
+        ign_blast_json
+    );
+
+    // 7. Explicit `--root .worktrees/pr-112 --path src/lib.rs` override still works
+    let explicit_root_out = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--root",
+            ".worktrees/pr-112",
+            "--no-cache",
+            "--path",
+            "src/lib.rs",
+            "--format",
+            "json",
+            "dead",
+        ])
+        .output()
+        .unwrap();
+    assert!(explicit_root_out.status.success());
+    let explicit_root_json: serde_json::Value =
+        serde_json::from_slice(&explicit_root_out.stdout).unwrap();
+    assert!(
+        explicit_root_json["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("worktree_dead_fn")),
+        "explicit --root override should report worktree_dead_fn: {}",
+        explicit_root_json
+    );
+
+    // 8. Explicit CLI `--allowlist` resolves both parent-relative and worktree-relative paths
+    for allow_arg in [".worktrees/pr-112/custom.allowlist", "custom.allowlist"] {
+        let allow_out = Command::new(bin)
+            .current_dir(&parent)
+            .args([
+                "--no-cache",
+                "dead",
+                "--path",
+                ".worktrees/pr-112/src/lib.rs",
+                "--allowlist",
+                allow_arg,
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        assert!(allow_out.status.success());
+        let allow_json: serde_json::Value = serde_json::from_slice(&allow_out.stdout).unwrap();
+        assert!(
+            !allow_json["symbols"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["symbol"].as_str() == Some("worktree_dead_fn")),
+            "explicit --allowlist {} should suppress worktree_dead_fn: {}",
+            allow_arg,
+            allow_json
+        );
+    }
+
+    // 9. Absolute paths inside parent repo (both worktree target and normal parent file)
+    let abs_wt_file = wt.join("src/lib.rs");
+    let abs_dead = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "dead",
+            "--path",
+            abs_wt_file.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(abs_dead.status.success());
+    let abs_dead_json: serde_json::Value = serde_json::from_slice(&abs_dead.stdout).unwrap();
+    assert!(
+        abs_dead_json["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("worktree_dead_fn")
+                && s["file"].as_str() == Some("src/lib.rs")),
+        "absolute worktree --path should re-root cleanly: {}",
+        abs_dead_json
+    );
+
+    let abs_parent_file = parent.join("src/lib.rs");
+    let abs_parent_blast = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "blast-radius",
+            abs_parent_file.to_str().unwrap(),
+            "target_fn",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        abs_parent_blast.status.success(),
+        "absolute parent blast-radius failed: {}",
+        String::from_utf8_lossy(&abs_parent_blast.stderr)
+    );
+    let abs_parent_json: serde_json::Value =
+        serde_json::from_slice(&abs_parent_blast.stdout).unwrap();
+    assert_eq!(
+        abs_parent_json["target"]["file"].as_str(),
+        Some("src/lib.rs")
+    );
+    assert!(
+        abs_parent_json["impacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["symbol"].as_str() == Some("parent_caller")),
+        "absolute parent blast-radius should find parent_caller: {}",
+        abs_parent_json
+    );
+}
+
+#[test]
+fn test_submodules_vendor_third_party_and_non_vendored_isolation() {
+    let dir = TempDir::new().unwrap();
+
+    // Helper to create a standalone git repo that will be added as a submodule.
+    let make_sub_source = |name: &str, dead_fn: &str, allow_fn: &str, target_fn: &str| {
+        let repo = dir.path().join(format!("src_{name}"));
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        write_file(&repo, ".deadcode-allowlist", &format!("{allow_fn}\n"));
+        write_file(&repo, ".kagami.toml", "ignore = [\"src/sub_ignored.rs\"]\n");
+        write_file(
+            &repo,
+            "src/main.rs",
+            &format!(
+                r#"
+mod lib;
+fn sub_caller() {{
+    lib::{target_fn}();
+}}
+fn main() {{
+    sub_caller();
+}}
+"#
+            ),
+        );
+        write_file(
+            &repo,
+            "src/lib.rs",
+            &format!(
+                r#"
+pub fn {dead_fn}() -> i32 {{ 11 }}
+pub fn {allow_fn}() -> i32 {{ 12 }}
+pub fn {target_fn}() -> i32 {{ 13 }}
+{DUP_BODY_RUST}
+"#
+            ),
+        );
+        write_file(
+            &repo,
+            "src/dup.rs",
+            r#"
+pub fn compute_metric_sub(vals: &[i32], offset: i32) -> i32 {
+    let mut total = offset;
+    for &v in vals {
+        if v > 10 {
+            total += v * 2;
+        } else if v > 0 {
+            total += v + 1;
+        } else {
+            total -= 1;
+        }
+    }
+    total
+}
+"#,
+        );
+        write_file(
+            &repo,
+            "src/sub_ignored.rs",
+            "pub fn sub_ignored_dead() -> i32 { 0 }\n",
+        );
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "init sub"]);
+        repo
+    };
+
+    let vendor_src = make_sub_source("vendor", "shared_dead", "vendor_allowed", "shared_target");
+    let third_src = make_sub_source("third", "third_dead", "third_allowed", "third_target");
+    let libs_src = make_sub_source("libs", "shared_dead", "libs_allowed", "shared_target");
+
+    let parent = dir.path().join("parent");
+    fs::create_dir_all(&parent).unwrap();
+    git(&parent, &["init", "-b", "main"]);
+
+    // Parent has colliding symbol names & calls them so un-isolated indexing would leak!
+    write_file(
+        &parent,
+        "src/main.rs",
+        &format!(
+            r#"
+fn parent_colliding_caller() {{
+    shared_dead();
+    shared_target();
+}}
+fn shared_dead() {{}}
+fn shared_target() {{}}
+fn main() {{
+    parent_colliding_caller();
+    let _ = compute_metric(&[1, 2, 3], 0);
+}}
+{DUP_BODY_RUST}
+"#
+        ),
+    );
+    // Plain non-submodule directory under vendor/
+    write_file(
+        &parent,
+        "vendor/plain_pkg/a.rs",
+        "pub fn plain_vendor_fn() -> i32 { 1 }\n",
+    );
+    git(&parent, &["add", "."]);
+    git(&parent, &["commit", "-m", "init parent"]);
+
+    git(
+        &parent,
+        &[
+            "submodule",
+            "add",
+            vendor_src.to_str().unwrap(),
+            "vendor/submod",
+        ],
+    );
+    git(
+        &parent,
+        &[
+            "submodule",
+            "add",
+            third_src.to_str().unwrap(),
+            "third_party/submod",
+        ],
+    );
+    git(
+        &parent,
+        &[
+            "submodule",
+            "add",
+            libs_src.to_str().unwrap(),
+            "libs/submod",
+        ],
+    );
+    git(&parent, &["commit", "-m", "add submodules"]);
+
+    assert!(parent.join("vendor/submod/.git").exists());
+    assert!(parent.join("third_party/submod/.git").exists());
+    assert!(parent.join("libs/submod/.git").exists());
+
+    let bin = env!("CARGO_BIN_EXE_kagami");
+
+    // 1. Submodule under vendor/: dead + cache isolation + blast-radius
+    let vendor_dead = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "dead",
+            "--path",
+            "vendor/submod/src/lib.rs",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        vendor_dead.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&vendor_dead.stderr)
+    );
+    let vendor_dead_json: serde_json::Value = serde_json::from_slice(&vendor_dead.stdout).unwrap();
+    let v_syms = vendor_dead_json["symbols"].as_array().unwrap();
+    assert!(
+        v_syms.iter().any(|s| {
+            s["symbol"].as_str() == Some("shared_dead") && s["file"].as_str() == Some("src/lib.rs")
+        }),
+        "vendor/submod dead must report shared_dead without parent collision: {}",
+        vendor_dead_json
+    );
+    assert!(
+        !v_syms
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("vendor_allowed")),
+        "vendor/submod .deadcode-allowlist must be respected: {}",
+        vendor_dead_json
+    );
+    assert!(
+        parent.join("vendor/submod/.kagami/cache.bin").exists(),
+        "expected isolated cache in vendor/submod/.kagami/"
+    );
+    assert!(
+        !parent.join(".kagami").exists(),
+        "parent .kagami/ must remain untouched"
+    );
+
+    let vendor_blast = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "blast-radius",
+            "vendor/submod/src/lib.rs",
+            "shared_target",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(vendor_blast.status.success());
+    let vendor_blast_json: serde_json::Value =
+        serde_json::from_slice(&vendor_blast.stdout).unwrap();
+    assert_eq!(
+        vendor_blast_json["target"]["file"].as_str(),
+        Some("src/lib.rs")
+    );
+    let v_impacts = vendor_blast_json["impacts"].as_array().unwrap();
+    assert!(
+        v_impacts
+            .iter()
+            .any(|i| i["symbol"].as_str() == Some("sub_caller"))
+    );
+    assert!(
+        !v_impacts
+            .iter()
+            .any(|i| i["symbol"].as_str() == Some("parent_colliding_caller"))
+    );
+
+    // 2. Submodule under third_party/: similar
+    let third_sim = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "similar",
+            "--path",
+            "third_party/submod/src/lib.rs",
+            "--min-nodes",
+            "8",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(third_sim.status.success());
+    let third_sim_json: serde_json::Value = serde_json::from_slice(&third_sim.stdout).unwrap();
+    let t_arr = third_sim_json.as_array().unwrap();
+    assert!(
+        t_arr.iter().any(|p| {
+            let a = p["file_a"].as_str().unwrap();
+            let b = p["file_b"].as_str().unwrap();
+            (a == "src/lib.rs" && b == "src/dup.rs") || (b == "src/lib.rs" && a == "src/dup.rs")
+        }),
+        "third_party/submod similar must find intra-submodule duplicate: {}",
+        third_sim_json
+    );
+    assert!(
+        !t_arr.iter().any(|p| {
+            p["file_a"].as_str() == Some("src/main.rs")
+                || p["file_b"].as_str() == Some("src/main.rs")
+        }),
+        "parent src/main.rs must not leak into third_party/submod similar: {}",
+        third_sim_json
+    );
+
+    // 3. Non-vendored submodule libs/submod: colliding symbols isolated, local .kagami.toml honored
+    let libs_dead = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "dead",
+            "--path",
+            "libs/submod",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(libs_dead.status.success());
+    let libs_dead_json: serde_json::Value = serde_json::from_slice(&libs_dead.stdout).unwrap();
+    let l_syms = libs_dead_json["symbols"].as_array().unwrap();
+    assert!(
+        l_syms.iter().any(|s| {
+            s["symbol"].as_str() == Some("shared_dead") && s["file"].as_str() == Some("src/lib.rs")
+        }),
+        "libs/submod dead must isolate colliding shared_dead from parent: {}",
+        libs_dead_json
+    );
+    assert!(
+        !l_syms
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("sub_ignored_dead")),
+        "libs/submod .kagami.toml ignore must be respected: {}",
+        libs_dead_json
+    );
+
+    // 4. Plain non-submodule under vendor/ does NOT re-root
+    let canonical_parent = parent.canonicalize().unwrap();
+    let plain_res =
+        resolve_target_root(&parent, &["vendor/plain_pkg/a.rs".to_string()], None).unwrap();
+    assert_eq!(plain_res.root, canonical_parent);
+    assert_eq!(plain_res.paths, vec!["vendor/plain_pkg/a.rs"]);
+}
+
+#[test]
+fn test_multi_root_conflict_errors_and_nested_precedence() {
+    let dir = TempDir::new().unwrap();
+    let parent = dir.path().join("repo");
+    fs::create_dir_all(&parent).unwrap();
+    git(&parent, &["init", "-b", "main"]);
+    write_file(&parent, ".gitignore", ".worktrees/\n");
+    write_file(&parent, "src/main.rs", "fn main() {}\n");
+    git(&parent, &["add", "."]);
+    git(&parent, &["commit", "-m", "init"]);
+
+    git(&parent, &["worktree", "add", "-b", "wt-a", ".worktrees/a"]);
+    git(&parent, &["worktree", "add", "-b", "wt-b", ".worktrees/b"]);
+
+    // Also place a submodule inside worktree A to test nearest enclosing git boundary precedence
+    let sub_src = dir.path().join("nested_sub_src");
+    fs::create_dir_all(&sub_src).unwrap();
+    git(&sub_src, &["init", "-b", "main"]);
+    write_file(&sub_src, "src/inner.rs", "pub fn inner_dead() {}\n");
+    git(&sub_src, &["add", "."]);
+    git(&sub_src, &["commit", "-m", "init inner sub"]);
+
+    let wt_a = parent.join(".worktrees/a");
+    git(
+        &wt_a,
+        &[
+            "submodule",
+            "add",
+            sub_src.to_str().unwrap(),
+            "vendor/inner_sub",
+        ],
+    );
+
+    let bin = env!("CARGO_BIN_EXE_kagami");
+
+    // 1. Parent + worktree `--path` conflict
+    let parent_and_wt = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "dead",
+            "--path",
+            "src/main.rs",
+            "--path",
+            ".worktrees/a/src/main.rs",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !parent_and_wt.status.success(),
+        "parent + worktree --path must fail"
+    );
+    let err1 = String::from_utf8_lossy(&parent_and_wt.stderr);
+    assert!(
+        err1.contains("multiple git roots"),
+        "expected clear multi-root error, got: {}",
+        err1
+    );
+
+    // 2. Two different worktrees `--path` conflict
+    let two_wts = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "similar",
+            "--path",
+            ".worktrees/a/src/main.rs",
+            "--path",
+            ".worktrees/b/src/main.rs",
+        ])
+        .output()
+        .unwrap();
+    assert!(!two_wts.status.success(), "two worktrees --path must fail");
+    let err2 = String::from_utf8_lossy(&two_wts.stderr);
+    assert!(
+        err2.contains("multiple git roots"),
+        "expected clear multi-root error, got: {}",
+        err2
+    );
+
+    // 3. blast-radius parent `--path` + worktree `<file_path>` conflict
+    let blast_conflict_1 = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "--path",
+            "src/",
+            "blast-radius",
+            ".worktrees/a/src/main.rs",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !blast_conflict_1.status.success(),
+        "parent --path + worktree file_path must fail"
+    );
+    let err3 = String::from_utf8_lossy(&blast_conflict_1.stderr);
+    assert!(
+        err3.contains("multiple git roots"),
+        "expected clear multi-root error, got: {}",
+        err3
+    );
+
+    // 4. blast-radius worktree `--path` + existing parent `<file_path>` conflict
+    let blast_conflict_2 = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "--path",
+            ".worktrees/a/",
+            "blast-radius",
+            "src/main.rs",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !blast_conflict_2.status.success(),
+        "worktree --path + existing parent file_path must fail"
+    );
+    let err4 = String::from_utf8_lossy(&blast_conflict_2.stderr);
+    assert!(
+        err4.contains("multiple git roots"),
+        "expected clear multi-root error, got: {}",
+        err4
+    );
+
+    // 5. Submodule inside a worktree resolves to nearest enclosing git boundary (the submodule)
+    let nested_sub = resolve_target_root(
+        &parent,
+        &[".worktrees/a/vendor/inner_sub/src/inner.rs".to_string()],
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        nested_sub.root,
+        wt_a.join("vendor/inner_sub").canonicalize().unwrap()
+    );
+    assert_eq!(nested_sub.paths, vec!["src/inner.rs"]);
+
+    // 6. Non-existent file inside an existing worktree still re-roots to the worktree
+    let missing_in_wt = resolve_target_root(
+        &parent,
+        &[".worktrees/a/src/does_not_exist.rs".to_string()],
+        None,
+    )
+    .unwrap();
+    assert_eq!(missing_in_wt.root, wt_a.canonicalize().unwrap());
+    assert_eq!(missing_in_wt.paths, vec!["src/does_not_exist.rs"]);
+}

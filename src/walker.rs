@@ -99,7 +99,7 @@ fn discover_files_internal(
         .git_global(true)
         .git_exclude(true)
         .ignore(true)
-        .parents(true)
+        .parents(!root.join(".git").exists())
         .filter_entry(|entry| {
             if entry.depth() == 0 {
                 return true;
