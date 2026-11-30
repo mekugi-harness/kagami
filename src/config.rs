@@ -364,13 +364,27 @@ fn rebase_patterns_for_nested(
             if rest.is_empty() {
                 return vec![String::new()];
             }
-            let cand = if pat_segs[i - 1] == "**" {
-                format_rebased_segments(&pat_segs[i - 1..], trailing_slash)
+            let last_seg = pat_segs[i - 1];
+            if last_seg == "**" {
+                let cont = format_rebased_segments(&pat_segs[i - 1..], trailing_slash);
+                if !out.contains(&cont) {
+                    out.push(cont);
+                }
             } else {
-                format_rebased_segments(rest, trailing_slash)
-            };
-            if !out.contains(&cand) {
-                out.push(cand);
+                let direct = format_rebased_segments(rest, trailing_slash);
+                if !out.contains(&direct) {
+                    out.push(direct);
+                }
+                if let Some(star_idx) = last_seg.rfind('*') {
+                    let cont_seg = &last_seg[star_idx..];
+                    let mut cont_segs = Vec::with_capacity(rest.len() + 1);
+                    cont_segs.push(cont_seg);
+                    cont_segs.extend_from_slice(rest);
+                    let cont = format_rebased_segments(&cont_segs, trailing_slash);
+                    if !out.contains(&cont) {
+                        out.push(cont);
+                    }
+                }
             }
         }
     }

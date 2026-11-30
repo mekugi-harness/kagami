@@ -1919,3 +1919,98 @@ fn test_review_round3_dir_scope_zero_dir_globstar_unmatched_bracket_and_build_wt
         build_json
     );
 }
+
+#[test]
+fn test_review_round4_separator_spanning_wildcard_into_submodule() {
+    let dir = TempDir::new().unwrap();
+    let parent = dir.path().join("repo");
+    fs::create_dir_all(&parent).unwrap();
+    git(&parent, &["init", "-b", "main"]);
+    write_file(&parent, "src/main.rs", "fn main() {}\n");
+    write_file(
+        &parent,
+        "packages/app/src/lib.rs",
+        "pub fn parent_pkg_dead() -> i32 { 1 }\n",
+    );
+    git(&parent, &["add", "."]);
+    git(&parent, &["commit", "-m", "init"]);
+
+    // Submodule whose matching file is nested under `components/src/lib.rs` (NOT `src/lib.rs`),
+    // so `packages/*/src/lib.rs` only matches it when `*` spans `/` past the submodule boundary.
+    let dep_src = dir.path().join("comp_dep_src");
+    fs::create_dir_all(&dep_src).unwrap();
+    git(&dep_src, &["init", "-b", "main"]);
+    write_file(
+        &dep_src,
+        "components/src/lib.rs",
+        "pub fn dep_component_dead() -> i32 { 2 }\n",
+    );
+    git(&dep_src, &["add", "."]);
+    git(&dep_src, &["commit", "-m", "init dep"]);
+
+    git(
+        &parent,
+        &[
+            "submodule",
+            "add",
+            dep_src.to_str().unwrap(),
+            "packages/dep",
+        ],
+    );
+    git(&parent, &["commit", "-m", "add dep"]);
+
+    let bin = env!("CARGO_BIN_EXE_kagami");
+
+    // 1. Both parent `packages/app/src/lib.rs` and submodule `packages/dep/components/src/lib.rs`
+    //    match `packages/*/src/lib.rs` -> multi-root conflict naming BOTH roots!
+    let conflict = Command::new(bin)
+        .current_dir(&parent)
+        .args(["--no-cache", "dead", "--path", "packages/*/src/lib.rs"])
+        .output()
+        .unwrap();
+    assert!(
+        !conflict.status.success(),
+        "packages/*/src/lib.rs matching parent + nested dir inside submodule must fail"
+    );
+    let stderr = String::from_utf8_lossy(&conflict.stderr);
+    let canon_parent = parent.canonicalize().unwrap();
+    let canon_dep = parent.join("packages/dep").canonicalize().unwrap();
+    assert!(
+        stderr.contains("multiple git roots")
+            && stderr.contains(&canon_parent.display().to_string())
+            && stderr.contains(&canon_dep.display().to_string()),
+        "expected multi-root conflict naming parent and packages/dep, got: {}",
+        stderr
+    );
+
+    // 2. Narrowing to `packages/d*/src/lib.rs` matches ONLY `packages/dep/components/src/lib.rs`
+    //    -> re-roots to `packages/dep` and reports `dep_component_dead`!
+    let sub_only = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "dead",
+            "--path",
+            "packages/d*/src/lib.rs",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sub_only.status.success(),
+        "packages/d*/src/lib.rs failed: {}",
+        String::from_utf8_lossy(&sub_only.stderr)
+    );
+    let sub_json: serde_json::Value = serde_json::from_slice(&sub_only.stdout).unwrap();
+    assert!(
+        sub_json["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("dep_component_dead")
+                && s["file"].as_str() == Some("components/src/lib.rs")),
+        "expected dep_component_dead at components/src/lib.rs: {}",
+        sub_json
+    );
+}
