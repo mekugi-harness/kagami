@@ -19,6 +19,7 @@ fn run_dead(root: &Path, kinds: DeadKinds, scope: DeadScope) -> Vec<(String, Str
             allowlist: HashSet::new(),
             include_clusters: true,
             path_filter: None,
+            exact_paths: None,
             min_confidence: Confidence::Heuristic,
             kinds,
         },
@@ -631,6 +632,7 @@ const modeRef = {} as Mode;
     }
 }
 
+#[cfg(feature = "cli")]
 #[test]
 fn test_cli_dead_kinds_flag() {
     let dir = TempDir::new().unwrap();

@@ -19,10 +19,112 @@ const ROOT_DOC_NAMES: &[&str] = &[
     "claude.md",
 ];
 
+#[derive(Clone, Copy)]
+pub(crate) enum PathExistence<'a> {
+    None,
+    Fs(&'a Path),
+    Virtual {
+        paths: &'a HashSet<String>,
+        text_files: &'a HashMap<String, String>,
+    },
+}
+
+impl<'a> PathExistence<'a> {
+    fn from_root(root: Option<&'a Path>) -> Self {
+        match root {
+            Some(r) => Self::Fs(r),
+            None => Self::None,
+        }
+    }
+
+    fn check_and_watch(
+        self,
+        rel_path: &str,
+        watched: &mut Vec<(String, bool)>,
+        seen_watched: &mut HashSet<String>,
+    ) -> bool {
+        match self {
+            Self::None => false,
+            Self::Fs(r) => {
+                let ex = r.join(rel_path).exists();
+                if seen_watched.insert(rel_path.to_string()) {
+                    watched.push((rel_path.to_string(), ex));
+                }
+                ex
+            }
+            Self::Virtual { paths, .. } => {
+                let trimmed = rel_path.trim_end_matches('/');
+                trimmed.is_empty() || paths.contains(trimmed)
+            }
+        }
+    }
+
+    fn is_file_and_watch(
+        self,
+        rel_path: &str,
+        watched: &mut Vec<(String, bool)>,
+        seen_watched: &mut HashSet<String>,
+    ) -> bool {
+        match self {
+            Self::None => false,
+            Self::Fs(r) => {
+                let ex = r.join(rel_path).is_file();
+                if seen_watched.insert(rel_path.to_string()) {
+                    watched.push((rel_path.to_string(), ex));
+                }
+                ex
+            }
+            Self::Virtual { paths, text_files } => {
+                let trimmed = rel_path.trim_end_matches('/');
+                text_files.contains_key(trimmed) || paths.contains(trimmed)
+            }
+        }
+    }
+
+    fn read_file_and_watch(
+        self,
+        rel_path: &str,
+        watched: &mut Vec<(String, bool)>,
+        seen_watched: &mut HashSet<String>,
+    ) -> Option<String> {
+        match self {
+            Self::None => None,
+            Self::Fs(r) => {
+                let full = r.join(rel_path);
+                let exists = full.is_file();
+                if seen_watched.insert(rel_path.to_string()) {
+                    watched.push((rel_path.to_string(), exists));
+                }
+                if exists {
+                    std::fs::read_to_string(&full).ok()
+                } else {
+                    None
+                }
+            }
+            Self::Virtual { text_files, .. } => {
+                let trimmed = rel_path.trim_end_matches('/');
+                text_files.get(trimmed).cloned()
+            }
+        }
+    }
+
+    fn has_backend(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 /// Mark live Markdown document roots (is_entrypoint = true) according to ADR-0004 §3.B,
 /// returning any package-marker paths checked on disk so cache validation can track them.
 pub fn mark_markdown_roots(
     root: Option<&Path>,
+    symbols: &mut HashMap<String, Symbol>,
+    extra_roots: Option<&GlobSet>,
+) -> Vec<(String, bool)> {
+    mark_markdown_roots_with_paths(PathExistence::from_root(root), symbols, extra_roots)
+}
+
+pub(crate) fn mark_markdown_roots_with_paths(
+    path_check: PathExistence<'_>,
     symbols: &mut HashMap<String, Symbol>,
     extra_roots: Option<&GlobSet>,
 ) -> Vec<(String, bool)> {
@@ -34,7 +136,7 @@ pub fn mark_markdown_roots(
         }
         if is_markdown_root(
             &sym.file,
-            root,
+            path_check,
             extra_roots,
             &mut watched,
             &mut seen_watched,
@@ -47,7 +149,7 @@ pub fn mark_markdown_roots(
 
 fn is_markdown_root(
     rel_path: &str,
-    root: Option<&Path>,
+    path_check: PathExistence<'_>,
     extra_roots: Option<&GlobSet>,
     watched: &mut Vec<(String, bool)>,
     seen_watched: &mut HashSet<String>,
@@ -81,7 +183,7 @@ fn is_markdown_root(
     // 5. Package-root README.md (alongside Cargo.toml, go.mod, package.json, pyproject.toml, or setup.py)
     if file_name.eq_ignore_ascii_case("README.md")
         && let Some((dir, _)) = rel_path.rsplit_once('/')
-        && let Some(repo_root) = root
+        && path_check.has_backend()
     {
         let mut found = false;
         for marker in [
@@ -92,11 +194,7 @@ fn is_markdown_root(
             "setup.py",
         ] {
             let rel_marker = format!("{}/{}", dir, marker);
-            let exists = repo_root.join(&rel_marker).exists();
-            if seen_watched.insert(rel_marker.clone()) {
-                watched.push((rel_marker, exists));
-            }
-            if exists {
+            if path_check.check_and_watch(&rel_marker, watched, seen_watched) {
                 found = true;
             }
         }
@@ -117,6 +215,33 @@ pub struct MarkdownResolutionResult {
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_markdown_graph(
     root: Option<&Path>,
+    extracts: &[FileExtract],
+    known_files: &HashSet<&str>,
+    symbols: &HashMap<String, Symbol>,
+    by_file_name: &HashMap<(&str, &str), String>,
+    by_lang_name: &HashMap<(Language, &str), Vec<String>>,
+    by_lang_qname: &HashMap<(Language, &str), Vec<String>>,
+    rust_crate_src_dirs: &HashMap<String, (String, String)>,
+    edges: &mut Vec<Edge>,
+    seen: &mut FxHashSet<(String, String, EdgeKind)>,
+) -> MarkdownResolutionResult {
+    resolve_markdown_graph_with_paths(
+        PathExistence::from_root(root),
+        extracts,
+        known_files,
+        symbols,
+        by_file_name,
+        by_lang_name,
+        by_lang_qname,
+        rust_crate_src_dirs,
+        edges,
+        seen,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_markdown_graph_with_paths(
+    path_check: PathExistence<'_>,
     extracts: &[FileExtract],
     known_files: &HashSet<&str>,
     symbols: &HashMap<String, Symbol>,
@@ -240,7 +365,7 @@ pub fn resolve_markdown_graph(
         }
     };
 
-    let go_modules = discover_go_modules(root, extracts, &mut watched_paths, &mut seen_watched);
+    let go_modules = discover_go_modules(path_check, extracts, &mut watched_paths, &mut seen_watched);
 
     // 1. Forward linking for every Markdown file
     for ext in extracts {
@@ -352,15 +477,8 @@ pub fn resolve_markdown_graph(
                     push_file_ref(from_symbol_id, &resolved_file, *line, Confidence::Exact);
                 }
             } else {
-                let exists_on_disk = if let Some(r) = root {
-                    let ex = r.join(&resolved_file).exists();
-                    if seen_watched.insert(resolved_file.clone()) {
-                        watched_paths.push((resolved_file.clone(), ex));
-                    }
-                    ex
-                } else {
-                    false
-                };
+                let exists_on_disk =
+                    path_check.check_and_watch(&resolved_file, &mut watched_paths, &mut seen_watched);
                 if !exists_on_disk {
                     push_unresolved(
                         from_symbol_id,
@@ -567,15 +685,8 @@ pub fn resolve_markdown_graph(
                 );
                 continue;
             }
-            let exists_on_disk = if let Some(r) = root {
-                let ex = r.join(&resolved).exists();
-                if seen_watched.insert(resolved.clone()) {
-                    watched_paths.push((resolved.clone(), ex));
-                }
-                ex
-            } else {
-                false
-            };
+            let exists_on_disk =
+                path_check.check_and_watch(&resolved, &mut watched_paths, &mut seen_watched);
             if !exists_on_disk {
                 push_unresolved(
                     from_symbol_id,
@@ -993,7 +1104,7 @@ pub fn resolve_markdown_graph(
             };
             if ext.lang == Language::Go {
                 for doc_id in match_go_embed_docs(
-                    root,
+                    path_check,
                     &ext.file,
                     &imp.raw_path,
                     &doc_by_file,
@@ -1038,14 +1149,14 @@ pub fn resolve_markdown_graph(
 /// Discover Go module root directories and their `module` paths from `go.mod` files.
 /// Returned sorted by longest `mod_dir` first so nested modules win over parent modules.
 fn discover_go_modules(
-    root: Option<&Path>,
+    path_check: PathExistence<'_>,
     extracts: &[FileExtract],
     watched: &mut Vec<(String, bool)>,
     seen_watched: &mut HashSet<String>,
 ) -> Vec<(String, String)> {
-    let Some(repo_root) = root else {
+    if !path_check.has_backend() {
         return Vec::new();
-    };
+    }
     let mut checked_dirs: HashSet<String> = HashSet::new();
     let mut modules: Vec<(String, String)> = Vec::new();
 
@@ -1067,13 +1178,7 @@ fn discover_go_modules(
             } else {
                 format!("{}/go.mod", dir)
             };
-            let full = repo_root.join(&rel_mod);
-            let exists = full.is_file();
-            if seen_watched.insert(rel_mod.clone()) {
-                watched.push((rel_mod, exists));
-            }
-            if exists
-                && let Ok(content) = std::fs::read_to_string(&full)
+            if let Some(content) = path_check.read_file_and_watch(&rel_mod, watched, seen_watched)
                 && let Some(mod_path) = parse_go_mod_module_path(&content)
             {
                 modules.push((dir.clone(), mod_path));
@@ -1112,15 +1217,15 @@ fn parse_go_mod_module_path(content: &str) -> Option<String> {
 /// subdirectory strictly below the embedding Go file's directory). Go's `//go:embed` skips
 /// subdirectories containing their own `go.mod`.
 fn crosses_nested_go_module(
-    root: Option<&Path>,
+    path_check: PathExistence<'_>,
     embed_dir: &str,
     doc_file: &str,
     watched: &mut Vec<(String, bool)>,
     seen_watched: &mut HashSet<String>,
 ) -> bool {
-    let Some(repo_root) = root else {
+    if !path_check.has_backend() {
         return false;
-    };
+    }
     let rel = if embed_dir.is_empty() {
         doc_file
     } else if let Some(rest) = doc_file.strip_prefix(&format!("{}/", embed_dir)) {
@@ -1137,11 +1242,7 @@ fn crosses_nested_go_module(
         }
         acc.push_str(seg);
         let rel_mod = format!("{}/go.mod", acc);
-        let exists = repo_root.join(&rel_mod).is_file();
-        if seen_watched.insert(rel_mod.clone()) {
-            watched.push((rel_mod, exists));
-        }
-        if exists {
+        if path_check.is_file_and_watch(&rel_mod, watched, seen_watched) {
             return true;
         }
     }
@@ -1151,7 +1252,7 @@ fn crosses_nested_go_module(
 /// Match a Go `//go:embed` pattern (literal file, directory, or Go `path.Match` glob)
 /// against indexed Markdown documents, respecting Go's nested-module exclusion rule.
 fn match_go_embed_docs<'a>(
-    root: Option<&Path>,
+    path_check: PathExistence<'_>,
     current_file: &str,
     raw_pattern: &str,
     doc_by_file: &HashMap<&str, &'a str>,
@@ -1172,7 +1273,7 @@ fn match_go_embed_docs<'a>(
 
     if !is_glob {
         if let Some(&doc_id) = doc_by_file.get(pat_norm.as_str())
-            && !crosses_nested_go_module(root, embed_dir, &pat_norm, watched, seen_watched)
+            && !crosses_nested_go_module(path_check, embed_dir, &pat_norm, watched, seen_watched)
         {
             matched.push((pat_norm.as_str(), doc_id));
         }
@@ -1183,7 +1284,7 @@ fn match_go_embed_docs<'a>(
                     || !tail
                         .split('/')
                         .any(|seg| seg.starts_with('.') || seg.starts_with('_')))
-                && !crosses_nested_go_module(root, embed_dir, doc_file, watched, seen_watched)
+                && !crosses_nested_go_module(path_check, embed_dir, doc_file, watched, seen_watched)
             {
                 matched.push((doc_file, doc_id));
             }
@@ -1194,7 +1295,13 @@ fn match_go_embed_docs<'a>(
             let matcher = glob.compile_matcher();
             for (&doc_file, &doc_id) in doc_by_file {
                 if matcher.is_match(doc_file) {
-                    if !crosses_nested_go_module(root, embed_dir, doc_file, watched, seen_watched) {
+                    if !crosses_nested_go_module(
+                        path_check,
+                        embed_dir,
+                        doc_file,
+                        watched,
+                        seen_watched,
+                    ) {
                         matched.push((doc_file, doc_id));
                     }
                     continue;
@@ -1211,7 +1318,7 @@ fn match_go_embed_docs<'a>(
                                     .any(|seg| seg.starts_with('.') || seg.starts_with('_')))
                         {
                             if !crosses_nested_go_module(
-                                root,
+                                path_check,
                                 embed_dir,
                                 doc_file,
                                 watched,

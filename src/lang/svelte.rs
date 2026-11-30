@@ -1,4 +1,4 @@
-use crate::lang::make_symbol_id;
+use crate::lang::{CancelledError, ParseControl, make_symbol_id};
 use crate::lang::ts_js::{self, TemplateExpr, TemplateExprKind, TsRefContext};
 use crate::model::{EdgeKind, FileExtract, Language, RawRef, Span, Symbol, SymbolKind, Visibility};
 use anyhow::Result;
@@ -13,6 +13,18 @@ struct ScriptBlock {
 }
 
 pub fn extract(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtract> {
+    extract_with_control(rel_path, src, blake3_hex, ParseControl::default())
+}
+
+pub fn extract_with_control(
+    rel_path: &str,
+    src: &str,
+    blake3_hex: String,
+    control: ParseControl<'_>,
+) -> Result<FileExtract> {
+    if control.is_cancelled() {
+        return Err(CancelledError.into());
+    }
     let comp_name = Path::new(rel_path)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -81,7 +93,12 @@ pub fn extract(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtr
     };
     for sb in &script_blocks {
         let script_src = &src[sb.body_start..sb.body_end];
-        let _ = ts_js::collect_svelte_script_context(rel_path, script_src, &mut shared_ctx);
+        if let Err(err) =
+            ts_js::collect_svelte_script_context(rel_path, script_src, &mut shared_ctx, control)
+            && (err.is::<CancelledError>() || control.is_cancelled())
+        {
+            return Err(CancelledError.into());
+        }
     }
 
     // 3. Scan template markup for component tags, bind:this bindings, directives, and expressions
@@ -97,18 +114,30 @@ pub fn extract(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtr
         &mut bind_this_map,
     );
     shared_ctx.svelte_bind_this.extend(bind_this_map);
+    if control.is_cancelled() {
+        return Err(CancelledError.into());
+    }
 
     // 4. Extract <script> blocks with shared context (including bind:this component bindings)
     for sb in &script_blocks {
         let script_src = &src[sb.body_start..sb.body_end];
-        if let Ok(mut sub) = ts_js::extract_with_context(
+        let sub = match ts_js::extract_with_context(
             rel_path,
             script_src,
             String::new(),
             Language::Svelte,
             sb.line_offset,
             Some(&shared_ctx),
+            control,
         ) {
+            Ok(sub) => sub,
+            Err(err) if err.is::<CancelledError>() || control.is_cancelled() => {
+                return Err(CancelledError.into());
+            }
+            Err(_) => continue,
+        };
+        {
+            let mut sub = sub;
             let mut renamed_mod_id: Option<(String, String)> = None;
             for sym in &mut sub.symbols {
                 if sym.kind == SymbolKind::Script && sym.name == "<module>" {
@@ -155,13 +184,17 @@ pub fn extract(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtr
     }
 
     // 5. Parse all collected Svelte 5 template expressions via TypeScript parser
-    let _ = ts_js::extract_template_exprs(
+    if let Err(err) = ts_js::extract_template_exprs(
         &comp_id,
         &template_exprs,
         &shared_ctx,
         &mut refs,
         &mut bridges,
-    );
+        control,
+    ) && (err.is::<CancelledError>() || control.is_cancelled())
+    {
+        return Err(CancelledError.into());
+    }
 
     let md_imports = crate::lang::extract_ts_md_imports(&imports, src, 0, Some(&comp_id));
     Ok(FileExtract {

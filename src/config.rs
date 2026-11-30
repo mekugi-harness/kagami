@@ -94,7 +94,11 @@ impl KagamiConfig {
             return Ok(Self::default());
         }
         let text = fs::read_to_string(&path)?;
-        let cfg: Self = toml::from_str(&text)?;
+        Self::parse(&text)
+    }
+
+    pub fn parse(toml_str: &str) -> Result<Self> {
+        let cfg: Self = toml::from_str(toml_str)?;
         Ok(cfg)
     }
 
@@ -111,21 +115,8 @@ impl KagamiConfig {
     }
 }
 
-pub fn load_allowlist(root: &Path, explicit: Option<&Path>) -> HashSet<String> {
+pub fn parse_allowlist(content: &str) -> HashSet<String> {
     let mut set = HashSet::new();
-    let candidate: Option<PathBuf> = explicit
-        .map(|p| if p.is_absolute() { p.to_path_buf() } else { root.join(p) })
-        .or_else(|| {
-            let default = root.join(".deadcode-allowlist");
-            if default.exists() { Some(default) } else { None }
-        });
-
-    let Some(path) = candidate else {
-        return set;
-    };
-    let Ok(content) = fs::read_to_string(path) else {
-        return set;
-    };
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -136,21 +127,183 @@ pub fn load_allowlist(root: &Path, explicit: Option<&Path>) -> HashSet<String> {
     set
 }
 
+pub fn load_allowlist(root: &Path, explicit: Option<&Path>) -> HashSet<String> {
+    let candidate: Option<PathBuf> = explicit
+        .map(|p| if p.is_absolute() { p.to_path_buf() } else { root.join(p) })
+        .or_else(|| {
+            let default = root.join(".deadcode-allowlist");
+            if default.exists() { Some(default) } else { None }
+        });
+
+    let Some(path) = candidate else {
+        return HashSet::new();
+    };
+    let Ok(content) = fs::read_to_string(path) else {
+        return HashSet::new();
+    };
+    parse_allowlist(&content)
+}
+
+pub fn normalize_rel_path(path: &str) -> String {
+    let mut s = path.replace('\\', "/");
+    while let Some(stripped) = s.strip_prefix("./") {
+        s = stripped.to_string();
+    }
+    s
+}
+
+pub fn escape_glob_literal(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 8);
+    for ch in path.chars() {
+        match ch {
+            '*' | '?' | '[' | ']' | '{' | '}' => {
+                out.push('[');
+                out.push(ch);
+                out.push(']');
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub fn matches_path_scope(
+    path: &str,
+    glob: Option<&GlobSet>,
+    exact: Option<&HashSet<String>>,
+) -> bool {
+    match (glob, exact) {
+        (None, None) => true,
+        (Some(gs), None) => gs.is_match(path),
+        (None, Some(set)) => set.contains(path),
+        (Some(gs), Some(set)) => gs.is_match(path) || set.contains(path),
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedPathFilter {
+    pub glob: Option<GlobSet>,
+    pub exact: Option<HashSet<String>>,
+}
+
+impl ResolvedPathFilter {
+    pub fn is_empty(&self) -> bool {
+        self.glob.is_none() && self.exact.is_none()
+    }
+
+    pub fn matches(&self, path: &str) -> bool {
+        matches_path_scope(path, self.glob.as_ref(), self.exact.as_ref())
+    }
+}
+
+pub fn resolve_path_filters(
+    root: Option<&Path>,
+    patterns: &[String],
+) -> Result<ResolvedPathFilter> {
+    if patterns.is_empty() {
+        return Ok(ResolvedPathFilter::default());
+    }
+    let mut glob_builder = GlobSetBuilder::new();
+    let mut has_glob = false;
+    let mut exact = HashSet::new();
+
+    for pat in patterns {
+        let norm = normalize_rel_path(pat);
+        let trimmed = norm.trim_end_matches('/');
+
+        if let Some(r) = root
+            && !trimmed.is_empty()
+        {
+            let candidate = r.join(trimmed);
+            if !norm.ends_with('/') && candidate.is_file() {
+                exact.insert(trimmed.to_string());
+                continue;
+            }
+            if candidate.is_dir() {
+                glob_builder.add(Glob::new(&format!("{}/**", escape_glob_literal(trimmed)))?);
+                has_glob = true;
+                continue;
+            }
+        }
+
+        if norm.ends_with('/') {
+            if !norm.contains('*') && !norm.contains('?') {
+                let escaped_dir = format!("{}/**", escape_glob_literal(trimmed));
+                glob_builder.add(Glob::new(&escaped_dir)?);
+                has_glob = true;
+                if norm.contains('{') && norm.contains(',')
+                    && let Ok(g) = Glob::new(&format!("{}**", norm))
+                {
+                    glob_builder.add(g);
+                }
+            } else {
+                glob_builder.add(Glob::new(&format!("{}**", norm))?);
+                has_glob = true;
+            }
+        } else if !norm.contains('*') && !norm.contains('?') {
+            if norm.contains('{') && norm.contains(',') {
+                glob_builder.add(Glob::new(&norm)?);
+                glob_builder.add(Glob::new(&format!("{}/**", trimmed))?);
+                has_glob = true;
+            } else {
+                exact.insert(norm.clone());
+                if !trimmed.is_empty() {
+                    glob_builder.add(Glob::new(&format!("{}/**", escape_glob_literal(trimmed)))?);
+                    has_glob = true;
+                }
+            }
+        } else {
+            glob_builder.add(Glob::new(&norm)?);
+            has_glob = true;
+        }
+    }
+
+    Ok(ResolvedPathFilter {
+        glob: if has_glob {
+            Some(glob_builder.build()?)
+        } else {
+            None
+        },
+        exact: if exact.is_empty() { None } else { Some(exact) },
+    })
+}
+
 pub fn build_path_filter(patterns: &[String]) -> Result<Option<GlobSet>> {
     if patterns.is_empty() {
         return Ok(None);
     }
     let mut builder = GlobSetBuilder::new();
     for pat in patterns {
-        let norm = if pat.ends_with('/') {
-            format!("{}**", pat)
-        } else if !pat.contains('*') && !pat.contains('?') {
-            builder.add(Glob::new(pat)?);
-            format!("{}/**", pat.trim_end_matches('/'))
+        let norm = normalize_rel_path(pat);
+        let trimmed = norm.trim_end_matches('/');
+        if norm.ends_with('/') {
+            if !norm.contains('*') && !norm.contains('?') {
+                builder.add(Glob::new(&format!("{}/**", escape_glob_literal(trimmed)))?);
+                if norm.contains('{') && norm.contains(',')
+                    && let Ok(g) = Glob::new(&format!("{}**", norm))
+                {
+                    builder.add(g);
+                }
+            } else {
+                builder.add(Glob::new(&format!("{}**", norm))?);
+            }
+        } else if !norm.contains('*') && !norm.contains('?') {
+            let escaped = escape_glob_literal(&norm);
+            builder.add(Glob::new(&escaped)?);
+            if !trimmed.is_empty() {
+                builder.add(Glob::new(&format!("{}/**", escape_glob_literal(trimmed)))?);
+            }
+            if norm.contains('{') && norm.contains(',')
+                && let Ok(g) = Glob::new(&norm)
+            {
+                builder.add(g);
+                if let Ok(gdir) = Glob::new(&format!("{}/**", trimmed)) {
+                    builder.add(gdir);
+                }
+            }
         } else {
-            pat.clone()
-        };
-        builder.add(Glob::new(&norm)?);
+            builder.add(Glob::new(&norm)?);
+        }
     }
     Ok(Some(builder.build()?))
 }

@@ -18,6 +18,7 @@ fn dead_opts(kinds: DeadKinds) -> DeadOptions {
         allowlist: HashSet::new(),
         include_clusters: true,
         path_filter: None,
+        exact_paths: None,
         min_confidence: Confidence::Heuristic,
         kinds,
     }

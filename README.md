@@ -63,10 +63,28 @@ kagami --scip index.scip blast-radius src/main.rs main
 kagami --scip go.scip --scip rust.scip.json dead
 ```
 
+### As a Rust Library
+
+Depend on `kagami` with `default-features = false` to omit the `cli` (`clap`)
+dependency and index in-memory file sources (for example pinned git commits)
+without disk cache side effects:
+
+```toml
+kagami = { git = "https://github.com/mekugi-harness/kagami", default-features = false }
+```
+
+Use `CodeGraph::build_from_sources` with `SourceBuildOptions` (supporting
+in-memory `Cargo.toml` manifests, `MarkdownConfig`, virtual `known_paths`,
+cooperative `&AtomicBool` cancellation, and per-parse `parse_timeout_micros`),
+along with `DeadOptions::exact_paths` and `SimilarOptions::focus_paths` for
+literal path scoping.
+
 ### Common Global Flags
 
 - `--root <dir>` — Repository root (default: `.`).
-- `--path <glob>` — Repeatable relative path glob filter restricting reported results.
+- `--path <path-or-glob>`: Repeatable relative path or glob filter restricting
+  reported results (supports literal bracket paths like `[id]`; `dead` and
+  `similar` index the full repository and post-filter results).
 - `--no-cache` — Bypass the incremental binary caches under `.kagami/` (`cache.bin`, `manifest.bin`, `graph.bin`).
 - `--scip <path>` — Repeatable SCIP index file (`.scip` or `.scip.json`).
 - `--format <md|json>` — Output format (default: `md`).

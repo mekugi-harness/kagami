@@ -261,6 +261,7 @@ echo ok
             allowlist: allow,
             include_clusters: true,
             path_filter: build_path_filter(&[]).unwrap(),
+            exact_paths: None,
             min_confidence: Confidence::Heuristic,
             kinds: DeadKinds::Callables,
         },
@@ -284,6 +285,7 @@ echo ok
             limit: 50,
             langs: None,
             include_docs: true,
+            ..Default::default()
         },
     );
 }

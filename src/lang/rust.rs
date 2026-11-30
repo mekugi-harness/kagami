@@ -1,7 +1,7 @@
 use crate::ir::{IrFunc, IrNode, LitClass, LoopKind, OpClass};
 use crate::lang::{
-    literal_node, looks_like_wire_method, make_symbol_id, map_binop, map_unop, node_span,
-    node_text, strip_quotes,
+    ParseControl, literal_node, looks_like_wire_method, make_symbol_id, map_binop, map_unop,
+    node_span, node_text, parse_failure_to_anyhow, parse_with_control, strip_quotes,
 };
 use crate::model::{
     BridgeHint, BridgeKind, BridgeRole, Confidence, EdgeKind, FileExtract, Language, RawRef,
@@ -84,11 +84,19 @@ impl RustLocalEnv {
 }
 
 pub fn extract(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtract> {
+    extract_with_control(rel_path, src, blake3_hex, ParseControl::default())
+}
+
+pub fn extract_with_control(
+    rel_path: &str,
+    src: &str,
+    blake3_hex: String,
+    control: ParseControl<'_>,
+) -> Result<FileExtract> {
     let mut parser = Parser::new();
     parser.set_language(&tree_sitter_rust::LANGUAGE.into())?;
-    let tree = parser
-        .parse(src, None)
-        .ok_or_else(|| anyhow::anyhow!("failed to parse Rust file {}", rel_path))?;
+    let tree = parse_with_control(&mut parser, src, control)
+        .map_err(|err| parse_failure_to_anyhow(err, "Rust", rel_path, control))?;
 
     let is_test_file = rel_path.starts_with("tests/")
         || rel_path.contains("/tests/")
