@@ -1,6 +1,9 @@
 use crate::config::MarkdownConfig;
 use crate::ir::{IrFunc, IrNode};
-use crate::lang::{bash, go, justfile, looks_like_wire_method, make_symbol_id, rust, ts_js};
+use crate::lang::{
+    CancelledError, ParseControl, bash, go, justfile, looks_like_wire_method, make_symbol_id,
+    rust, ts_js,
+};
 use crate::model::{
     BridgeHint, BridgeKind, BridgeRole, Confidence, DocUnit, FileExtract, Language, RawDocRef,
     Span, Symbol, SymbolKind, Visibility,
@@ -88,6 +91,19 @@ pub fn extract(
     blake3_hex: String,
     cfg: &MarkdownConfig,
 ) -> Result<FileExtract> {
+    extract_with_control(rel_path, src, blake3_hex, cfg, ParseControl::default())
+}
+
+pub fn extract_with_control(
+    rel_path: &str,
+    src: &str,
+    blake3_hex: String,
+    cfg: &MarkdownConfig,
+    control: ParseControl<'_>,
+) -> Result<FileExtract> {
+    if control.is_cancelled() {
+        return Err(CancelledError.into());
+    }
     let total_lines = src.lines().count().max(1);
     let line_starts = build_line_starts(src);
 
@@ -124,6 +140,9 @@ pub fn extract(
         let mut used_slugs: HashSet<String> = HashSet::new();
         let mut in_heading: Option<(u8, usize, String)> = None;
         for (event, range) in Parser::new_ext(src, options).into_offset_iter() {
+            if control.is_cancelled() {
+                return Err(CancelledError.into());
+            }
             match event {
                 Event::Start(Tag::Heading { level, .. }) => {
                     let start_line = line_of(&line_starts, range.start);
@@ -269,6 +288,9 @@ pub fn extract(
     let mut fence_counter_by_section: HashMap<String, usize> = HashMap::new();
 
     for (event, range) in Parser::new_ext(src, options).into_offset_iter() {
+        if control.is_cancelled() {
+            return Err(CancelledError.into());
+        }
         let ev_line = line_of(&line_starts, range.start);
         match event {
             Event::Start(Tag::MetadataBlock(MetadataBlockKind::YamlStyle)) => {
@@ -335,7 +357,8 @@ pub fn extract(
                         &mut doc_refs,
                         &mut bridges,
                         &mut ir_funcs,
-                    );
+                        control,
+                    )?;
                 }
                 fence_info.clear();
                 fence_body.clear();
@@ -840,12 +863,16 @@ fn extract_fenced_code_block(
     doc_refs: &mut Vec<RawDocRef>,
     bridges: &mut Vec<BridgeHint>,
     ir_funcs: &mut Vec<IrFunc>,
-) {
+    control: ParseControl<'_>,
+) -> Result<()> {
+    if control.is_cancelled() {
+        return Err(CancelledError.into());
+    }
     if body.trim().is_empty() {
-        return;
+        return Ok(());
     }
     let Some(lang_token) = fence_primary_lang(info) else {
-        return;
+        return Ok(());
     };
     let lang_lower = lang_token.to_ascii_lowercase();
     // fence_start_line is the opening fence line; body line 1 is fence_start_line + 1 -> offset = fence_start_line.
@@ -853,195 +880,65 @@ fn extract_fenced_code_block(
 
     match lang_lower.as_str() {
         "sh" | "bash" | "shell" | "zsh" => {
-            if let Ok(sub) =
-                bash::extract(rel_path, body, String::new(), line_offset, Some(owner_id))
-            {
-                for mut b in sub.bridges {
-                    b.from_symbol_id = owner_id.to_string();
-                    b.role = BridgeRole::Consumer;
-                    bridges.push(b);
-                }
-                if !sub.ir_funcs.is_empty() {
-                    for (fi, mut f) in sub.ir_funcs.into_iter().enumerate() {
-                        f.symbol_id = owner_id.to_string();
-                        f.name = if fi == 0 {
-                            format!("{}#fence[{}]", owner_qname, fence_idx)
-                        } else {
-                            format!("{}#fence[{}]::{}", owner_qname, fence_idx, f.name)
-                        };
-                        f.file = rel_path.to_string();
-                        f.is_doc_fence = true;
-                        ir_funcs.push(f);
+            match bash::extract_with_control(
+                rel_path,
+                body,
+                String::new(),
+                line_offset,
+                Some(owner_id),
+                control,
+            ) {
+                Ok(sub) => {
+                    for mut b in sub.bridges {
+                        b.from_symbol_id = owner_id.to_string();
+                        b.role = BridgeRole::Consumer;
+                        bridges.push(b);
                     }
-                } else if let Some(top_ir) = lower_top_level_bash_fence(
-                    rel_path,
-                    body,
-                    line_offset,
-                    owner_id,
-                    owner_qname,
-                    fence_idx,
-                ) {
-                    ir_funcs.push(top_ir);
+                    if !sub.ir_funcs.is_empty() {
+                        for (fi, mut f) in sub.ir_funcs.into_iter().enumerate() {
+                            f.symbol_id = owner_id.to_string();
+                            f.name = if fi == 0 {
+                                format!("{}#fence[{}]", owner_qname, fence_idx)
+                            } else {
+                                format!("{}#fence[{}]::{}", owner_qname, fence_idx, f.name)
+                            };
+                            f.file = rel_path.to_string();
+                            f.is_doc_fence = true;
+                            ir_funcs.push(f);
+                        }
+                    } else if let Some(top_ir) = lower_top_level_bash_fence(
+                        rel_path,
+                        body,
+                        line_offset,
+                        owner_id,
+                        owner_qname,
+                        fence_idx,
+                        control,
+                    )? {
+                        ir_funcs.push(top_ir);
+                    }
                 }
+                Err(err) if err.is::<CancelledError>() || control.is_cancelled() => {
+                    return Err(CancelledError.into());
+                }
+                Err(_) => {}
             }
         }
         "just" | "justfile" => {
             let mut got_just = false;
-            if let Ok(sub) = justfile::extract(rel_path, body, String::new()) {
-                if !sub.symbols.is_empty() || !sub.ir_funcs.is_empty() {
-                    got_just = true;
-                }
-                for mut b in sub.bridges {
-                    if b.role == BridgeRole::Producer {
-                        continue;
+            match justfile::extract_with_control(rel_path, body, String::new(), control) {
+                Ok(sub) => {
+                    if !sub.symbols.is_empty() || !sub.ir_funcs.is_empty() {
+                        got_just = true;
                     }
-                    b.from_symbol_id = owner_id.to_string();
-                    b.line += line_offset;
-                    bridges.push(b);
-                }
-                for (fi, mut f) in sub.ir_funcs.into_iter().enumerate() {
-                    f.symbol_id = owner_id.to_string();
-                    f.name = if fi == 0 {
-                        format!("{}#fence[{}]", owner_qname, fence_idx)
-                    } else {
-                        format!("{}#fence[{}]::{}", owner_qname, fence_idx, f.name)
-                    };
-                    f.file = rel_path.to_string();
-                    f.span.start_line += line_offset;
-                    f.span.end_line += line_offset;
-                    f.is_doc_fence = true;
-                    ir_funcs.push(f);
-                }
-            }
-            if !got_just
-                && let Ok(sub) =
-                    bash::extract(rel_path, body, String::new(), line_offset, Some(owner_id))
-            {
-                for mut b in sub.bridges {
-                    b.from_symbol_id = owner_id.to_string();
-                    b.role = BridgeRole::Consumer;
-                    bridges.push(b);
-                }
-            }
-        }
-        "rust" | "rs" | "go" | "ts" | "tsx" | "typescript" | "js" | "jsx" | "javascript" => {
-            let (fence_lang, sub_res) = match lang_lower.as_str() {
-                "rust" | "rs" => (Language::Rust, rust::extract(rel_path, body, String::new())),
-                "go" => (Language::Go, go::extract(rel_path, body, String::new())),
-                "ts" | "tsx" | "typescript" => (
-                    Language::TypeScript,
-                    ts_js::extract(rel_path, body, String::new(), Language::TypeScript, 0),
-                ),
-                _ => (
-                    Language::JavaScript,
-                    ts_js::extract(rel_path, body, String::new(), Language::JavaScript, 0),
-                ),
-            };
-            if let Ok(sub) = sub_res {
-                // Snippet-local declarations are NEVER registered as repo symbols.
-                let mut local_names: HashSet<String> =
-                    sub.symbols.iter().map(|s| s.name.clone()).collect();
-
-                // Map imported local bindings to their module/package qualifiers so fenced
-                // `use` / `import` statements (including function-local Rust `use` statements)
-                // resolve deterministically at `Resolved` confidence.
-                let mut rust_use_map: HashMap<String, (String, String)> = HashMap::new();
-                let mut rust_local_mods: HashSet<String> = HashSet::new();
-                if fence_lang == Language::Rust {
-                    let (fence_uses, local_mods) = extract_rust_fence_uses_and_mods(body);
-                    rust_local_mods = local_mods;
-                    for (local_name, target_path, use_line) in fence_uses {
-                        if local_name == "*" || local_name == "self" || target_path.is_empty() {
+                    for mut b in sub.bridges {
+                        if b.role == BridgeRole::Producer {
                             continue;
                         }
-                        if let Some((mod_path, orig_name)) = target_path.rsplit_once("::")
-                            && !mod_path.is_empty()
-                            && !orig_name.is_empty()
-                            && orig_name != "*"
-                            && orig_name != "self"
-                        {
-                            let root_mod = mod_path
-                                .split("::")
-                                .find(|s| !matches!(*s, "" | "crate" | "self" | "super"))
-                                .unwrap_or("");
-                            if !mod_path.starts_with("::") && rust_local_mods.contains(root_mod) {
-                                local_names.insert(local_name);
-                                continue;
-                            }
-                            doc_refs.push(RawDocRef::FenceRef {
-                                from_symbol_id: owner_id.to_string(),
-                                lang: Language::Rust,
-                                target_name: orig_name.to_string(),
-                                qualifier: Some(mod_path.to_string()),
-                                line: use_line + line_offset,
-                            });
-                            rust_use_map
-                                .insert(local_name, (mod_path.to_string(), orig_name.to_string()));
-                        }
+                        b.from_symbol_id = owner_id.to_string();
+                        b.line += line_offset;
+                        bridges.push(b);
                     }
-                }
-
-                let mut go_import_aliases: HashMap<String, String> = HashMap::new();
-                if fence_lang == Language::Go {
-                    for imp in &sub.imports {
-                        if let Some((alias, path)) = imp.split_once('=') {
-                            go_import_aliases.insert(alias.to_string(), path.to_string());
-                        } else if let Some(last) = imp.rsplit('/').next() {
-                            go_import_aliases.insert(last.to_string(), imp.clone());
-                            if last.starts_with('v')
-                                && last[1..].chars().all(|c| c.is_ascii_digit())
-                                && let Some(prev) = imp.rsplit('/').nth(1)
-                            {
-                                go_import_aliases.insert(prev.to_string(), imp.clone());
-                            }
-                        }
-                    }
-                }
-
-                for r in sub.refs {
-                    if r.qualifier.is_none() && local_names.contains(&r.target_name) {
-                        continue;
-                    }
-                    if fence_lang == Language::Rust
-                        && let Some(ref q) = r.qualifier
-                        && !q.starts_with("::")
-                    {
-                        let root_mod = q
-                            .split("::")
-                            .find(|s| !matches!(*s, "" | "crate" | "self" | "super"))
-                            .unwrap_or("");
-                        if rust_local_mods.contains(root_mod) {
-                            continue;
-                        }
-                    }
-                    let (target_name, qualifier) = if fence_lang == Language::Rust
-                        && r.qualifier.is_none()
-                        && let Some((mod_path, orig_name)) = rust_use_map.get(&r.target_name)
-                    {
-                        (orig_name.clone(), Some(mod_path.clone()))
-                    } else if fence_lang == Language::Go
-                        && let Some(ref q) = r.qualifier
-                        && let Some(imp_path) = go_import_aliases.get(q)
-                    {
-                        (r.target_name, Some(imp_path.clone()))
-                    } else {
-                        (r.target_name, r.qualifier)
-                    };
-                    doc_refs.push(RawDocRef::FenceRef {
-                        from_symbol_id: owner_id.to_string(),
-                        lang: fence_lang,
-                        target_name,
-                        qualifier,
-                        line: r.line + line_offset,
-                    });
-                }
-                for mut b in sub.bridges {
-                    b.from_symbol_id = owner_id.to_string();
-                    b.role = BridgeRole::Consumer;
-                    b.line += line_offset;
-                    bridges.push(b);
-                }
-                if !sub.ir_funcs.is_empty() {
                     for (fi, mut f) in sub.ir_funcs.into_iter().enumerate() {
                         f.symbol_id = owner_id.to_string();
                         f.name = if fi == 0 {
@@ -1055,25 +952,218 @@ fn extract_fenced_code_block(
                         f.is_doc_fence = true;
                         ir_funcs.push(f);
                     }
-                } else if let Some(top_ir) = lower_statement_only_code_fence(
-                    rel_path,
-                    fence_lang,
-                    body,
-                    line_offset,
-                    owner_id,
-                    owner_qname,
-                    fence_idx,
-                ) {
-                    ir_funcs.push(top_ir);
                 }
+                Err(err) if err.is::<CancelledError>() || control.is_cancelled() => {
+                    return Err(CancelledError.into());
+                }
+                Err(_) => {}
+            }
+            if !got_just {
+                match bash::extract_with_control(
+                    rel_path,
+                    body,
+                    String::new(),
+                    line_offset,
+                    Some(owner_id),
+                    control,
+                ) {
+                    Ok(sub) => {
+                        for mut b in sub.bridges {
+                            b.from_symbol_id = owner_id.to_string();
+                            b.role = BridgeRole::Consumer;
+                            bridges.push(b);
+                        }
+                    }
+                    Err(err) if err.is::<CancelledError>() || control.is_cancelled() => {
+                        return Err(CancelledError.into());
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        "rust" | "rs" | "go" | "ts" | "tsx" | "typescript" | "js" | "jsx" | "javascript" => {
+            let (fence_lang, sub_res) = match lang_lower.as_str() {
+                "rust" | "rs" => (
+                    Language::Rust,
+                    rust::extract_with_control(rel_path, body, String::new(), control),
+                ),
+                "go" => (
+                    Language::Go,
+                    go::extract_with_control(rel_path, body, String::new(), control),
+                ),
+                "ts" | "tsx" | "typescript" => (
+                    Language::TypeScript,
+                    ts_js::extract_with_control(
+                        rel_path,
+                        body,
+                        String::new(),
+                        Language::TypeScript,
+                        0,
+                        control,
+                    ),
+                ),
+                _ => (
+                    Language::JavaScript,
+                    ts_js::extract_with_control(
+                        rel_path,
+                        body,
+                        String::new(),
+                        Language::JavaScript,
+                        0,
+                        control,
+                    ),
+                ),
+            };
+            match sub_res {
+                Ok(sub) => {
+                    // Snippet-local declarations are NEVER registered as repo symbols.
+                    let mut local_names: HashSet<String> =
+                        sub.symbols.iter().map(|s| s.name.clone()).collect();
+
+                    // Map imported local bindings to their module/package qualifiers so fenced
+                    // `use` / `import` statements (including function-local Rust `use` statements)
+                    // resolve deterministically at `Resolved` confidence.
+                    let mut rust_use_map: HashMap<String, (String, String)> = HashMap::new();
+                    let mut rust_local_mods: HashSet<String> = HashSet::new();
+                    if fence_lang == Language::Rust {
+                        let (fence_uses, local_mods) =
+                            extract_rust_fence_uses_and_mods(body, control)?;
+                        rust_local_mods = local_mods;
+                        for (local_name, target_path, use_line) in fence_uses {
+                            if local_name == "*" || local_name == "self" || target_path.is_empty() {
+                                continue;
+                            }
+                            if let Some((mod_path, orig_name)) = target_path.rsplit_once("::")
+                                && !mod_path.is_empty()
+                                && !orig_name.is_empty()
+                                && orig_name != "*"
+                                && orig_name != "self"
+                            {
+                                let root_mod = mod_path
+                                    .split("::")
+                                    .find(|s| !matches!(*s, "" | "crate" | "self" | "super"))
+                                    .unwrap_or("");
+                                if !mod_path.starts_with("::") && rust_local_mods.contains(root_mod)
+                                {
+                                    local_names.insert(local_name);
+                                    continue;
+                                }
+                                doc_refs.push(RawDocRef::FenceRef {
+                                    from_symbol_id: owner_id.to_string(),
+                                    lang: Language::Rust,
+                                    target_name: orig_name.to_string(),
+                                    qualifier: Some(mod_path.to_string()),
+                                    line: use_line + line_offset,
+                                });
+                                rust_use_map.insert(
+                                    local_name,
+                                    (mod_path.to_string(), orig_name.to_string()),
+                                );
+                            }
+                        }
+                    }
+
+                    let mut go_import_aliases: HashMap<String, String> = HashMap::new();
+                    if fence_lang == Language::Go {
+                        for imp in &sub.imports {
+                            if let Some((alias, path)) = imp.split_once('=') {
+                                go_import_aliases.insert(alias.to_string(), path.to_string());
+                            } else if let Some(last) = imp.rsplit('/').next() {
+                                go_import_aliases.insert(last.to_string(), imp.clone());
+                                if last.starts_with('v')
+                                    && last[1..].chars().all(|c| c.is_ascii_digit())
+                                    && let Some(prev) = imp.rsplit('/').nth(1)
+                                {
+                                    go_import_aliases.insert(prev.to_string(), imp.clone());
+                                }
+                            }
+                        }
+                    }
+
+                    for r in sub.refs {
+                        if r.qualifier.is_none() && local_names.contains(&r.target_name) {
+                            continue;
+                        }
+                        if fence_lang == Language::Rust
+                            && let Some(ref q) = r.qualifier
+                            && !q.starts_with("::")
+                        {
+                            let root_mod = q
+                                .split("::")
+                                .find(|s| !matches!(*s, "" | "crate" | "self" | "super"))
+                                .unwrap_or("");
+                            if rust_local_mods.contains(root_mod) {
+                                continue;
+                            }
+                        }
+                        let (target_name, qualifier) = if fence_lang == Language::Rust
+                            && r.qualifier.is_none()
+                            && let Some((mod_path, orig_name)) = rust_use_map.get(&r.target_name)
+                        {
+                            (orig_name.clone(), Some(mod_path.clone()))
+                        } else if fence_lang == Language::Go
+                            && let Some(ref q) = r.qualifier
+                            && let Some(imp_path) = go_import_aliases.get(q)
+                        {
+                            (r.target_name, Some(imp_path.clone()))
+                        } else {
+                            (r.target_name, r.qualifier)
+                        };
+                        doc_refs.push(RawDocRef::FenceRef {
+                            from_symbol_id: owner_id.to_string(),
+                            lang: fence_lang,
+                            target_name,
+                            qualifier,
+                            line: r.line + line_offset,
+                        });
+                    }
+                    for mut b in sub.bridges {
+                        b.from_symbol_id = owner_id.to_string();
+                        b.role = BridgeRole::Consumer;
+                        b.line += line_offset;
+                        bridges.push(b);
+                    }
+                    if !sub.ir_funcs.is_empty() {
+                        for (fi, mut f) in sub.ir_funcs.into_iter().enumerate() {
+                            f.symbol_id = owner_id.to_string();
+                            f.name = if fi == 0 {
+                                format!("{}#fence[{}]", owner_qname, fence_idx)
+                            } else {
+                                format!("{}#fence[{}]::{}", owner_qname, fence_idx, f.name)
+                            };
+                            f.file = rel_path.to_string();
+                            f.span.start_line += line_offset;
+                            f.span.end_line += line_offset;
+                            f.is_doc_fence = true;
+                            ir_funcs.push(f);
+                        }
+                    } else if let Some(top_ir) = lower_statement_only_code_fence(
+                        rel_path,
+                        fence_lang,
+                        body,
+                        line_offset,
+                        owner_id,
+                        owner_qname,
+                        fence_idx,
+                        control,
+                    )? {
+                        ir_funcs.push(top_ir);
+                    }
+                }
+                Err(err) if err.is::<CancelledError>() || control.is_cancelled() => {
+                    return Err(CancelledError.into());
+                }
+                Err(_) => {}
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
 /// Lower a statement-only fenced code block (Rust/Go/TS/JS without an explicit function wrapper)
 /// into a synthetic doc-embedded IrFunc while keeping it completely out of symbol tables.
+#[allow(clippy::too_many_arguments)]
 fn lower_statement_only_code_fence(
     rel_path: &str,
     lang: Language,
@@ -1082,29 +1172,49 @@ fn lower_statement_only_code_fence(
     owner_id: &str,
     owner_qname: &str,
     fence_idx: usize,
-) -> Option<IrFunc> {
+    control: ParseControl<'_>,
+) -> Result<Option<IrFunc>> {
     let wrapped = match lang {
         Language::Rust => format!("fn __kagami_fence__() {{\n{}\n}}\n", body),
         Language::Go => format!("package main\nfunc __kagami_fence__() {{\n{}\n}}\n", body),
         Language::TypeScript | Language::JavaScript => {
             format!("function __kagami_fence__() {{\n{}\n}}\n", body)
         }
-        _ => return None,
+        _ => return Ok(None),
     };
-    let sub = match lang {
-        Language::Rust => rust::extract(rel_path, &wrapped, String::new()).ok()?,
-        Language::Go => go::extract(rel_path, &wrapped, String::new()).ok()?,
-        Language::TypeScript => {
-            ts_js::extract(rel_path, &wrapped, String::new(), Language::TypeScript, 0).ok()?
-        }
-        Language::JavaScript => {
-            ts_js::extract(rel_path, &wrapped, String::new(), Language::JavaScript, 0).ok()?
-        }
-        _ => return None,
+    let sub_res = match lang {
+        Language::Rust => rust::extract_with_control(rel_path, &wrapped, String::new(), control),
+        Language::Go => go::extract_with_control(rel_path, &wrapped, String::new(), control),
+        Language::TypeScript => ts_js::extract_with_control(
+            rel_path,
+            &wrapped,
+            String::new(),
+            Language::TypeScript,
+            0,
+            control,
+        ),
+        Language::JavaScript => ts_js::extract_with_control(
+            rel_path,
+            &wrapped,
+            String::new(),
+            Language::JavaScript,
+            0,
+            control,
+        ),
+        _ => return Ok(None),
     };
-    let mut func = sub.ir_funcs.into_iter().next()?;
+    let sub = match sub_res {
+        Ok(sub) => sub,
+        Err(err) if err.is::<CancelledError>() || control.is_cancelled() => {
+            return Err(CancelledError.into());
+        }
+        Err(_) => return Ok(None),
+    };
+    let Some(mut func) = sub.ir_funcs.into_iter().next() else {
+        return Ok(None);
+    };
     if matches!(func.body, IrNode::Seq(ref v) if v.is_empty()) {
-        return None;
+        return Ok(None);
     }
     let body_lines = body.lines().count().max(1);
     func.symbol_id = owner_id.to_string();
@@ -1116,7 +1226,7 @@ fn lower_statement_only_code_fence(
         end_line: line_offset + body_lines,
     };
     func.is_doc_fence = true;
-    Some(func)
+    Ok(Some(func))
 }
 
 /// Lower a top-level bash fenced snippet (without explicit function wrapper) into a doc-embedded IrFunc
@@ -1128,12 +1238,22 @@ fn lower_top_level_bash_fence(
     owner_id: &str,
     owner_qname: &str,
     fence_idx: usize,
-) -> Option<IrFunc> {
+    control: ParseControl<'_>,
+) -> Result<Option<IrFunc>> {
     let wrapped = format!("__kagami_fence__() {{\n{}\n}}\n", body);
-    let sub = bash::extract(rel_path, &wrapped, String::new(), 0, None).ok()?;
-    let mut func = sub.ir_funcs.into_iter().next()?;
+    let sub = match bash::extract_with_control(rel_path, &wrapped, String::new(), 0, None, control)
+    {
+        Ok(sub) => sub,
+        Err(err) if err.is::<CancelledError>() || control.is_cancelled() => {
+            return Err(CancelledError.into());
+        }
+        Err(_) => return Ok(None),
+    };
+    let Some(mut func) = sub.ir_funcs.into_iter().next() else {
+        return Ok(None);
+    };
     if matches!(func.body, IrNode::Seq(ref v) if v.is_empty()) {
-        return None;
+        return Ok(None);
     }
     let body_lines = body.lines().count().max(1);
     func.symbol_id = owner_id.to_string();
@@ -1145,26 +1265,34 @@ fn lower_top_level_bash_fence(
         end_line: line_offset + body_lines,
     };
     func.is_doc_fence = true;
-    Some(func)
+    Ok(Some(func))
 }
 
 /// Extract all Rust `use` bindings (top-level and function-local) and inline `mod` names
 /// declared inside a fenced code block with exact 1-based line numbers relative to the fence body.
-fn extract_rust_fence_uses_and_mods(src: &str) -> (Vec<(String, String, usize)>, HashSet<String>) {
+fn extract_rust_fence_uses_and_mods(
+    src: &str,
+    control: ParseControl<'_>,
+) -> Result<(Vec<(String, String, usize)>, HashSet<String>)> {
+    if control.is_cancelled() {
+        return Err(CancelledError.into());
+    }
     let mut parser = tree_sitter::Parser::new();
     if parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())
         .is_err()
     {
-        return (Vec::new(), HashSet::new());
+        return Ok((Vec::new(), HashSet::new()));
     }
-    let Some(tree) = parser.parse(src, None) else {
-        return (Vec::new(), HashSet::new());
+    let tree = match crate::lang::parse_with_control(&mut parser, src, control) {
+        Ok(tree) => tree,
+        Err(crate::lang::ParseFailure::Cancelled) => return Err(CancelledError.into()),
+        Err(_) => return Ok((Vec::new(), HashSet::new())),
     };
     let mut out = Vec::new();
     let mut local_mods = HashSet::new();
     collect_rust_fence_use_decls(tree.root_node(), src, &mut out, &mut local_mods);
-    (out, local_mods)
+    Ok((out, local_mods))
 }
 
 fn collect_rust_fence_use_decls(

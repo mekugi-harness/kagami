@@ -1,5 +1,8 @@
 use crate::ir::{IrFunc, IrNode, LoopKind};
-use crate::lang::{is_markdown_path, literal_node, make_symbol_id, node_span, node_text, strip_quotes};
+use crate::lang::{
+    ParseControl, is_markdown_path, literal_node, make_symbol_id, node_span, node_text,
+    parse_failure_to_anyhow, parse_with_control, strip_quotes,
+};
 use crate::model::{
     BridgeHint, BridgeKind, BridgeRole, Confidence, EdgeKind, FileExtract, Language,
     MarkdownImportRef, RawRef, Span, Symbol, SymbolKind, Visibility,
@@ -15,11 +18,28 @@ pub fn extract(
     line_offset: usize,
     owner_symbol_id: Option<&str>,
 ) -> Result<FileExtract> {
+    extract_with_control(
+        rel_path,
+        src,
+        blake3_hex,
+        line_offset,
+        owner_symbol_id,
+        ParseControl::default(),
+    )
+}
+
+pub fn extract_with_control(
+    rel_path: &str,
+    src: &str,
+    blake3_hex: String,
+    line_offset: usize,
+    owner_symbol_id: Option<&str>,
+    control: ParseControl<'_>,
+) -> Result<FileExtract> {
     let mut parser = Parser::new();
     parser.set_language(&tree_sitter_bash::LANGUAGE.into())?;
-    let tree = parser
-        .parse(src, None)
-        .ok_or_else(|| anyhow::anyhow!("failed to parse bash file {}", rel_path))?;
+    let tree = parse_with_control(&mut parser, src, control)
+        .map_err(|err| parse_failure_to_anyhow(err, "bash", rel_path, control))?;
 
     let mut symbols = Vec::new();
     let mut refs = Vec::new();
@@ -77,6 +97,7 @@ pub fn extract(
         &mut bridges,
         &mut ir_funcs,
         &mut md_imports,
+        control,
     );
 
     Ok(FileExtract {
@@ -124,6 +145,7 @@ fn collect_bash_walk(
     bridges: &mut Vec<BridgeHint>,
     ir_funcs: &mut Vec<IrFunc>,
     md_imports: &mut Vec<MarkdownImportRef>,
+    control: ParseControl<'_>,
 ) {
     let mut cursor = node.walk();
     for ch in node.children(&mut cursor) {
@@ -149,7 +171,7 @@ fn collect_bash_walk(
                         package_or_module: rel_path.to_string(),
                     });
                     if let Some(body) = ch.child_by_field_name("body") {
-                        collect_bash_walk(body, src, rel_path, line_offset, &id, symbols, refs, bridges, ir_funcs, md_imports);
+                        collect_bash_walk(body, src, rel_path, line_offset, &id, symbols, refs, bridges, ir_funcs, md_imports, control);
                         ir_funcs.push(IrFunc {
                             symbol_id: id,
                             name,
@@ -184,7 +206,7 @@ fn collect_bash_walk(
                         receiver_chain: None,
                     });
                     if cmd == "trap" {
-                        extract_bash_trap_refs(&args, current_sym, line, refs);
+                        extract_bash_trap_refs(&args, current_sym, line, refs, control);
                     }
                     // Emit ExecTarget bridges for scripts, binaries, go run, bun run, just
                     emit_bash_exec_bridges(&cmd, &args, current_sym, line, bridges);
@@ -219,7 +241,7 @@ fn collect_bash_walk(
             }
             _ => {}
         }
-        collect_bash_walk(ch, src, rel_path, line_offset, current_sym, symbols, refs, bridges, ir_funcs, md_imports);
+        collect_bash_walk(ch, src, rel_path, line_offset, current_sym, symbols, refs, bridges, ir_funcs, md_imports, control);
     }
 }
 
@@ -232,7 +254,13 @@ fn is_simple_bash_ident(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-fn extract_bash_trap_refs(args: &[String], from_id: &str, line: usize, refs: &mut Vec<RawRef>) {
+fn extract_bash_trap_refs(
+    args: &[String],
+    from_id: &str,
+    line: usize,
+    refs: &mut Vec<RawRef>,
+    control: ParseControl<'_>,
+) {
     let mut idx = 0;
     while idx < args.len() {
         let a = args[idx].as_str();
@@ -272,7 +300,7 @@ fn extract_bash_trap_refs(args: &[String], from_id: &str, line: usize, refs: &mu
     if parser
         .set_language(&tree_sitter_bash::LANGUAGE.into())
         .is_ok()
-        && let Some(tree) = parser.parse(action, None)
+        && let Ok(tree) = parse_with_control(&mut parser, action, control)
     {
         collect_bash_command_names(tree.root_node(), action, from_id, line, refs);
     }

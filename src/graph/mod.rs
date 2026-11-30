@@ -9,23 +9,49 @@ use crate::cache::{
     CacheData, CacheStore, CachedFile, CargoManifestEntry, FileStat, GraphManifest, GraphSnapshot,
     ManifestEntry, PARSER_VERSION,
 };
-use crate::config::MarkdownConfig;
+use crate::config::{MarkdownConfig, normalize_rel_path};
+use crate::graph::markdown::PathExistence;
 use crate::graph::rust_index::{
     CargoCrateInfo, RustTypeIndex, collect_cargo_manifest_paths, discover_cargo_crates,
-    materialize_rust_trait_and_macro_edges, resolve_rust_module_qualified,
+    discover_cargo_crates_from_manifests, materialize_rust_trait_and_macro_edges,
+    resolve_rust_module_qualified,
 };
-use crate::lang;
+use crate::lang::{self, CancelledError, ParseControl};
 use crate::model::{
     Confidence, Edge, EdgeKind, FileDocRef, FileExtract, Language, ReceiverStep, Symbol,
     SymbolKind, UnresolvedDocLink, Visibility,
 };
-use crate::walker::DiscoveredFile;
+use crate::walker::{DiscoveredFile, detect_language};
 use anyhow::Result;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
+
+/// Options for building a `CodeGraph` entirely in memory via `CodeGraph::build_from_sources`
+/// without reading or writing the local filesystem.
+#[derive(Clone, Default)]
+pub struct SourceBuildOptions<'a> {
+    /// Optional `Cargo.toml` manifests keyed by repo-relative path (e.g. `"Cargo.toml"`,
+    /// `"crates/foo/Cargo.toml"`) with UTF-8 TOML contents. Any `Cargo.toml` entries also
+    /// included in `sources` are automatically picked up as well.
+    pub cargo_manifests: HashMap<String, String>,
+    /// Markdown extraction and root configuration.
+    pub markdown: MarkdownConfig,
+    /// Optional set of all repo-relative paths present in the virtual tree (including non-code
+    /// assets and package markers like `go.mod`, `package.json`, `LICENSE`, images).
+    pub known_paths: Option<&'a HashSet<String>>,
+    /// Optional glob patterns for paths to ignore.
+    pub extra_ignores: Option<&'a globset::GlobSet>,
+    /// Optional glob patterns marking matching files' symbols as test code.
+    pub test_paths: Option<&'a globset::GlobSet>,
+    /// Optional cooperative cancellation flag polled during parsing and graph resolution.
+    pub cancel: Option<&'a AtomicBool>,
+    /// Optional per-file tree-sitter parse timeout in microseconds (`None` or `Some(0)` disables).
+    pub parse_timeout_micros: Option<u64>,
+}
 
 /// Conditional interface dispatch link: when both `receiver_type_id` and `interface_id`
 /// are reachable, the implementing methods in `method_ids` become reachable.
@@ -307,6 +333,173 @@ impl CodeGraph {
         }
     }
 
+    /// Build a `CodeGraph` entirely from in-memory `(rel_path, bytes)` sources with zero
+    /// filesystem reads or writes (no `.kagami/` cache side effects).
+    pub fn build_from_sources<'a, S, B>(
+        sources: &'a [(S, B)],
+        opts: &SourceBuildOptions<'a>,
+    ) -> Result<Self>
+    where
+        S: AsRef<str> + Sync,
+        B: AsRef<[u8]> + Sync,
+    {
+        let control = ParseControl {
+            cancel: opts.cancel,
+            parse_timeout_micros: opts.parse_timeout_micros,
+        };
+        if control.is_cancelled() {
+            return Err(CancelledError.into());
+        }
+
+        let md_roots = opts.markdown.build_roots_globset()?;
+        let md_fp = opts.markdown.fingerprint_bytes();
+
+        let mut merged_manifests: HashMap<String, String> =
+            HashMap::with_capacity(opts.cargo_manifests.len());
+        for (rel, content) in &opts.cargo_manifests {
+            merged_manifests.insert(normalize_rel_path(rel), content.clone());
+        }
+        let mut virtual_go_mods: HashMap<String, String> = HashMap::new();
+
+        let mut virtual_paths: HashSet<String> = HashSet::with_capacity(
+            sources.len()
+                + merged_manifests.len()
+                + opts.known_paths.map_or(0, HashSet::len),
+        );
+        let mut virtual_files: HashSet<String> = HashSet::with_capacity(
+            sources.len()
+                + merged_manifests.len()
+                + opts.known_paths.map_or(0, HashSet::len),
+        );
+        let mut insert_virtual_path = |raw: &str| {
+            let norm = normalize_rel_path(raw);
+            let is_explicit_dir = norm.ends_with('/');
+            let trimmed = norm.trim_end_matches('/');
+            if trimmed.is_empty() {
+                return;
+            }
+            if !is_explicit_dir {
+                virtual_files.insert(trimmed.to_string());
+            }
+            virtual_paths.insert(trimmed.to_string());
+            let mut parent = trimmed;
+            while let Some((dir, _)) = parent.rsplit_once('/') {
+                if !virtual_paths.insert(dir.to_string()) {
+                    break;
+                }
+                parent = dir;
+            }
+        };
+
+        for rel in merged_manifests.keys() {
+            insert_virtual_path(rel);
+        }
+        if let Some(known) = opts.known_paths {
+            for rel in known {
+                insert_virtual_path(rel);
+            }
+        }
+
+        struct WorkItem<'b> {
+            rel_path: String,
+            lang: Language,
+            bytes: &'b [u8],
+        }
+
+        let mut work: Vec<WorkItem<'a>> = Vec::with_capacity(sources.len());
+        for (rel, bytes) in sources {
+            if control.is_cancelled() {
+                return Err(CancelledError.into());
+            }
+            let norm = normalize_rel_path(rel.as_ref());
+            let trimmed = norm.trim_end_matches('/');
+            if trimmed.is_empty() {
+                continue;
+            }
+            insert_virtual_path(trimmed);
+            let raw_bytes = bytes.as_ref();
+            if (trimmed == "Cargo.toml" || trimmed.ends_with("/Cargo.toml"))
+                && !merged_manifests.contains_key(trimmed)
+                && let Ok(text) = std::str::from_utf8(raw_bytes)
+            {
+                merged_manifests.insert(trimmed.to_string(), text.to_string());
+            }
+            if (trimmed == "go.mod" || trimmed.ends_with("/go.mod"))
+                && !virtual_go_mods.contains_key(trimmed)
+                && let Ok(text) = std::str::from_utf8(raw_bytes)
+            {
+                virtual_go_mods.insert(trimmed.to_string(), text.to_string());
+            }
+            if let Some(ignores) = opts.extra_ignores
+                && ignores.is_match(trimmed)
+            {
+                continue;
+            }
+            if let Some(lang) = detect_language(Path::new(trimmed)) {
+                work.push(WorkItem {
+                    rel_path: trimmed.to_string(),
+                    lang,
+                    bytes: raw_bytes,
+                });
+            }
+        }
+        work.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+        let parsed: Result<Vec<Option<FileExtract>>> = work
+            .par_iter()
+            .map(|item| {
+                if control.is_cancelled() {
+                    return Err(CancelledError.into());
+                }
+                let hash = if item.lang == Language::Markdown {
+                    let mut h = blake3::Hasher::new();
+                    h.update(item.bytes);
+                    h.update(&md_fp);
+                    h.finalize().to_hex().to_string()
+                } else {
+                    blake3::hash(item.bytes).to_hex().to_string()
+                };
+                let src = String::from_utf8_lossy(item.bytes);
+                match lang::extract_file_with_options(
+                    &item.rel_path,
+                    item.lang,
+                    &src,
+                    hash,
+                    &opts.markdown,
+                    control,
+                ) {
+                    Ok(extract) => Ok(Some(extract)),
+                    Err(err) if err.is::<CancelledError>() || control.is_cancelled() => {
+                        Err(CancelledError.into())
+                    }
+                    Err(_) => Ok(None),
+                }
+            })
+            .collect();
+        let extracts: Vec<FileExtract> = parsed?.into_iter().flatten().collect();
+
+        if control.is_cancelled() {
+            return Err(CancelledError.into());
+        }
+
+        let crate_roots = discover_cargo_crates_from_manifests(&merged_manifests, &extracts);
+        let mut graph = Self::from_extracts_internal(
+            extracts,
+            crate_roots,
+            PathExistence::Virtual {
+                paths: &virtual_paths,
+                files: &virtual_files,
+                text_files: &virtual_go_mods,
+            },
+            md_roots.as_ref(),
+            control,
+        )?;
+        if let Some(tp) = opts.test_paths {
+            graph.apply_test_paths(tp);
+        }
+        Ok(graph)
+    }
+
     pub fn from_extracts(extracts: Vec<FileExtract>) -> Self {
         Self::from_extracts_full(extracts, HashMap::new(), None, None)
     }
@@ -319,11 +512,35 @@ impl CodeGraph {
     }
 
     pub fn from_extracts_full(
-        mut extracts: Vec<FileExtract>,
+        extracts: Vec<FileExtract>,
         crate_roots: HashMap<String, CargoCrateInfo>,
         root: Option<&Path>,
         md_extra_roots: Option<&globset::GlobSet>,
     ) -> Self {
+        let path_check = match root {
+            Some(r) => PathExistence::Fs(r),
+            None => PathExistence::None,
+        };
+        Self::from_extracts_internal(
+            extracts,
+            crate_roots,
+            path_check,
+            md_extra_roots,
+            ParseControl::default(),
+        )
+        .expect("from_extracts_internal is infallible without cancellation")
+    }
+
+    fn from_extracts_internal(
+        mut extracts: Vec<FileExtract>,
+        crate_roots: HashMap<String, CargoCrateInfo>,
+        path_check: PathExistence<'_>,
+        md_extra_roots: Option<&globset::GlobSet>,
+        control: ParseControl<'_>,
+    ) -> Result<Self> {
+        if control.is_cancelled() {
+            return Err(CancelledError.into());
+        }
         let prof = std::env::var_os("KAGAMI_PROFILE").is_some();
         let t0 = std::time::Instant::now();
         crate::graph::rust_index::propagate_rust_cfg_test_modules(&mut extracts, &crate_roots);
@@ -344,7 +561,11 @@ impl CodeGraph {
                 symbols.insert(sym.id.clone(), sym.clone());
             }
         }
-        let mut watched_paths = markdown::mark_markdown_roots(root, &mut symbols, md_extra_roots);
+        let mut watched_paths =
+            markdown::mark_markdown_roots_with_paths(path_check, &mut symbols, md_extra_roots);
+        if control.is_cancelled() {
+            return Err(CancelledError.into());
+        }
 
         for ext in &extracts {
             for sym in &ext.symbols {
@@ -387,23 +608,35 @@ impl CodeGraph {
 
         let go_index = GoTypeIndex::build(&extracts, &symbols, &by_pkg_name);
         let t_go = t0.elapsed();
+        if control.is_cancelled() {
+            return Err(CancelledError.into());
+        }
         let rust_crate_src_dirs: HashMap<String, (String, String)> = crate_roots
             .iter()
             .map(|(k, v)| (k.clone(), (v.src_dir.clone(), v.lib_file.clone())))
             .collect();
         let rust_index = RustTypeIndex::build(&extracts, &symbols, crate_roots);
         let t_rust = t0.elapsed();
+        if control.is_cancelled() {
+            return Err(CancelledError.into());
+        }
         let ts_index = TsClassIndex::build(&extracts, &known_files, &symbols);
         let t_ts = t0.elapsed();
+        if control.is_cancelled() {
+            return Err(CancelledError.into());
+        }
         let ts_star_reexports: HashMap<&str, &[String]> = extracts
             .iter()
             .filter(|e| !e.ts_star_reexports.is_empty())
             .map(|e| (e.file.as_str(), e.ts_star_reexports.as_slice()))
             .collect();
 
-        let per_file_edges: Vec<Vec<Edge>> = extracts
+        let per_file_edges_res: Result<Vec<Vec<Edge>>> = extracts
             .par_iter()
             .map(|ext| {
+                if control.is_cancelled() {
+                    return Err(CancelledError.into());
+                }
                 let alias_map = build_import_alias_map(&ext.imports);
                 let mut rel_import_paths: HashSet<String> = HashSet::new();
                 for imp in &ext.imports {
@@ -421,7 +654,10 @@ impl CodeGraph {
 
                 let mut qbuf = String::with_capacity(64);
                 let mut local_edges = Vec::new();
-                for r in &ext.refs {
+                for (ref_idx, r) in ext.refs.iter().enumerate() {
+                    if ref_idx & 63 == 0 && control.is_cancelled() {
+                        return Err(CancelledError.into());
+                    }
                     if !symbols.contains_key(&r.from_symbol_id) {
                         continue;
                     }
@@ -467,9 +703,14 @@ impl CodeGraph {
                         });
                     }
                 }
-                local_edges
+                Ok(local_edges)
             })
             .collect();
+        let per_file_edges = per_file_edges_res?;
+
+        if control.is_cancelled() {
+            return Err(CancelledError.into());
+        }
 
         let total_raw_edges: usize = per_file_edges.iter().map(Vec::len).sum();
         let mut edges: Vec<Edge> = Vec::with_capacity(total_raw_edges);
@@ -484,8 +725,14 @@ impl CodeGraph {
         }
         let t_resolve = t0.elapsed();
 
+        if control.is_cancelled() {
+            return Err(CancelledError.into());
+        }
         bridges::materialize_bridges(&extracts, &symbols, &mut edges);
         let t_bridges = t0.elapsed();
+        if control.is_cancelled() {
+            return Err(CancelledError.into());
+        }
         let mut interface_impls = materialize_go_interface_edges(
             &go_index,
             &symbols,
@@ -494,6 +741,9 @@ impl CodeGraph {
             &mut seen,
         );
         let t_go_iface = t0.elapsed();
+        if control.is_cancelled() {
+            return Err(CancelledError.into());
+        }
         interface_impls.extend(materialize_rust_trait_and_macro_edges(
             &extracts,
             &rust_index,
@@ -505,8 +755,11 @@ impl CodeGraph {
             &mut seen,
         ));
         let t_rust_trait = t0.elapsed();
-        let md_res = markdown::resolve_markdown_graph(
-            root,
+        if control.is_cancelled() {
+            return Err(CancelledError.into());
+        }
+        let md_res = markdown::resolve_markdown_graph_with_paths(
+            path_check,
             &extracts,
             &known_files,
             &symbols,
@@ -521,6 +774,9 @@ impl CodeGraph {
         watched_paths.sort();
         watched_paths.dedup();
 
+        if control.is_cancelled() {
+            return Err(CancelledError.into());
+        }
         let (outgoing, incoming) = build_adjacency_lists(&symbols, &edges);
         if prof {
             let total_refs: usize = extracts.iter().map(|e| e.refs.len()).sum();
@@ -535,7 +791,7 @@ impl CodeGraph {
             eprintln!("[profile]     adj_lists: {:.3}s", (t0.elapsed() - t_rust_trait).as_secs_f64());
         }
 
-        Self {
+        Ok(Self {
             extracts,
             symbols,
             edges,
@@ -545,7 +801,7 @@ impl CodeGraph {
             unresolved_doc_links: md_res.unresolved_doc_links,
             file_doc_refs: md_res.file_doc_refs,
             watched_paths,
-        }
+        })
     }
 }
 

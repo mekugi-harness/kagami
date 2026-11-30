@@ -2,7 +2,7 @@
 
 ## Global Flags
 - `--root <dir>`: Repository root (default: current directory).
-- `--path <glob>`: Repeatable glob filter restricting reported results (or indexed scope) to matching relative paths.
+- `--path <path-or-glob>`: Repeatable relative path or glob filter restricting reported results (or indexed scope for `blast-radius`). Literal paths containing glob metacharacters (such as SvelteKit/Next.js `[id]` routes) are matched literally. For `dead` and `similar`, the full repository is indexed and `--path` is applied as a post-filter so callers and duplicate helpers outside `--path` remain visible.
 - `--no-cache`: Bypass `.kagami/` binary caches (`cache.bin`, `manifest.bin`, `graph.bin`).
 - `--scip <path>`: Repeatable path to SCIP index files (`.scip` protobuf or `.scip.json`) to overlay compiler-exact edges (`Confidence::Exact`).
 - `--format <md|json>`: Output format (command-specific default: `md`). Markdown locations render `file:start-end` for multiline symbols and `file:line` for single-line symbols; JSON output includes `span: { start_line, end_line }` (`span_a`/`span_b` for `similar`).

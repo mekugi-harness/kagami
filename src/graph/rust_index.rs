@@ -86,6 +86,48 @@ pub fn discover_cargo_crates(
     root: &Path,
     extracts: &[FileExtract],
 ) -> HashMap<String, CargoCrateInfo> {
+    discover_cargo_crates_with_loader(extracts, |dir| {
+        let manifest_path = if dir.is_empty() {
+            root.join("Cargo.toml")
+        } else {
+            root.join(dir).join("Cargo.toml")
+        };
+        if manifest_path.is_file() {
+            fs::read_to_string(&manifest_path).ok()
+        } else {
+            None
+        }
+    })
+}
+
+pub fn discover_cargo_crates_from_manifests(
+    manifests: &HashMap<String, String>,
+    extracts: &[FileExtract],
+) -> HashMap<String, CargoCrateInfo> {
+    let mut by_dir: HashMap<String, &str> = HashMap::with_capacity(manifests.len());
+    for (rel_path, content) in manifests {
+        let norm = crate::config::normalize_rel_path(rel_path);
+        let dir = if norm == "Cargo.toml" {
+            String::new()
+        } else if let Some(d) = norm.strip_suffix("/Cargo.toml") {
+            d.to_string()
+        } else {
+            continue;
+        };
+        by_dir.insert(dir, content.as_str());
+    }
+    discover_cargo_crates_with_loader(extracts, |dir| {
+        by_dir.get(dir).map(|s| (*s).to_string())
+    })
+}
+
+fn discover_cargo_crates_with_loader<F>(
+    extracts: &[FileExtract],
+    mut load_manifest: F,
+) -> HashMap<String, CargoCrateInfo>
+where
+    F: FnMut(&str) -> Option<String>,
+{
     let mut crate_roots: HashMap<String, CargoCrateInfo> = HashMap::new();
     let mut checked_dirs: HashSet<String> = HashSet::new();
     let mut parsed_manifests: HashSet<String> = HashSet::new();
@@ -103,14 +145,8 @@ pub fn discover_cargo_crates(
             if !checked_dirs.insert(dir.clone()) {
                 break;
             }
-            let manifest_path = if dir.is_empty() {
-                root.join("Cargo.toml")
-            } else {
-                root.join(&dir).join("Cargo.toml")
-            };
-            if manifest_path.is_file()
-                && parsed_manifests.insert(dir.clone())
-                && let Ok(content) = fs::read_to_string(&manifest_path)
+            if parsed_manifests.insert(dir.clone())
+                && let Some(content) = load_manifest(&dir)
                 && let Ok(val) = toml::from_str::<toml::Value>(&content)
             {
                 let lib_name = val

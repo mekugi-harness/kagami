@@ -1,6 +1,6 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
-use kagami::config::{build_path_filter, load_allowlist, KagamiConfig};
+use kagami::config::{load_allowlist, resolve_path_filters, KagamiConfig};
 use kagami::graph::blast::{analyze_blast_radius, BlastOptions, Direction};
 use kagami::graph::dead::{
     analyze_dead, analyze_dead_snapshot, DeadKinds, DeadOptions, DeadScope,
@@ -10,7 +10,7 @@ use kagami::graph::CodeGraph;
 use kagami::ir::similar::{find_similar_all, SimilarOptions};
 use kagami::model::{Confidence, Language};
 use kagami::output::{render_blast, render_dead, render_similar, Format};
-use kagami::walker::discover_files;
+use kagami::walker::{discover_files, discover_files_with_filter, discover_files_with_focus};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -211,7 +211,7 @@ fn main() -> Result<()> {
     let cfg = KagamiConfig::load(&root)?;
     let extra_ignores = cfg.build_ignore_globset()?;
     let test_paths = cfg.build_test_paths_globset()?;
-    let path_filter = build_path_filter(&cli.paths)?;
+    let resolved_paths = resolve_path_filters(Some(&root), &cli.paths)?;
     let fmt: Format = cli.format.into();
 
     match cli.command {
@@ -239,9 +239,9 @@ fn main() -> Result<()> {
                     std::process::exit(2);
                 }
             };
-            // Always index whole repo for blast-radius so cross-file/cross-lang callers are visible
-            let files = discover_files(&root, &extra_ignores, path_filter.as_ref())?;
-            let mut graph = if path_filter.is_some() {
+            let blast_scope = (!resolved_paths.is_empty()).then_some(&resolved_paths);
+            let files = discover_files_with_filter(&root, &extra_ignores, blast_scope)?;
+            let mut graph = if blast_scope.is_some() {
                 CodeGraph::build_for_scoped_graph_with_config(
                     &root,
                     &files,
@@ -320,7 +320,8 @@ fn main() -> Result<()> {
                 langs,
                 allowlist: allow,
                 include_clusters: !no_clusters,
-                path_filter,
+                path_filter: resolved_paths.glob,
+                exact_paths: resolved_paths.exact,
                 min_confidence: min_confidence.into(),
                 kinds: effective_kinds,
             };
@@ -377,7 +378,9 @@ fn main() -> Result<()> {
             strict_literals,
             limit,
         } => {
-            let files = discover_files(&root, &extra_ignores, path_filter.as_ref())?;
+            // Index the full repository so --path targets are compared against unchanged code/docs
+            // elsewhere, while still admitting vendored/third_party files explicitly selected by --path.
+            let files = discover_files_with_focus(&root, &extra_ignores, Some(&resolved_paths))?;
             let graph =
                 CodeGraph::build_with_config(&root, &files, !cli.no_cache, &cfg.markdown)?;
             let langs = lang.map(|l| {
@@ -406,6 +409,8 @@ fn main() -> Result<()> {
                     limit,
                     langs,
                     include_docs: !no_docs,
+                    path_filter: resolved_paths.glob,
+                    focus_paths: resolved_paths.exact,
                 },
             );
             print!("{}", render_similar(&pairs, fmt)?);

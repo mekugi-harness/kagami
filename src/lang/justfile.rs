@@ -1,5 +1,5 @@
 use crate::ir::IrFunc;
-use crate::lang::{bash, make_symbol_id};
+use crate::lang::{CancelledError, ParseControl, ParseFailure, bash, make_symbol_id, parse_with_control};
 use crate::model::{
     BridgeHint, BridgeKind, BridgeRole, Confidence, EdgeKind, FileExtract, Language, RawRef,
     Span, Symbol, SymbolKind, Visibility,
@@ -7,6 +7,18 @@ use crate::model::{
 use anyhow::Result;
 
 pub fn extract(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtract> {
+    extract_with_control(rel_path, src, blake3_hex, ParseControl::default())
+}
+
+pub fn extract_with_control(
+    rel_path: &str,
+    src: &str,
+    blake3_hex: String,
+    control: ParseControl<'_>,
+) -> Result<FileExtract> {
+    if control.is_cancelled() {
+        return Err(CancelledError.into());
+    }
     let lines: Vec<&str> = src.lines().collect();
     let mut symbols = Vec::new();
     let mut refs = Vec::new();
@@ -193,24 +205,46 @@ pub fn extract(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtr
                             .replace("{{", "$JUST_")
                             .replace("}}", "");
                         if !body_src.trim().is_empty() {
-                            if let Ok(sub) = bash::extract(rel_path, &body_src, String::new(), start_line, Some(&id)) {
-                                refs.extend(sub.refs);
-                                bridges.extend(sub.bridges);
-                                md_imports.extend(sub.md_imports);
+                            if control.is_cancelled() {
+                                return Err(CancelledError.into());
+                            }
+                            match bash::extract_with_control(
+                                rel_path,
+                                &body_src,
+                                String::new(),
+                                start_line,
+                                Some(&id),
+                                control,
+                            ) {
+                                Ok(sub) => {
+                                    refs.extend(sub.refs);
+                                    bridges.extend(sub.bridges);
+                                    md_imports.extend(sub.md_imports);
+                                }
+                                Err(err) if err.is::<CancelledError>() || control.is_cancelled() => {
+                                    return Err(CancelledError.into());
+                                }
+                                Err(_) => {}
                             }
                             let mut parser = tree_sitter::Parser::new();
                             if parser.set_language(&tree_sitter_bash::LANGUAGE.into()).is_ok() {
-                                if let Some(tree) = parser.parse(&body_src, None) {
-                                    ir_funcs.push(IrFunc {
-                                        symbol_id: id.clone(),
-                                        name: name.clone(),
-                                        file: rel_path.to_string(),
-                                        lang: Language::Just,
-                                        span: Span { start_line, end_line },
-                                        params: Vec::new(),
-                                        body: bash::lower_bash_node(tree.root_node(), &body_src),
-                                        is_doc_fence: false,
-                                    });
+                                match parse_with_control(&mut parser, &body_src, control) {
+                                    Ok(tree) => {
+                                        ir_funcs.push(IrFunc {
+                                            symbol_id: id.clone(),
+                                            name: name.clone(),
+                                            file: rel_path.to_string(),
+                                            lang: Language::Just,
+                                            span: Span { start_line, end_line },
+                                            params: Vec::new(),
+                                            body: bash::lower_bash_node(tree.root_node(), &body_src),
+                                            is_doc_fence: false,
+                                        });
+                                    }
+                                    Err(ParseFailure::Cancelled) => {
+                                        return Err(CancelledError.into());
+                                    }
+                                    Err(_) => {}
                                 }
                             }
                         }

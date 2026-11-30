@@ -1,4 +1,6 @@
-use kagami::config::{KagamiConfig, MarkdownConfig, build_path_filter, load_allowlist};
+#[cfg(feature = "cli")]
+use kagami::config::MarkdownConfig;
+use kagami::config::{KagamiConfig, build_path_filter, load_allowlist};
 use kagami::graph::CodeGraph;
 use kagami::graph::blast::{BlastOptions, Direction, analyze_blast_radius};
 use kagami::graph::dead::{DeadKinds, DeadOptions, DeadScope, analyze_dead, analyze_dead_snapshot};
@@ -8,6 +10,7 @@ use kagami::walker::discover_files;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
+#[cfg(feature = "cli")]
 use std::process::Command;
 use tempfile::TempDir;
 
@@ -352,6 +355,7 @@ Also mentions `dead_helper_fn` which is dead code!
         allowlist: load_allowlist(root, None),
         include_clusters: true,
         path_filter: build_path_filter(&[]).unwrap(),
+        exact_paths: None,
         min_confidence: Confidence::Heuristic,
         kinds: DeadKinds::Callables,
     };
@@ -377,6 +381,7 @@ Also mentions `dead_helper_fn` which is dead code!
         allowlist: HashSet::new(),
         include_clusters: true,
         path_filter: None,
+        exact_paths: None,
         min_confidence: Confidence::Heuristic,
         kinds: DeadKinds::Docs,
     };
@@ -573,6 +578,7 @@ check_all() {
             limit: 50,
             langs: None,
             include_docs: true,
+            ..Default::default()
         },
     );
     assert!(
@@ -623,6 +629,7 @@ check_all() {
             limit: 50,
             langs: None,
             include_docs: true,
+            ..Default::default()
         },
     );
     assert!(
@@ -644,6 +651,7 @@ check_all() {
             limit: 50,
             langs: Some(HashSet::from([Language::Markdown])),
             include_docs: true,
+            ..Default::default()
         },
     );
     assert!(
@@ -663,6 +671,7 @@ check_all() {
             limit: 50,
             langs: None,
             include_docs: false,
+            ..Default::default()
         },
     );
     assert!(
@@ -672,6 +681,7 @@ check_all() {
     );
 }
 
+#[cfg(feature = "cli")]
 #[test]
 fn test_cli_markdown_flags_and_config_cache_invalidation() {
     let dir = TempDir::new().unwrap();
@@ -1202,6 +1212,7 @@ if (client) {
             limit: 20,
             langs: None,
             include_docs: true,
+            ..Default::default()
         },
     );
     assert!(
@@ -1229,6 +1240,7 @@ fn test_warm_cache_invalidation_on_unindexed_asset_and_package_marker() {
         allowlist: HashSet::new(),
         include_clusters: true,
         path_filter: None,
+        exact_paths: None,
         min_confidence: Confidence::Heuristic,
         kinds: DeadKinds::Docs,
     };
@@ -1351,6 +1363,7 @@ mod tests {
         allowlist: HashSet::new(),
         include_clusters: true,
         path_filter: None,
+        exact_paths: None,
         min_confidence: Confidence::Heuristic,
         kinds: DeadKinds::Docs,
     };
@@ -1514,6 +1527,7 @@ mod tests {
         allowlist: HashSet::new(),
         include_clusters: true,
         path_filter: None,
+        exact_paths: None,
         min_confidence: Confidence::Heuristic,
         kinds: DeadKinds::Docs,
     };
@@ -1889,6 +1903,7 @@ Valid and out-of-range code line anchors in frontmatter.
         allowlist: HashSet::new(),
         include_clusters: true,
         path_filter: None,
+        exact_paths: None,
         min_confidence: Confidence::Heuristic,
         kinds: DeadKinds::Docs,
     };
@@ -2220,6 +2235,7 @@ func demo() {
         allowlist: HashSet::new(),
         include_clusters: true,
         path_filter: None,
+        exact_paths: None,
         min_confidence: Confidence::Heuristic,
         kinds: DeadKinds::Docs,
     };

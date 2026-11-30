@@ -1,4 +1,4 @@
-use crate::lang::make_symbol_id;
+use crate::lang::{CancelledError, ParseControl, make_symbol_id};
 use crate::lang::ts_js::{self, TemplateExpr, TemplateExprKind, TsRefContext};
 use crate::model::{EdgeKind, FileExtract, Language, RawRef, Span, Symbol, SymbolKind, Visibility};
 use anyhow::Result;
@@ -13,6 +13,18 @@ struct ScriptBlock {
 }
 
 pub fn extract(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtract> {
+    extract_with_control(rel_path, src, blake3_hex, ParseControl::default())
+}
+
+pub fn extract_with_control(
+    rel_path: &str,
+    src: &str,
+    blake3_hex: String,
+    control: ParseControl<'_>,
+) -> Result<FileExtract> {
+    if control.is_cancelled() {
+        return Err(CancelledError.into());
+    }
     let comp_name = Path::new(rel_path)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -81,13 +93,19 @@ pub fn extract(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtr
     };
     for sb in &script_blocks {
         let script_src = &src[sb.body_start..sb.body_end];
-        let _ = ts_js::collect_svelte_script_context(rel_path, script_src, &mut shared_ctx);
+        if let Err(err) =
+            ts_js::collect_svelte_script_context(rel_path, script_src, &mut shared_ctx, control)
+            && (err.is::<CancelledError>() || control.is_cancelled())
+        {
+            return Err(CancelledError.into());
+        }
     }
 
     // 3. Scan template markup for component tags, bind:this bindings, directives, and expressions
     let mut template_exprs = Vec::new();
     let mut bind_this_map: HashMap<String, String> = HashMap::new();
     scan_template(
+        rel_path,
         src,
         &skip_ranges,
         &comp_id,
@@ -95,20 +113,30 @@ pub fn extract(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtr
         &mut refs,
         &mut template_exprs,
         &mut bind_this_map,
-    );
+        control,
+    )?;
     shared_ctx.svelte_bind_this.extend(bind_this_map);
 
     // 4. Extract <script> blocks with shared context (including bind:this component bindings)
     for sb in &script_blocks {
         let script_src = &src[sb.body_start..sb.body_end];
-        if let Ok(mut sub) = ts_js::extract_with_context(
+        let sub = match ts_js::extract_with_context(
             rel_path,
             script_src,
             String::new(),
             Language::Svelte,
             sb.line_offset,
             Some(&shared_ctx),
+            control,
         ) {
+            Ok(sub) => sub,
+            Err(err) if err.is::<CancelledError>() || control.is_cancelled() => {
+                return Err(CancelledError.into());
+            }
+            Err(_) => continue,
+        };
+        {
+            let mut sub = sub;
             let mut renamed_mod_id: Option<(String, String)> = None;
             for sym in &mut sub.symbols {
                 if sym.kind == SymbolKind::Script && sym.name == "<module>" {
@@ -155,13 +183,17 @@ pub fn extract(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtr
     }
 
     // 5. Parse all collected Svelte 5 template expressions via TypeScript parser
-    let _ = ts_js::extract_template_exprs(
+    if let Err(err) = ts_js::extract_template_exprs(
         &comp_id,
         &template_exprs,
         &shared_ctx,
         &mut refs,
         &mut bridges,
-    );
+        control,
+    ) && (err.is::<CancelledError>() || control.is_cancelled())
+    {
+        return Err(CancelledError.into());
+    }
 
     let md_imports = crate::lang::extract_ts_md_imports(&imports, src, 0, Some(&comp_id));
     Ok(FileExtract {
@@ -243,7 +275,9 @@ fn flatten_scopes(scopes: &[(TemplateScopeKind, HashSet<String>)]) -> HashSet<St
     merged
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_template(
+    rel_path: &str,
     src: &str,
     skip_ranges: &[(usize, usize)],
     comp_id: &str,
@@ -251,7 +285,8 @@ fn scan_template(
     refs: &mut Vec<RawRef>,
     exprs: &mut Vec<TemplateExpr>,
     bind_this_map: &mut HashMap<String, String>,
-) {
+    control: ParseControl<'_>,
+) -> Result<()> {
     let bytes = src.as_bytes();
     let mut i = 0;
     let mut line_num = 1usize;
@@ -259,6 +294,9 @@ fn scan_template(
         vec![(TemplateScopeKind::Root, HashSet::new())];
 
     while i < bytes.len() {
+        if control.is_cancelled() {
+            return Err(CancelledError.into());
+        }
         if let Some(&(_, end)) = skip_ranges.iter().find(|&&(s, e)| i >= s && i < e) {
             line_num += src[i..end].bytes().filter(|&b| b == b'\n').count();
             i = end;
@@ -312,7 +350,14 @@ fn scan_template(
                 let start_line = line_num;
                 if let Some(close_idx) = scan_balanced_braces(src, i) {
                     let inner = &src[i + 1..close_idx];
-                    push_mustache_exprs(inner, start_line, &mut template_scopes, exprs);
+                    push_mustache_exprs(
+                        rel_path,
+                        inner,
+                        start_line,
+                        &mut template_scopes,
+                        exprs,
+                        control,
+                    )?;
                     line_num += src[i..=close_idx].bytes().filter(|&b| b == b'\n').count();
                     i = close_idx + 1;
                 } else {
@@ -324,6 +369,7 @@ fn scan_template(
             }
         }
     }
+    Ok(())
 }
 
 enum TagScopeEvent {
@@ -628,14 +674,19 @@ fn scan_opening_tag(
 }
 
 fn push_mustache_exprs(
+    rel_path: &str,
     raw_inner: &str,
     line: usize,
     template_scopes: &mut Vec<(TemplateScopeKind, HashSet<String>)>,
     exprs: &mut Vec<TemplateExpr>,
-) {
+    control: ParseControl<'_>,
+) -> Result<()> {
+    if control.is_cancelled() {
+        return Err(CancelledError.into());
+    }
     let inner = raw_inner.trim();
     if inner.is_empty() {
-        return;
+        return Ok(());
     }
     if inner.starts_with('/') {
         if let Some(pos) = template_scopes
@@ -644,7 +695,7 @@ fn push_mustache_exprs(
         {
             template_scopes.truncate(pos);
         }
-        return;
+        return Ok(());
     }
     if let Some(rest) = strip_tag_keyword(inner, "#if") {
         let shadowed = flatten_scopes(template_scopes);
@@ -657,7 +708,7 @@ fn push_mustache_exprs(
             });
         }
         template_scopes.push((TemplateScopeKind::Block, HashSet::new()));
-        return;
+        return Ok(());
     }
     if let Some(rest) = strip_tag_keyword(inner, ":else if") {
         if let Some(pos) = template_scopes
@@ -676,7 +727,7 @@ fn push_mustache_exprs(
             });
         }
         template_scopes.push((TemplateScopeKind::Block, HashSet::new()));
-        return;
+        return Ok(());
     }
     if strip_tag_keyword(inner, ":else").is_some() {
         if let Some(pos) = template_scopes
@@ -686,7 +737,7 @@ fn push_mustache_exprs(
             template_scopes.truncate(pos);
         }
         template_scopes.push((TemplateScopeKind::Block, HashSet::new()));
-        return;
+        return Ok(());
     }
     if let Some(rest) = strip_tag_keyword(inner, "#key") {
         let shadowed = flatten_scopes(template_scopes);
@@ -699,7 +750,7 @@ fn push_mustache_exprs(
             });
         }
         template_scopes.push((TemplateScopeKind::Block, HashSet::new()));
-        return;
+        return Ok(());
     }
     if let Some(rest) = strip_tag_keyword(inner, "@html")
         .or_else(|| strip_tag_keyword(inner, "@render"))
@@ -714,7 +765,7 @@ fn push_mustache_exprs(
                 shadowed: flatten_scopes(template_scopes),
             });
         }
-        return;
+        return Ok(());
     }
     if let Some(rest) = strip_tag_keyword(inner, "@const") {
         if !rest.is_empty() {
@@ -727,10 +778,10 @@ fn push_mustache_exprs(
             if let Some((lhs, _)) = split_top_level_char(rest, b'=')
                 && let Some((_, top)) = template_scopes.last_mut()
             {
-                top.extend(ts_js::extract_ts_binding_names(lhs));
+                top.extend(ts_js::extract_ts_binding_names(lhs, rel_path, control)?);
             }
         }
-        return;
+        return Ok(());
     }
     if let Some(rest) = strip_tag_keyword(inner, "#each") {
         let outer_shadowed = flatten_scopes(template_scopes);
@@ -745,7 +796,7 @@ fn push_mustache_exprs(
                 });
             }
             let (pat_part, key_opt) = split_trailing_paren_expr(tail.trim());
-            let loop_bindings = ts_js::extract_ts_binding_names(pat_part);
+            let loop_bindings = ts_js::extract_ts_binding_names(pat_part, rel_path, control)?;
             template_scopes.push((TemplateScopeKind::Block, loop_bindings));
             if let Some(key_expr) = key_opt
                 && !key_expr.is_empty()
@@ -768,14 +819,20 @@ fn push_mustache_exprs(
             }
             template_scopes.push((TemplateScopeKind::Block, HashSet::new()));
         }
-        return;
+        return Ok(());
     }
     if let Some(rest) = strip_tag_keyword(inner, "#await") {
         let outer_shadowed = flatten_scopes(template_scopes);
         let (promise, bound) = if let Some((lhs, rhs)) = split_top_level_keyword(rest, "then") {
-            (lhs.trim(), ts_js::extract_ts_binding_names(rhs))
+            (
+                lhs.trim(),
+                ts_js::extract_ts_binding_names(rhs, rel_path, control)?,
+            )
         } else if let Some((lhs, rhs)) = split_top_level_keyword(rest, "catch") {
-            (lhs.trim(), ts_js::extract_ts_binding_names(rhs))
+            (
+                lhs.trim(),
+                ts_js::extract_ts_binding_names(rhs, rel_path, control)?,
+            )
         } else {
             (rest, HashSet::new())
         };
@@ -788,7 +845,7 @@ fn push_mustache_exprs(
             });
         }
         template_scopes.push((TemplateScopeKind::Block, bound));
-        return;
+        return Ok(());
     }
     if let Some(rest) =
         strip_tag_keyword(inner, ":then").or_else(|| strip_tag_keyword(inner, ":catch"))
@@ -801,9 +858,9 @@ fn push_mustache_exprs(
         }
         template_scopes.push((
             TemplateScopeKind::Block,
-            ts_js::extract_ts_binding_names(rest),
+            ts_js::extract_ts_binding_names(rest, rel_path, control)?,
         ));
-        return;
+        return Ok(());
     }
     if let Some(rest) = strip_tag_keyword(inner, "#snippet") {
         let mut bound = HashSet::new();
@@ -811,10 +868,14 @@ fn push_mustache_exprs(
             && let Some(close) = rest.rfind(')')
             && close > open
         {
-            bound.extend(ts_js::extract_ts_binding_names(&rest[open + 1..close]));
+            bound.extend(ts_js::extract_ts_binding_names(
+                &rest[open + 1..close],
+                rel_path,
+                control,
+            )?);
         }
         template_scopes.push((TemplateScopeKind::Block, bound));
-        return;
+        return Ok(());
     }
     exprs.push(TemplateExpr {
         line,
@@ -822,6 +883,7 @@ fn push_mustache_exprs(
         code: inner.to_string(),
         shadowed: flatten_scopes(template_scopes),
     });
+    Ok(())
 }
 
 fn strip_tag_keyword<'a>(s: &'a str, kw: &str) -> Option<&'a str> {

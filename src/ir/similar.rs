@@ -1,8 +1,13 @@
+use crate::config::matches_path_scope;
 use crate::ir::normalize::{normalize_func, NormalizeOptions};
 use crate::ir::{IrFunc, IrNode, LoopKind};
+use crate::lang::CancelledError;
 use crate::model::{DocUnit, Language, Span};
+use anyhow::Result;
+use globset::GlobSet;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SimilarPair {
@@ -30,6 +35,42 @@ pub struct SimilarOptions {
     pub limit: usize,
     pub langs: Option<HashSet<Language>>,
     pub include_docs: bool,
+    /// Optional glob post-filter: emit pairs where `file_a` or `file_b` matches.
+    pub path_filter: Option<GlobSet>,
+    /// Optional exact repo-relative file path set (normalized with `/` separators): emit pairs
+    /// where `file_a` or `file_b` is in `focus_paths`. Supports literal paths with glob
+    /// metacharacters such as `[id]`.
+    pub focus_paths: Option<HashSet<String>>,
+}
+
+impl Default for SimilarOptions {
+    fn default() -> Self {
+        Self {
+            min_similarity: 0.85,
+            min_nodes: 12,
+            cross_lang: false,
+            strict_literals: false,
+            limit: 100,
+            langs: None,
+            include_docs: true,
+            path_filter: None,
+            focus_paths: None,
+        }
+    }
+}
+
+impl SimilarOptions {
+    pub fn has_path_focus(&self) -> bool {
+        self.path_filter.is_some() || self.focus_paths.is_some()
+    }
+
+    pub fn matches_path(&self, path: &str) -> bool {
+        matches_path_scope(path, self.path_filter.as_ref(), self.focus_paths.as_ref())
+    }
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
 }
 
 struct PreparedFunc<'a> {
@@ -45,48 +86,71 @@ const BANDS: usize = 16;
 const ROWS_PER_BAND: usize = NUM_HASHES / BANDS;
 
 pub fn find_similar(funcs: &[IrFunc], opts: &SimilarOptions) -> Vec<SimilarPair> {
+    find_similar_cancellable(funcs, opts, None)
+        .expect("find_similar_cancellable is infallible without cancellation")
+}
+
+pub fn find_similar_cancellable(
+    funcs: &[IrFunc],
+    opts: &SimilarOptions,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<SimilarPair>> {
+    if is_cancelled(cancel) {
+        return Err(CancelledError.into());
+    }
     let norm_opts = NormalizeOptions {
         strict_literals: opts.strict_literals,
     };
 
-    let prepared: Vec<PreparedFunc> = funcs
-        .iter()
-        .filter(|f| {
-            if f.is_doc_fence {
-                if !opts.include_docs {
-                    return false;
-                }
-                if let Some(ref ls) = opts.langs {
-                    return ls.contains(&Language::Markdown)
-                        || (opts.cross_lang && ls.contains(&f.lang));
-                }
-                true
+    let mut prepared: Vec<PreparedFunc> = Vec::new();
+    for (idx, f) in funcs.iter().enumerate() {
+        if idx & 63 == 0 && is_cancelled(cancel) {
+            return Err(CancelledError.into());
+        }
+        let lang_ok = if f.is_doc_fence {
+            if !opts.include_docs {
+                false
             } else if let Some(ref ls) = opts.langs {
-                ls.contains(&f.lang)
+                ls.contains(&Language::Markdown) || (opts.cross_lang && ls.contains(&f.lang))
             } else {
                 true
             }
-        })
-        .filter_map(|f| {
-            let norm = normalize_func(f, norm_opts);
-            let nodes = norm.node_count();
-            if nodes < opts.min_nodes {
-                return None;
-            }
-            let exact_bytes = serde_json::to_vec(&norm).unwrap_or_default();
-            let exact_hash = *blake3::hash(&exact_bytes).as_bytes();
-            let mut features = HashMap::new();
-            extract_features(&norm, &mut features);
-            let minhash = compute_minhash(&features);
-            Some(PreparedFunc {
-                func: f,
-                nodes,
-                exact_hash,
-                features,
-                minhash,
-            })
-        })
-        .collect();
+        } else if let Some(ref ls) = opts.langs {
+            ls.contains(&f.lang)
+        } else {
+            true
+        };
+        if !lang_ok {
+            continue;
+        }
+        let norm = normalize_func(f, norm_opts);
+        let nodes = norm.node_count();
+        if nodes < opts.min_nodes {
+            continue;
+        }
+        let exact_bytes = serde_json::to_vec(&norm).unwrap_or_default();
+        let exact_hash = *blake3::hash(&exact_bytes).as_bytes();
+        let mut features = HashMap::new();
+        extract_features(&norm, &mut features);
+        let minhash = compute_minhash(&features);
+        prepared.push(PreparedFunc {
+            func: f,
+            nodes,
+            exact_hash,
+            features,
+            minhash,
+        });
+    }
+
+    let has_focus = opts.has_path_focus();
+    let is_focused: Vec<bool> = if has_focus {
+        prepared.iter().map(|pf| opts.matches_path(&pf.func.file)).collect()
+    } else {
+        Vec::new()
+    };
+    if has_focus && !is_focused.iter().any(|&b| b) {
+        return Ok(Vec::new());
+    }
 
     let mut candidate_pairs: HashSet<(usize, usize)> = HashSet::new();
 
@@ -105,15 +169,67 @@ pub fn find_similar(funcs: &[IrFunc], opts: &SimilarOptions) -> Vec<SimilarPair>
             .push(idx);
     }
     for indices in exact_buckets.values() {
-        let cap = indices.len().min(32);
-        for i in 0..cap {
-            for j in (i + 1)..cap {
-                candidate_pairs.insert((indices[i], indices[j]));
+        if is_cancelled(cancel) {
+            return Err(CancelledError.into());
+        }
+        if indices.len() < 2 {
+            continue;
+        }
+        if has_focus && !indices.iter().any(|&i| is_focused[i]) {
+            continue;
+        }
+        if has_focus {
+            if indices.len() <= 64 {
+                for (i, &idx_i) in indices.iter().enumerate() {
+                    let foc_i = is_focused[idx_i];
+                    for &idx_j in &indices[(i + 1)..] {
+                        if !foc_i && !is_focused[idx_j] {
+                            continue;
+                        }
+                        let pair = if idx_i < idx_j {
+                            (idx_i, idx_j)
+                        } else {
+                            (idx_j, idx_i)
+                        };
+                        candidate_pairs.insert(pair);
+                    }
+                }
+            } else {
+                let focused_in_bucket: Vec<usize> = indices
+                    .iter()
+                    .copied()
+                    .filter(|&i| is_focused[i])
+                    .take(32)
+                    .collect();
+                for &fi in &focused_in_bucket {
+                    let mut paired = 0usize;
+                    for &other in indices {
+                        if other == fi {
+                            continue;
+                        }
+                        let pair = if fi < other { (fi, other) } else { (other, fi) };
+                        candidate_pairs.insert(pair);
+                        paired += 1;
+                        if paired >= 64 {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            let cap = indices.len().min(32);
+            for i in 0..cap {
+                for j in (i + 1)..cap {
+                    candidate_pairs.insert((indices[i], indices[j]));
+                }
             }
         }
     }
 
     for band in 0..BANDS {
+        if is_cancelled(cancel) {
+            return Err(CancelledError.into());
+        }
         let mut buckets: HashMap<(Option<Language>, Option<bool>, [u64; ROWS_PER_BAND]), Vec<usize>> =
             HashMap::new();
         let offset = band * ROWS_PER_BAND;
@@ -129,24 +245,60 @@ pub fn find_similar(funcs: &[IrFunc], opts: &SimilarOptions) -> Vec<SimilarPair>
             buckets.entry((lang_key, fence_key, key)).or_default().push(idx);
         }
         for indices in buckets.values() {
-            if indices.len() < 2 || indices.len() > 64 {
+            if indices.len() < 2 {
                 continue;
             }
-            for i in 0..indices.len() {
-                for j in (i + 1)..indices.len() {
-                    let (a, b) = if indices[i] < indices[j] {
-                        (indices[i], indices[j])
-                    } else {
-                        (indices[j], indices[i])
-                    };
-                    candidate_pairs.insert((a, b));
+            if has_focus && !indices.iter().any(|&i| is_focused[i]) {
+                continue;
+            }
+            if indices.len() <= 64 {
+                for (i, &idx_i) in indices.iter().enumerate() {
+                    let foc_i = !has_focus || is_focused[idx_i];
+                    for &idx_j in &indices[(i + 1)..] {
+                        if !foc_i && !is_focused[idx_j] {
+                            continue;
+                        }
+                        let (a, b) = if idx_i < idx_j {
+                            (idx_i, idx_j)
+                        } else {
+                            (idx_j, idx_i)
+                        };
+                        candidate_pairs.insert((a, b));
+                    }
+                }
+            } else if has_focus {
+                let focused_in_bucket: Vec<usize> = indices
+                    .iter()
+                    .copied()
+                    .filter(|&i| is_focused[i])
+                    .take(32)
+                    .collect();
+                for &fi in &focused_in_bucket {
+                    let mut paired = 0usize;
+                    for &other in indices {
+                        if other == fi {
+                            continue;
+                        }
+                        let pair = if fi < other { (fi, other) } else { (other, fi) };
+                        candidate_pairs.insert(pair);
+                        paired += 1;
+                        if paired >= 64 {
+                            break;
+                        }
+                    }
                 }
             }
         }
     }
 
     let mut results = Vec::new();
-    for (i, j) in candidate_pairs {
+    for (pair_idx, (i, j)) in candidate_pairs.into_iter().enumerate() {
+        if pair_idx & 63 == 0 && is_cancelled(cancel) {
+            return Err(CancelledError.into());
+        }
+        if has_focus && !is_focused[i] && !is_focused[j] {
+            continue;
+        }
         let a = &prepared[i];
         let b = &prepared[j];
         if !opts.cross_lang && (a.func.lang != b.func.lang || a.func.is_doc_fence != b.func.is_doc_fence) {
@@ -215,7 +367,7 @@ pub fn find_similar(funcs: &[IrFunc], opts: &SimilarOptions) -> Vec<SimilarPair>
     if opts.limit > 0 && results.len() > opts.limit {
         results.truncate(opts.limit);
     }
-    results
+    Ok(results)
 }
 
 /// Run both Track 1 (Markdown prose/section similarity) and Track 2 (code + fenced-code IR similarity).
@@ -224,24 +376,37 @@ pub fn find_similar_all(
     doc_units: &[DocUnit],
     opts: &SimilarOptions,
 ) -> Vec<SimilarPair> {
+    find_similar_all_cancellable(funcs, doc_units, opts, None)
+        .expect("find_similar_all_cancellable is infallible without cancellation")
+}
+
+pub fn find_similar_all_cancellable(
+    funcs: &[IrFunc],
+    doc_units: &[DocUnit],
+    opts: &SimilarOptions,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<SimilarPair>> {
+    if is_cancelled(cancel) {
+        return Err(CancelledError.into());
+    }
     let mut unlimited = opts.clone();
     unlimited.limit = 0;
 
-    let mut results = find_similar(funcs, &unlimited);
+    let mut results = find_similar_cancellable(funcs, &unlimited, cancel)?;
     if opts.include_docs
         && opts
             .langs
             .as_ref()
             .is_none_or(|ls| ls.contains(&Language::Markdown))
     {
-        results.extend(find_similar_docs(doc_units, &unlimited));
+        results.extend(find_similar_docs_cancellable(doc_units, &unlimited, cancel)?);
     }
 
     sort_similar_pairs(&mut results);
     if opts.limit > 0 && results.len() > opts.limit {
         results.truncate(opts.limit);
     }
-    results
+    Ok(results)
 }
 
 struct PreparedDoc<'a> {
@@ -253,74 +418,97 @@ struct PreparedDoc<'a> {
 }
 
 pub fn find_similar_docs(doc_units: &[DocUnit], opts: &SimilarOptions) -> Vec<SimilarPair> {
-    let prepared: Vec<PreparedDoc> = doc_units
-        .iter()
-        .filter_map(|u| {
-            let words = if opts.strict_literals {
-                &u.words_strict
-            } else {
-                &u.words_norm
-            };
-            let tokens = words.len() + u.inline_code_tokens.len();
-            if tokens < opts.min_nodes {
-                return None;
-            }
-            let mut hasher = blake3::Hasher::new();
-            for w in words {
-                hasher.update(w.as_bytes());
-                hasher.update(&[0u8]);
-            }
-            hasher.update(&[1u8]);
-            for c in &u.inline_code_tokens {
-                hasher.update(c.as_bytes());
-                hasher.update(&[0u8]);
-            }
-            let exact_hash = *hasher.finalize().as_bytes();
+    find_similar_docs_cancellable(doc_units, opts, None)
+        .expect("find_similar_docs_cancellable is infallible without cancellation")
+}
 
-            let mut features: HashMap<u64, u32> = HashMap::new();
-            const LEX_WEIGHT: u32 = 6;
-            const STRUCT_WEIGHT: u32 = 1;
-            if words.len() >= 4 {
-                for win in words.windows(4) {
-                    let h = hash_str_slice("W4", win);
-                    *features.entry(h).or_insert(0) += LEX_WEIGHT;
-                }
-            } else {
-                for w in words {
-                    let h = hash_str_slice("W1", std::slice::from_ref(w));
-                    *features.entry(h).or_insert(0) += LEX_WEIGHT;
-                }
-            }
-            if u.inline_code_tokens.len() >= 2 {
-                for win in u.inline_code_tokens.windows(2) {
-                    let h = hash_str_slice("C2", win);
-                    *features.entry(h).or_insert(0) += LEX_WEIGHT;
-                }
-            } else if let Some(tok) = u.inline_code_tokens.first() {
-                let h = hash_str_slice("C1", std::slice::from_ref(tok));
+pub fn find_similar_docs_cancellable(
+    doc_units: &[DocUnit],
+    opts: &SimilarOptions,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<SimilarPair>> {
+    if is_cancelled(cancel) {
+        return Err(CancelledError.into());
+    }
+    let mut prepared: Vec<PreparedDoc> = Vec::new();
+    for (idx, u) in doc_units.iter().enumerate() {
+        if idx & 63 == 0 && is_cancelled(cancel) {
+            return Err(CancelledError.into());
+        }
+        let words = if opts.strict_literals {
+            &u.words_strict
+        } else {
+            &u.words_norm
+        };
+        let tokens = words.len() + u.inline_code_tokens.len();
+        if tokens < opts.min_nodes {
+            continue;
+        }
+        let mut hasher = blake3::Hasher::new();
+        for w in words {
+            hasher.update(w.as_bytes());
+            hasher.update(&[0u8]);
+        }
+        hasher.update(&[1u8]);
+        for c in &u.inline_code_tokens {
+            hasher.update(c.as_bytes());
+            hasher.update(&[0u8]);
+        }
+        let exact_hash = *hasher.finalize().as_bytes();
+
+        let mut features: HashMap<u64, u32> = HashMap::new();
+        const LEX_WEIGHT: u32 = 6;
+        const STRUCT_WEIGHT: u32 = 1;
+        if words.len() >= 4 {
+            for win in words.windows(4) {
+                let h = hash_str_slice("W4", win);
                 *features.entry(h).or_insert(0) += LEX_WEIGHT;
             }
-            let max_struct = ((words.len() + u.inline_code_tokens.len()) / 4).max(1);
-            if u.block_tags.len() >= 2 {
-                for win in u.block_tags.windows(2).take(max_struct) {
-                    let h = hash_str_slice("B2", win);
-                    *features.entry(h).or_insert(0) += STRUCT_WEIGHT;
-                }
-            } else if let Some(tag) = u.block_tags.first() {
-                let h = hash_str_slice("B1", std::slice::from_ref(tag));
+        } else {
+            for w in words {
+                let h = hash_str_slice("W1", std::slice::from_ref(w));
+                *features.entry(h).or_insert(0) += LEX_WEIGHT;
+            }
+        }
+        if u.inline_code_tokens.len() >= 2 {
+            for win in u.inline_code_tokens.windows(2) {
+                let h = hash_str_slice("C2", win);
+                *features.entry(h).or_insert(0) += LEX_WEIGHT;
+            }
+        } else if let Some(tok) = u.inline_code_tokens.first() {
+            let h = hash_str_slice("C1", std::slice::from_ref(tok));
+            *features.entry(h).or_insert(0) += LEX_WEIGHT;
+        }
+        let max_struct = ((words.len() + u.inline_code_tokens.len()) / 4).max(1);
+        if u.block_tags.len() >= 2 {
+            for win in u.block_tags.windows(2).take(max_struct) {
+                let h = hash_str_slice("B2", win);
                 *features.entry(h).or_insert(0) += STRUCT_WEIGHT;
             }
+        } else if let Some(tag) = u.block_tags.first() {
+            let h = hash_str_slice("B1", std::slice::from_ref(tag));
+            *features.entry(h).or_insert(0) += STRUCT_WEIGHT;
+        }
 
-            let minhash = compute_minhash(&features);
-            Some(PreparedDoc {
-                unit: u,
-                tokens,
-                exact_hash,
-                features,
-                minhash,
-            })
-        })
-        .collect();
+        let minhash = compute_minhash(&features);
+        prepared.push(PreparedDoc {
+            unit: u,
+            tokens,
+            exact_hash,
+            features,
+            minhash,
+        });
+    }
+
+    let has_focus = opts.has_path_focus();
+    let is_focused: Vec<bool> = if has_focus {
+        prepared.iter().map(|pd| opts.matches_path(&pd.unit.file)).collect()
+    } else {
+        Vec::new()
+    };
+    if has_focus && !is_focused.iter().any(|&b| b) {
+        return Ok(Vec::new());
+    }
 
     let mut candidate_pairs: HashSet<(usize, usize)> = HashSet::new();
 
@@ -329,15 +517,67 @@ pub fn find_similar_docs(doc_units: &[DocUnit], opts: &SimilarOptions) -> Vec<Si
         exact_buckets.entry(pd.exact_hash).or_default().push(idx);
     }
     for indices in exact_buckets.values() {
-        let cap = indices.len().min(32);
-        for i in 0..cap {
-            for j in (i + 1)..cap {
-                candidate_pairs.insert((indices[i], indices[j]));
+        if is_cancelled(cancel) {
+            return Err(CancelledError.into());
+        }
+        if indices.len() < 2 {
+            continue;
+        }
+        if has_focus && !indices.iter().any(|&i| is_focused[i]) {
+            continue;
+        }
+        if has_focus {
+            if indices.len() <= 64 {
+                for (i, &idx_i) in indices.iter().enumerate() {
+                    let foc_i = is_focused[idx_i];
+                    for &idx_j in &indices[(i + 1)..] {
+                        if !foc_i && !is_focused[idx_j] {
+                            continue;
+                        }
+                        let pair = if idx_i < idx_j {
+                            (idx_i, idx_j)
+                        } else {
+                            (idx_j, idx_i)
+                        };
+                        candidate_pairs.insert(pair);
+                    }
+                }
+            } else {
+                let focused_in_bucket: Vec<usize> = indices
+                    .iter()
+                    .copied()
+                    .filter(|&i| is_focused[i])
+                    .take(32)
+                    .collect();
+                for &fi in &focused_in_bucket {
+                    let mut paired = 0usize;
+                    for &other in indices {
+                        if other == fi {
+                            continue;
+                        }
+                        let pair = if fi < other { (fi, other) } else { (other, fi) };
+                        candidate_pairs.insert(pair);
+                        paired += 1;
+                        if paired >= 64 {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            let cap = indices.len().min(32);
+            for i in 0..cap {
+                for j in (i + 1)..cap {
+                    candidate_pairs.insert((indices[i], indices[j]));
+                }
             }
         }
     }
 
     for band in 0..BANDS {
+        if is_cancelled(cancel) {
+            return Err(CancelledError.into());
+        }
         let mut buckets: HashMap<[u64; ROWS_PER_BAND], Vec<usize>> = HashMap::new();
         let offset = band * ROWS_PER_BAND;
         for (idx, pd) in prepared.iter().enumerate() {
@@ -346,17 +586,47 @@ pub fn find_similar_docs(doc_units: &[DocUnit], opts: &SimilarOptions) -> Vec<Si
             buckets.entry(key).or_default().push(idx);
         }
         for indices in buckets.values() {
-            if indices.len() < 2 || indices.len() > 64 {
+            if indices.len() < 2 {
                 continue;
             }
-            for i in 0..indices.len() {
-                for j in (i + 1)..indices.len() {
-                    let (a, b) = if indices[i] < indices[j] {
-                        (indices[i], indices[j])
-                    } else {
-                        (indices[j], indices[i])
-                    };
-                    candidate_pairs.insert((a, b));
+            if has_focus && !indices.iter().any(|&i| is_focused[i]) {
+                continue;
+            }
+            if indices.len() <= 64 {
+                for (i, &idx_i) in indices.iter().enumerate() {
+                    let foc_i = !has_focus || is_focused[idx_i];
+                    for &idx_j in &indices[(i + 1)..] {
+                        if !foc_i && !is_focused[idx_j] {
+                            continue;
+                        }
+                        let (a, b) = if idx_i < idx_j {
+                            (idx_i, idx_j)
+                        } else {
+                            (idx_j, idx_i)
+                        };
+                        candidate_pairs.insert((a, b));
+                    }
+                }
+            } else if has_focus {
+                let focused_in_bucket: Vec<usize> = indices
+                    .iter()
+                    .copied()
+                    .filter(|&i| is_focused[i])
+                    .take(32)
+                    .collect();
+                for &fi in &focused_in_bucket {
+                    let mut paired = 0usize;
+                    for &other in indices {
+                        if other == fi {
+                            continue;
+                        }
+                        let pair = if fi < other { (fi, other) } else { (other, fi) };
+                        candidate_pairs.insert(pair);
+                        paired += 1;
+                        if paired >= 64 {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -365,7 +635,13 @@ pub fn find_similar_docs(doc_units: &[DocUnit], opts: &SimilarOptions) -> Vec<Si
     let mut raw_matches: Vec<(bool, SimilarPair)> = Vec::new();
     let mut matched_doc_file_pairs: HashSet<(String, String)> = HashSet::new();
 
-    for (i, j) in candidate_pairs {
+    for (pair_idx, (i, j)) in candidate_pairs.into_iter().enumerate() {
+        if pair_idx & 63 == 0 && is_cancelled(cancel) {
+            return Err(CancelledError.into());
+        }
+        if has_focus && !is_focused[i] && !is_focused[j] {
+            continue;
+        }
         let a = &prepared[i];
         let b = &prepared[j];
         if a.unit.is_document != b.unit.is_document {
@@ -460,7 +736,7 @@ pub fn find_similar_docs(doc_units: &[DocUnit], opts: &SimilarOptions) -> Vec<Si
     if opts.limit > 0 && results.len() > opts.limit {
         results.truncate(opts.limit);
     }
-    results
+    Ok(results)
 }
 
 fn sort_similar_pairs(results: &mut [SimilarPair]) {

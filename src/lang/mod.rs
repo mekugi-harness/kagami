@@ -13,10 +13,138 @@ use crate::model::{
     Span, Symbol, SymbolKind, Visibility,
 };
 use anyhow::Result;
-use tree_sitter::Node;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use tree_sitter::{Node, ParseOptions, ParseState, Parser, Point, Tree};
+
+/// Returned when cooperative cancellation is triggered during parsing or graph construction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CancelledError;
+
+impl fmt::Display for CancelledError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("operation cancelled")
+    }
+}
+
+impl std::error::Error for CancelledError {}
+
+/// Returned when a tree-sitter parse exceeds the configured `parse_timeout_micros`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseTimeoutError {
+    pub file: String,
+    pub timeout_micros: u64,
+}
+
+impl fmt::Display for ParseTimeoutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "tree-sitter parse timed out after {}us on {}",
+            self.timeout_micros, self.file
+        )
+    }
+}
+
+impl std::error::Error for ParseTimeoutError {}
+
+/// Cooperative cancellation and per-parse timeout controls for in-process library execution.
+#[derive(Clone, Copy, Default)]
+pub struct ParseControl<'a> {
+    /// Optional cooperative cancellation flag polled during parsing and graph resolution.
+    pub cancel: Option<&'a AtomicBool>,
+    /// Optional per-parse timeout in microseconds (`None` or `Some(0)` disables).
+    pub parse_timeout_micros: Option<u64>,
+}
+
+impl<'a> ParseControl<'a> {
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParseFailure {
+    Cancelled,
+    TimedOut,
+    Failed,
+}
+
+pub(crate) fn parse_with_control(
+    parser: &mut Parser,
+    src: &str,
+    control: ParseControl<'_>,
+) -> std::result::Result<Tree, ParseFailure> {
+    if control.is_cancelled() {
+        return Err(ParseFailure::Cancelled);
+    }
+    let timeout_us = control.parse_timeout_micros.filter(|&us| us > 0);
+    if control.cancel.is_none() && timeout_us.is_none() {
+        return parser.parse(src, None).ok_or(ParseFailure::Failed);
+    }
+    let deadline = timeout_us.map(|us| Instant::now() + Duration::from_micros(us));
+    let mut reason: Option<ParseFailure> = None;
+    let bytes = src.as_bytes();
+    let mut progress = |_state: &ParseState| {
+        if control.is_cancelled() {
+            reason = Some(ParseFailure::Cancelled);
+            return true;
+        }
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            reason = Some(ParseFailure::TimedOut);
+            return true;
+        }
+        false
+    };
+    let opts = ParseOptions::new().progress_callback(&mut progress);
+    let mut input = |byte_offset: usize, _pos: Point| -> &[u8] {
+        bytes.get(byte_offset..).unwrap_or(&[])
+    };
+    match parser.parse_with_options(&mut input, None, Some(opts)) {
+        Some(tree) => Ok(tree),
+        None => {
+            parser.reset();
+            Err(reason.unwrap_or_else(|| {
+                if control.is_cancelled() {
+                    ParseFailure::Cancelled
+                } else {
+                    ParseFailure::Failed
+                }
+            }))
+        }
+    }
+}
+
+pub(crate) fn parse_failure_to_anyhow(
+    err: ParseFailure,
+    lang_label: &str,
+    rel_path: &str,
+    control: ParseControl<'_>,
+) -> anyhow::Error {
+    match err {
+        ParseFailure::Cancelled => CancelledError.into(),
+        ParseFailure::TimedOut => ParseTimeoutError {
+            file: rel_path.to_string(),
+            timeout_micros: control.parse_timeout_micros.unwrap_or(0),
+        }
+        .into(),
+        ParseFailure::Failed => anyhow::anyhow!("failed to parse {} file {}", lang_label, rel_path),
+    }
+}
 
 pub fn extract_file(rel_path: &str, lang: Language, src: &str, blake3_hex: String) -> Result<FileExtract> {
-    extract_file_with_config(rel_path, lang, src, blake3_hex, &MarkdownConfig::default())
+    extract_file_with_options(
+        rel_path,
+        lang,
+        src,
+        blake3_hex,
+        &MarkdownConfig::default(),
+        ParseControl::default(),
+    )
 }
 
 pub fn extract_file_with_config(
@@ -26,16 +154,41 @@ pub fn extract_file_with_config(
     blake3_hex: String,
     md_cfg: &MarkdownConfig,
 ) -> Result<FileExtract> {
+    extract_file_with_options(
+        rel_path,
+        lang,
+        src,
+        blake3_hex,
+        md_cfg,
+        ParseControl::default(),
+    )
+}
+
+pub fn extract_file_with_options(
+    rel_path: &str,
+    lang: Language,
+    src: &str,
+    blake3_hex: String,
+    md_cfg: &MarkdownConfig,
+    control: ParseControl<'_>,
+) -> Result<FileExtract> {
+    if control.is_cancelled() {
+        return Err(CancelledError.into());
+    }
     match lang {
-        Language::Go => go::extract(rel_path, src, blake3_hex),
-        Language::Rust => rust::extract(rel_path, src, blake3_hex),
-        Language::TypeScript => ts_js::extract(rel_path, src, blake3_hex, Language::TypeScript, 0),
-        Language::JavaScript => ts_js::extract(rel_path, src, blake3_hex, Language::JavaScript, 0),
-        Language::Svelte => svelte::extract(rel_path, src, blake3_hex),
-        Language::Bash => bash::extract(rel_path, src, blake3_hex, 0, None),
-        Language::Just => justfile::extract(rel_path, src, blake3_hex),
+        Language::Go => go::extract_with_control(rel_path, src, blake3_hex, control),
+        Language::Rust => rust::extract_with_control(rel_path, src, blake3_hex, control),
+        Language::TypeScript => {
+            ts_js::extract_with_control(rel_path, src, blake3_hex, Language::TypeScript, 0, control)
+        }
+        Language::JavaScript => {
+            ts_js::extract_with_control(rel_path, src, blake3_hex, Language::JavaScript, 0, control)
+        }
+        Language::Svelte => svelte::extract_with_control(rel_path, src, blake3_hex, control),
+        Language::Bash => bash::extract_with_control(rel_path, src, blake3_hex, 0, None, control),
+        Language::Just => justfile::extract_with_control(rel_path, src, blake3_hex, control),
         Language::JsonSchema => extract_json_schema(rel_path, src, blake3_hex),
-        Language::Markdown => markdown::extract(rel_path, src, blake3_hex, md_cfg),
+        Language::Markdown => markdown::extract_with_control(rel_path, src, blake3_hex, md_cfg, control),
     }
 }
 

@@ -1,7 +1,7 @@
 # SPEC-0001: kagami Architecture Specification
 
 ## 1. Pipeline Overview
-1. **Discovery (`walker.rs`)**: Walks repository root using `ignore::WalkBuilder`, respecting `.gitignore`, `.ignore`, and skipping known metadata directories (`.git`, `.svn`, `.hg`, `node_modules`, `target`, `vendor`, `.kagami`). Optional `--path <glob>` filters analysis targets.
+1. **Discovery (`walker.rs`) & In-Memory Sources (`graph/mod.rs`)**: Walks repository root using `ignore::WalkBuilder`, respecting `.gitignore`, `.ignore`, and skipping known metadata directories (`.git`, `.svn`, `.hg`, `node_modules`, `target`, `vendor`, `.kagami`). Library consumers embedding `kagami` with `default-features = false` (omitting `cli`/`clap`) can alternatively construct graphs completely in memory via `CodeGraph::build_from_sources` (accepting `(rel_path, bytes)`, `Cargo.toml` contents, `MarkdownConfig`, optional virtual `known_paths`, cooperative `&AtomicBool` cancellation, and per-parse `parse_timeout_micros`) with zero filesystem reads or `.kagami/` writes.
 2. **Incremental Cache (`cache.rs`)**: Computes `blake3` hash per file. Unchanged files reuse cached `FileExtract` (symbols, references, bridge annotations, canonical IR functions).
 3. **Language Frontends (`lang/`)**:
    - `go.rs`: packages, functions, methods (receiver-qualified), types/structs/interfaces, calls, imports, `json:"..."` tags, RPC method strings, IR lowering.

@@ -1,4 +1,5 @@
 use crate::cache::GraphSnapshot;
+use crate::config::matches_path_scope;
 use crate::graph::bridges::is_virtual_kind;
 use crate::graph::CodeGraph;
 use crate::lang::markdown::is_test_markdown_path;
@@ -63,8 +64,32 @@ pub struct DeadOptions {
     pub allowlist: HashSet<String>,
     pub include_clusters: bool,
     pub path_filter: Option<GlobSet>,
+    /// Optional set of exact repo-relative file paths (normalized with `/` separators) to restrict
+    /// reported findings. Supports literal paths containing glob metacharacters like `[id]`.
+    pub exact_paths: Option<HashSet<String>>,
     pub min_confidence: Confidence,
     pub kinds: DeadKinds,
+}
+
+impl Default for DeadOptions {
+    fn default() -> Self {
+        Self {
+            scope: DeadScope::Prod,
+            langs: None,
+            allowlist: HashSet::new(),
+            include_clusters: true,
+            path_filter: None,
+            exact_paths: None,
+            min_confidence: Confidence::Heuristic,
+            kinds: DeadKinds::Callables,
+        }
+    }
+}
+
+impl DeadOptions {
+    pub fn matches_path(&self, path: &str) -> bool {
+        matches_path_scope(path, self.path_filter.as_ref(), self.exact_paths.as_ref())
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -246,10 +271,8 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
                 continue;
             }
         }
-        if let Some(ref pf) = opts.path_filter {
-            if !pf.is_match(&sym.file) {
-                continue;
-            }
+        if !opts.matches_path(&sym.file) {
+            continue;
         }
         if live[idx] {
             continue;
@@ -371,9 +394,7 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
             {
                 continue;
             }
-            if let Some(ref pf) = opts.path_filter
-                && !pf.is_match(&link.file)
-            {
+            if !opts.matches_path(&link.file) {
                 continue;
             }
             if has_allowlist
@@ -441,9 +462,7 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
             if conf < opts.min_confidence {
                 continue;
             }
-            if let Some(ref pf) = opts.path_filter
-                && !pf.is_match(&src_sym.file)
-            {
+            if !opts.matches_path(&src_sym.file) {
                 continue;
             }
             if has_allowlist
@@ -647,9 +666,7 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
         {
             continue;
         }
-        if let Some(ref pf) = opts.path_filter
-            && !pf.is_match(&sym.file)
-        {
+        if !opts.matches_path(&sym.file) {
             continue;
         }
         if live[idx] {
@@ -712,9 +729,7 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
             {
                 continue;
             }
-            if let Some(ref pf) = opts.path_filter
-                && !pf.is_match(&link.file)
-            {
+            if !opts.matches_path(&link.file) {
                 continue;
             }
             if has_allowlist
@@ -775,9 +790,7 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
             if conf < opts.min_confidence {
                 continue;
             }
-            if let Some(ref pf) = opts.path_filter
-                && !pf.is_match(&src_sym.file)
-            {
+            if !opts.matches_path(&src_sym.file) {
                 continue;
             }
             if has_allowlist

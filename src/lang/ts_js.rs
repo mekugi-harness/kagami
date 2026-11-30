@@ -1,7 +1,7 @@
 use crate::ir::{IrFunc, IrNode, LitClass, LoopKind, OpClass};
 use crate::lang::{
-    literal_node, looks_like_wire_method, make_symbol_id, map_binop, map_unop, node_span,
-    node_text, strip_quotes,
+    CancelledError, ParseControl, literal_node, looks_like_wire_method, make_symbol_id, map_binop,
+    map_unop, node_span, node_text, parse_failure_to_anyhow, parse_with_control, strip_quotes,
 };
 use crate::model::{
     BridgeHint, BridgeKind, BridgeRole, Confidence, EdgeKind, FileExtract, Language, RawRef,
@@ -461,11 +461,14 @@ pub(crate) fn collect_svelte_script_context(
     rel_path: &str,
     script_src: &str,
     ctx: &mut TsRefContext,
+    control: ParseControl<'_>,
 ) -> Result<()> {
     let mut parser = Parser::new();
     parser.set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())?;
-    let Some(tree) = parser.parse(script_src, None) else {
-        return Ok(());
+    let tree = match parse_with_control(&mut parser, script_src, control) {
+        Ok(tree) => tree,
+        Err(crate::lang::ParseFailure::Cancelled) => return Err(CancelledError.into()),
+        Err(_) => return Ok(()),
     };
     let ts_imports = collect_ts_imports(tree.root_node(), script_src, rel_path);
     ctx.imported_bindings.extend(ts_imports.bindings);
@@ -490,6 +493,7 @@ pub(crate) fn extract_template_exprs(
     ctx: &TsRefContext,
     refs: &mut Vec<RawRef>,
     bridges: &mut Vec<BridgeHint>,
+    control: ParseControl<'_>,
 ) -> Result<()> {
     if exprs.is_empty() {
         return Ok(());
@@ -497,6 +501,9 @@ pub(crate) fn extract_template_exprs(
     let mut parser = Parser::new();
     parser.set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())?;
     for expr in exprs {
+        if control.is_cancelled() {
+            return Err(CancelledError.into());
+        }
         let trimmed = expr.code.trim();
         if trimmed.is_empty() {
             continue;
@@ -505,8 +512,10 @@ pub(crate) fn extract_template_exprs(
             TemplateExprKind::Expr => format!("({});", trimmed),
             TemplateExprKind::ConstDecl => format!("const {};", trimmed),
         };
-        let Some(tree) = parser.parse(&wrapped, None) else {
-            continue;
+        let tree = match parse_with_control(&mut parser, &wrapped, control) {
+            Ok(tree) => tree,
+            Err(crate::lang::ParseFailure::Cancelled) => return Err(CancelledError.into()),
+            Err(_) => continue,
         };
         let mut scopes = if expr.shadowed.is_empty() {
             Vec::new()
@@ -535,7 +544,25 @@ pub fn extract(
     lang: Language,
     line_offset: usize,
 ) -> Result<FileExtract> {
-    extract_with_context(rel_path, src, blake3_hex, lang, line_offset, None)
+    extract_with_control(
+        rel_path,
+        src,
+        blake3_hex,
+        lang,
+        line_offset,
+        ParseControl::default(),
+    )
+}
+
+pub fn extract_with_control(
+    rel_path: &str,
+    src: &str,
+    blake3_hex: String,
+    lang: Language,
+    line_offset: usize,
+    control: ParseControl<'_>,
+) -> Result<FileExtract> {
+    extract_with_context(rel_path, src, blake3_hex, lang, line_offset, None, control)
 }
 
 pub(crate) fn extract_with_context(
@@ -545,6 +572,7 @@ pub(crate) fn extract_with_context(
     lang: Language,
     line_offset: usize,
     extra_ctx: Option<&TsRefContext>,
+    control: ParseControl<'_>,
 ) -> Result<FileExtract> {
     let mut parser = Parser::new();
     match lang {
@@ -559,9 +587,8 @@ pub(crate) fn extract_with_context(
             parser.set_language(&tree_sitter_javascript::LANGUAGE.into())?;
         }
     }
-    let tree = parser
-        .parse(src, None)
-        .ok_or_else(|| anyhow::anyhow!("failed to parse TS/JS file {}", rel_path))?;
+    let tree = parse_with_control(&mut parser, src, control)
+        .map_err(|err| parse_failure_to_anyhow(err, "TS/JS", rel_path, control))?;
 
     let is_sveltekit_route = rel_path.contains("/routes/")
         && (rel_path.ends_with("+page.ts")
@@ -1897,21 +1924,33 @@ fn collect_pattern_bindings(node: Node<'_>, src: &str, out: &mut HashSet<String>
     }
 }
 
-pub(crate) fn extract_ts_binding_names(pattern_src: &str) -> HashSet<String> {
+pub(crate) fn extract_ts_binding_names(
+    pattern_src: &str,
+    rel_path: &str,
+    control: ParseControl<'_>,
+) -> Result<HashSet<String>> {
+    if control.is_cancelled() {
+        return Err(CancelledError.into());
+    }
     let trimmed = pattern_src.trim();
     if trimmed.is_empty() {
-        return HashSet::new();
+        return Ok(HashSet::new());
     }
     let mut parser = Parser::new();
     if parser
         .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
         .is_err()
     {
-        return HashSet::new();
+        return Ok(HashSet::new());
     }
     let wrapped = format!("({}) => {{}};", trimmed);
-    let Some(tree) = parser.parse(&wrapped, None) else {
-        return HashSet::new();
+    let tree = match parse_with_control(&mut parser, &wrapped, control) {
+        Ok(tree) => tree,
+        Err(crate::lang::ParseFailure::Cancelled) => return Err(CancelledError.into()),
+        Err(err @ crate::lang::ParseFailure::TimedOut) => {
+            return Err(parse_failure_to_anyhow(err, "TypeScript", rel_path, control));
+        }
+        Err(crate::lang::ParseFailure::Failed) => return Ok(HashSet::new()),
     };
     let mut out = HashSet::new();
     let mut stack = vec![tree.root_node()];
@@ -1930,7 +1969,7 @@ pub(crate) fn extract_ts_binding_names(pattern_src: &str) -> HashSet<String> {
             stack.push(ch);
         }
     }
-    out
+    Ok(out)
 }
 
 fn collect_ts_param_bindings(plist: Node<'_>, src: &str, out: &mut HashSet<String>) {
