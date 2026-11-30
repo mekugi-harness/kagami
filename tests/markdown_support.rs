@@ -2015,7 +2015,7 @@ pub fn main() {
 
 import "embed"
 
-//go:embed all_docs/* chapters/chapter?.md "release notes/*.md" deep/**/intro.md
+//go:embed all_docs chapters/chapter?.md "release notes/*.md" deep/**/intro.md
 var Assets embed.FS
 
 func LocalRootTool() int {
@@ -2063,6 +2063,20 @@ Bad [reversed anchor](src/api.rs#L2-L0).
 
 ```rust
 use other_crate::api::run_api;
+```
+
+## Snippet Local Rust Mod
+
+```rust
+mod api {
+    pub fn run_api() -> i32 {
+        0
+    }
+}
+use api::run_api;
+fn demo() {
+    let _ = run_api();
+}
 ```
 
 ## Module Relative Rust Import
@@ -2129,7 +2143,7 @@ func demo() {
         include_docs: true,
     };
 
-    // Wrong crate must NOT link; module-relative and function-local alias MUST link at Resolved
+    // Wrong crate and snippet-local mod must NOT link; module-relative and function-local alias MUST link at Resolved
     let blast_api = analyze_blast_radius(&graph, "src/api.rs", "run_api", &caller_opts).unwrap();
     assert!(
         !blast_api
@@ -2137,6 +2151,14 @@ func demo() {
             .iter()
             .any(|i| i.symbol == "README.md#wrong-rust-crate"),
         "other_crate::api::run_api must not match local src/api.rs: {:?}",
+        blast_api.impacts
+    );
+    assert!(
+        !blast_api
+            .impacts
+            .iter()
+            .any(|i| i.symbol == "README.md#snippet-local-rust-mod"),
+        "snippet-local `mod api` must not link to repository src/api.rs: {:?}",
         blast_api.impacts
     );
     let mod_rel = blast_api

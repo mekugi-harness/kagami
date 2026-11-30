@@ -939,15 +939,18 @@ fn extract_fenced_code_block(
             };
             if let Ok(sub) = sub_res {
                 // Snippet-local declarations are NEVER registered as repo symbols.
-                let local_names: HashSet<String> =
+                let mut local_names: HashSet<String> =
                     sub.symbols.iter().map(|s| s.name.clone()).collect();
 
                 // Map imported local bindings to their module/package qualifiers so fenced
                 // `use` / `import` statements (including function-local Rust `use` statements)
                 // resolve deterministically at `Resolved` confidence.
                 let mut rust_use_map: HashMap<String, (String, String)> = HashMap::new();
+                let mut rust_local_mods: HashSet<String> = HashSet::new();
                 if fence_lang == Language::Rust {
-                    for (local_name, target_path, use_line) in extract_rust_fence_uses(body) {
+                    let (fence_uses, local_mods) = extract_rust_fence_uses_and_mods(body);
+                    rust_local_mods = local_mods;
+                    for (local_name, target_path, use_line) in fence_uses {
                         if local_name == "*" || local_name == "self" || target_path.is_empty() {
                             continue;
                         }
@@ -957,6 +960,14 @@ fn extract_fenced_code_block(
                             && orig_name != "*"
                             && orig_name != "self"
                         {
+                            let root_mod = mod_path
+                                .split("::")
+                                .find(|s| !matches!(*s, "" | "crate" | "self" | "super"))
+                                .unwrap_or("");
+                            if rust_local_mods.contains(root_mod) {
+                                local_names.insert(local_name);
+                                continue;
+                            }
                             doc_refs.push(RawDocRef::FenceRef {
                                 from_symbol_id: owner_id.to_string(),
                                 lang: Language::Rust,
@@ -990,6 +1001,17 @@ fn extract_fenced_code_block(
                 for r in sub.refs {
                     if r.qualifier.is_none() && local_names.contains(&r.target_name) {
                         continue;
+                    }
+                    if fence_lang == Language::Rust
+                        && let Some(ref q) = r.qualifier
+                    {
+                        let root_mod = q
+                            .split("::")
+                            .find(|s| !matches!(*s, "" | "crate" | "self" | "super"))
+                            .unwrap_or("");
+                        if rust_local_mods.contains(root_mod) {
+                            continue;
+                        }
                     }
                     let (target_name, qualifier) = if fence_lang == Language::Rust
                         && r.qualifier.is_none()
@@ -1125,28 +1147,30 @@ fn lower_top_level_bash_fence(
     Some(func)
 }
 
-/// Extract all Rust `use` bindings from a fenced code block (both top-level and function-local)
-/// with exact 1-based line numbers relative to the fence body.
-fn extract_rust_fence_uses(src: &str) -> Vec<(String, String, usize)> {
+/// Extract all Rust `use` bindings (top-level and function-local) and inline `mod` names
+/// declared inside a fenced code block with exact 1-based line numbers relative to the fence body.
+fn extract_rust_fence_uses_and_mods(src: &str) -> (Vec<(String, String, usize)>, HashSet<String>) {
     let mut parser = tree_sitter::Parser::new();
     if parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())
         .is_err()
     {
-        return Vec::new();
+        return (Vec::new(), HashSet::new());
     }
     let Some(tree) = parser.parse(src, None) else {
-        return Vec::new();
+        return (Vec::new(), HashSet::new());
     };
     let mut out = Vec::new();
-    collect_rust_fence_use_decls(tree.root_node(), src, &mut out);
-    out
+    let mut local_mods = HashSet::new();
+    collect_rust_fence_use_decls(tree.root_node(), src, &mut out, &mut local_mods);
+    (out, local_mods)
 }
 
 fn collect_rust_fence_use_decls(
     node: tree_sitter::Node<'_>,
     src: &str,
     out: &mut Vec<(String, String, usize)>,
+    local_mods: &mut HashSet<String>,
 ) {
     if node.kind() == "use_declaration" {
         if let Some(arg) = node.child_by_field_name("argument") {
@@ -1155,9 +1179,18 @@ fn collect_rust_fence_use_decls(
         }
         return;
     }
+    if node.kind() == "mod_item"
+        && node.child_by_field_name("body").is_some()
+        && let Some(name_n) = node.child_by_field_name("name")
+    {
+        let mod_name = name_n.utf8_text(src.as_bytes()).unwrap_or("").trim();
+        if !mod_name.is_empty() {
+            local_mods.insert(mod_name.to_string());
+        }
+    }
     let mut cursor = node.walk();
     for ch in node.children(&mut cursor) {
-        collect_rust_fence_use_decls(ch, src, out);
+        collect_rust_fence_use_decls(ch, src, out, local_mods);
     }
 }
 
