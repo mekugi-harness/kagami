@@ -177,43 +177,6 @@ pub fn analyze_blast_radius(
 
     let mut impacts = Vec::new();
 
-    // File Anchor Rule (ADR-0004 §2): when querying a code symbol, surface file-level DocRefs
-    // targeting its file at hop 1 with via_bridge = Some("FileRef:<path>") without sibling fan-out.
-    if target.lang != Language::Markdown
-        && opts.include_docs
-        && opts.cross_lang
-        && matches!(opts.direction, Direction::Callers | Direction::Both)
-        && (opts.depth == 0 || opts.depth >= 1)
-    {
-        for fdr in &graph.file_doc_refs {
-            if fdr.target_file != target.file {
-                continue;
-            }
-            let Some(src_sym) = graph.symbols.get(&fdr.from_symbol_id) else {
-                continue;
-            };
-            if !opts.include_tests && src_sym.is_test {
-                continue;
-            }
-            if visited.insert((src_sym.id.clone(), "caller")) {
-                impacts.push(ImpactItem {
-                    hop: 1,
-                    direction: "caller".to_string(),
-                    symbol: src_sym.qualified_name.clone(),
-                    file: src_sym.file.clone(),
-                    lang: src_sym.lang,
-                    span: src_sym.span,
-                    edge_kind: EdgeKind::DocRef,
-                    confidence: fdr.confidence,
-                    cross_lang: true,
-                    via_bridge: Some(format!("FileRef:{}", target.file)),
-                    is_test: src_sym.is_test,
-                });
-                queue.push_back((src_sym.id.clone(), 1, "caller"));
-            }
-        }
-    }
-
     while let Some((curr_id, dist, dir)) = queue.pop_front() {
         if opts.depth > 0 && dist >= opts.depth {
             continue;
@@ -320,6 +283,45 @@ pub fn analyze_blast_radius(
                         is_test: next_sym.is_test,
                     });
                     queue.push_back((next_id.clone(), dist + 1, dir));
+                }
+            }
+        }
+
+        // File Anchor Rule (ADR-0004 §2): after expanding direct hop-1 incoming edges on a code
+        // target, surface file-level DocRefs targeting its file at hop 1 with
+        // via_bridge = Some("FileRef:<path>") without shadowing direct symbol DocRefs or fanning
+        // out to sibling symbols.
+        if dist == 0
+            && dir == "caller"
+            && target.lang != Language::Markdown
+            && opts.include_docs
+            && opts.cross_lang
+        {
+            for fdr in &graph.file_doc_refs {
+                if fdr.target_file != target.file {
+                    continue;
+                }
+                let Some(src_sym) = graph.symbols.get(&fdr.from_symbol_id) else {
+                    continue;
+                };
+                if !opts.include_tests && src_sym.is_test {
+                    continue;
+                }
+                if visited.insert((src_sym.id.clone(), "caller")) {
+                    impacts.push(ImpactItem {
+                        hop: 1,
+                        direction: "caller".to_string(),
+                        symbol: src_sym.qualified_name.clone(),
+                        file: src_sym.file.clone(),
+                        lang: src_sym.lang,
+                        span: src_sym.span,
+                        edge_kind: EdgeKind::DocRef,
+                        confidence: fdr.confidence,
+                        cross_lang: true,
+                        via_bridge: Some(format!("FileRef:{}", target.file)),
+                        is_test: src_sym.is_test,
+                    });
+                    queue.push_back((src_sym.id.clone(), 1, "caller"));
                 }
             }
         }

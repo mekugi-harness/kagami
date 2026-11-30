@@ -1604,3 +1604,359 @@ mod tests {
         );
     }
 }
+
+#[test]
+fn test_markdown_edge_case_fixes() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    // 1. Two Rust modules with duplicate symbol names for testing:
+    //    - blast-radius direct DocRef priority over FileRef
+    //    - Rust fenced `use` resolution
+    //    - order-independent Tier 3 backtick section scoping
+    //    - frontmatter #L<n> code anchor resolution & out-of-range broken_anchor
+    write_file(
+        root,
+        "src/alpha.rs",
+        r#"pub fn shared_helper() -> i32 {
+    1
+}
+
+pub fn dup_handler() -> i32 {
+    shared_helper()
+}
+
+pub fn alpha_sibling() -> i32 {
+    2
+}
+"#,
+    );
+    write_file(
+        root,
+        "src/beta.rs",
+        r#"pub fn shared_helper() -> i32 {
+    10
+}
+
+pub fn dup_handler() -> i32 {
+    shared_helper()
+}
+"#,
+    );
+
+    // 2. Two Go packages with duplicate symbol names + //go:embed globs
+    write_file(
+        root,
+        "internal/alpha/run.go",
+        "package alpha\n\nfunc RunJob() int { return 1 }\n",
+    );
+    write_file(
+        root,
+        "internal/beta/run.go",
+        "package beta\n\nfunc RunJob() int { return 2 }\n",
+    );
+    write_file(
+        root,
+        "pkg/embedder/embed.go",
+        r#"package embedder
+
+import "embed"
+
+//go:embed guides/*.md all:notes/*.md
+var EmbeddedDocs embed.FS
+
+func main() {
+    _ = EmbeddedDocs
+}
+"#,
+    );
+    write_file(
+        root,
+        "pkg/embedder/guides/one.md",
+        "# Guide One\n\nEmbedded via glob.\n",
+    );
+    write_file(
+        root,
+        "pkg/embedder/guides/two.md",
+        "# Guide Two\n\nEmbedded via glob.\n",
+    );
+    write_file(
+        root,
+        "pkg/embedder/guides/nested/deep.md",
+        "# Deep Guide\n\nMust NOT match single-star guides/*.md.\n",
+    );
+    write_file(
+        root,
+        "pkg/embedder/notes/extra.md",
+        "# Extra Note\n\nEmbedded via all: glob.\n",
+    );
+
+    // 3. Docs exercising all forward/reverse/dead edge cases
+    write_file(
+        root,
+        "README.md",
+        r#"# Home
+
+See [Spec](docs/spec.md#both-file-and-symbol), [Fences](docs/fences.md), [Order](docs/order.md), and [Frontmatter](docs/fm.md).
+"#,
+    );
+    write_file(
+        root,
+        "docs/spec.md",
+        r#"# Spec
+
+## Both File And Symbol
+
+Links both [alpha.rs](../src/alpha.rs) and [shared_helper](../src/alpha.rs#L1-L3) in the same section.
+"#,
+    );
+    write_file(
+        root,
+        "docs/fences.md",
+        r#"# Fences
+
+## Rust Use Only
+
+```rust
+use demo_crate::alpha::shared_helper;
+```
+
+## Go Import Call
+
+```go
+package example
+
+import "example.com/app/internal/alpha"
+
+func demo() {
+    alpha.RunJob()
+}
+```
+"#,
+    );
+    write_file(
+        root,
+        "docs/order.md",
+        r#"# Order Independence
+
+## Reversed Backticks
+
+Calls `dup_handler` before naming `src/alpha.rs` later in the same section.
+"#,
+    );
+    write_file(
+        root,
+        "docs/fm.md",
+        r#"---
+covers:
+  - src/alpha.rs#L1-L3
+  - src/alpha.rs#L999
+---
+# Frontmatter Line Anchors
+
+Valid and out-of-range code line anchors in frontmatter.
+"#,
+    );
+    write_file(
+        root,
+        "crate/tests/fixtures/broken_fixture.md",
+        "# Fixture\n\nBroken [missing](nope.md) link inside test fixture.\n",
+    );
+    write_file(
+        root,
+        "tests/AGENTS.md",
+        "# Test Agents\n\nBroken [missing-rule](missing_rule.md) link inside entrypoint.\n",
+    );
+
+    let cfg = KagamiConfig::default();
+    let files = discover_files(root, &cfg.build_ignore_globset().unwrap(), None).unwrap();
+    let graph = CodeGraph::build_for_graph_with_config(root, &files, true, &cfg.markdown).unwrap();
+    let snap = CodeGraph::try_load_cached_snapshot_with_config(root, &files, &cfg.markdown)
+        .expect("cached snapshot should exist");
+
+    let caller_opts = BlastOptions {
+        depth: 2,
+        direction: Direction::Callers,
+        cross_lang: true,
+        include_env: false,
+        include_tests: true,
+        include_docs: true,
+    };
+
+    // Fix 1: direct symbol DocRef takes priority over FileRef in the same section,
+    // while unrelated sibling in src/alpha.rs still gets FileRef:src/alpha.rs,
+    // and hop-2 README.md caller still propagates.
+    let blast_shared =
+        analyze_blast_radius(&graph, "src/alpha.rs", "shared_helper", &caller_opts).unwrap();
+    let spec_impact = blast_shared
+        .impacts
+        .iter()
+        .find(|i| i.symbol == "docs/spec.md#both-file-and-symbol")
+        .expect("expected docs/spec.md#both-file-and-symbol caller");
+    assert_eq!(
+        spec_impact.via_bridge, None,
+        "direct symbol DocRef must not be shadowed by FileRef: {:?}",
+        spec_impact
+    );
+    assert_eq!(spec_impact.confidence, Confidence::Exact);
+
+    let blast_sib =
+        analyze_blast_radius(&graph, "src/alpha.rs", "alpha_sibling", &caller_opts).unwrap();
+    let sib_spec = blast_sib
+        .impacts
+        .iter()
+        .find(|i| i.symbol == "docs/spec.md#both-file-and-symbol")
+        .expect("sibling should still receive FileRef from docs/spec.md");
+    assert_eq!(sib_spec.via_bridge.as_deref(), Some("FileRef:src/alpha.rs"));
+    assert!(
+        blast_sib
+            .impacts
+            .iter()
+            .any(|i| i.hop == 2 && i.file == "README.md"),
+        "hop-2 DocLink caller via FileRef must still propagate: {:?}",
+        blast_sib.impacts
+    );
+
+    // Fix 2: Rust fenced `use` and Go fenced `import` resolve cleanly at Resolved confidence
+    let rust_fence_impact = blast_shared
+        .impacts
+        .iter()
+        .find(|i| i.symbol == "docs/fences.md#rust-use-only")
+        .expect("expected Rust fenced `use` to resolve to src/alpha.rs::shared_helper");
+    assert_eq!(rust_fence_impact.confidence, Confidence::Resolved);
+    let blast_beta_shared =
+        analyze_blast_radius(&graph, "src/beta.rs", "shared_helper", &caller_opts).unwrap();
+    assert!(
+        !blast_beta_shared
+            .impacts
+            .iter()
+            .any(|i| i.symbol == "docs/fences.md#rust-use-only"),
+        "Rust fenced `use demo_crate::alpha::shared_helper` must not link to src/beta.rs"
+    );
+
+    let blast_go_alpha =
+        analyze_blast_radius(&graph, "internal/alpha/run.go", "RunJob", &caller_opts).unwrap();
+    let go_fence_impact = blast_go_alpha
+        .impacts
+        .iter()
+        .find(|i| i.symbol == "docs/fences.md#go-import-call")
+        .expect("expected Go fenced import call to resolve to internal/alpha/run.go::RunJob");
+    assert_eq!(go_fence_impact.confidence, Confidence::Resolved);
+    let blast_go_beta =
+        analyze_blast_radius(&graph, "internal/beta/run.go", "RunJob", &caller_opts).unwrap();
+    assert!(
+        !blast_go_beta
+            .impacts
+            .iter()
+            .any(|i| i.symbol == "docs/fences.md#go-import-call"),
+        "Go fenced import call must not link to internal/beta/run.go"
+    );
+
+    // Fix 3: Order-independent Tier 3 backtick section scoping
+    let blast_dup_alpha =
+        analyze_blast_radius(&graph, "src/alpha.rs", "dup_handler", &caller_opts).unwrap();
+    let order_impact = blast_dup_alpha
+        .impacts
+        .iter()
+        .find(|i| i.symbol == "docs/order.md#reversed-backticks")
+        .expect(
+            "expected reversed backtick section scoping to resolve dup_handler -> src/alpha.rs",
+        );
+    assert_eq!(
+        order_impact.via_bridge, None,
+        "direct section-scoped DocRef must win over FileRef: {:?}",
+        order_impact
+    );
+    assert_eq!(order_impact.confidence, Confidence::Resolved);
+
+    // Fix 5: Tier 2 frontmatter #L<n> code anchor resolves directly to shared_helper
+    let fm_impact = blast_shared
+        .impacts
+        .iter()
+        .find(|i| i.file == "docs/fm.md")
+        .expect("expected frontmatter src/alpha.rs#L1-L3 to resolve to shared_helper");
+    assert_eq!(fm_impact.confidence, Confidence::Exact);
+    assert_eq!(fm_impact.via_bridge, None);
+
+    // Fix 4, 5, 6 in `dead --kinds docs`:
+    // - //go:embed guides/*.md all:notes/*.md keeps one.md, two.md, extra.md alive (not nested/deep.md)
+    // - frontmatter src/alpha.rs#L999 emits broken_anchor (not broken_link)
+    // - fixture broken_fixture.md link is suppressed under prod, reported under all
+    // - entrypoint tests/AGENTS.md broken link IS still reported under prod
+    let prod_doc_opts = DeadOptions {
+        scope: DeadScope::Prod,
+        langs: Some(HashSet::from([Language::Markdown])),
+        allowlist: HashSet::new(),
+        include_clusters: true,
+        path_filter: None,
+        min_confidence: Confidence::Heuristic,
+        kinds: DeadKinds::Docs,
+    };
+    for rep in [
+        analyze_dead(&graph, &prod_doc_opts),
+        analyze_dead_snapshot(&snap, &prod_doc_opts),
+    ] {
+        let items: Vec<(&str, &str, &str)> = rep
+            .symbols
+            .iter()
+            .map(|s| (s.file.as_str(), s.symbol.as_str(), s.reason.as_str()))
+            .collect();
+        assert!(
+            !items
+                .iter()
+                .any(|(_, sym, _)| *sym == "pkg/embedder/guides/one.md"
+                    || *sym == "pkg/embedder/guides/two.md"
+                    || *sym == "pkg/embedder/notes/extra.md"),
+            "go:embed globs must keep matched docs alive: {:?}",
+            items
+        );
+        assert!(
+            items
+                .iter()
+                .any(|(_, sym, r)| *sym == "pkg/embedder/guides/nested/deep.md"
+                    && *r == "unreferenced"),
+            "single-star guides/*.md must not match nested/deep.md: {:?}",
+            items
+        );
+        assert!(
+            items.iter().any(|(f, sym, r)| *f == "docs/fm.md"
+                && *sym == "src/alpha.rs#L999"
+                && *r == "broken_anchor"),
+            "out-of-range frontmatter code line anchor must emit broken_anchor: {:?}",
+            items
+        );
+        assert!(
+            !items
+                .iter()
+                .any(|(f, _, _)| *f == "crate/tests/fixtures/broken_fixture.md"),
+            "broken links in non-entrypoint test fixtures must be suppressed in prod scope: {:?}",
+            items
+        );
+        assert!(
+            items.iter().any(|(f, sym, r)| *f == "tests/AGENTS.md"
+                && *sym == "missing_rule.md"
+                && *r == "broken_link"),
+            "broken links in entrypoint tests/AGENTS.md must still be reported in prod scope: {:?}",
+            items
+        );
+    }
+
+    let all_doc_opts = DeadOptions {
+        scope: DeadScope::All,
+        ..prod_doc_opts
+    };
+    for rep in [
+        analyze_dead(&graph, &all_doc_opts),
+        analyze_dead_snapshot(&snap, &all_doc_opts),
+    ] {
+        assert!(
+            rep.symbols
+                .iter()
+                .any(|s| s.file == "crate/tests/fixtures/broken_fixture.md"
+                    && s.symbol == "nope.md"
+                    && s.reason == "broken_link"),
+            "broken links in test fixtures should be reported under --scope all: {:?}",
+            rep.symbols
+        );
+    }
+}

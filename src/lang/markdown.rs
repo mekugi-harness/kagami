@@ -941,15 +941,85 @@ fn extract_fenced_code_block(
                 // Snippet-local declarations are NEVER registered as repo symbols.
                 let local_names: HashSet<String> =
                     sub.symbols.iter().map(|s| s.name.clone()).collect();
+
+                // Map imported local bindings to their module/package qualifiers so fenced
+                // `use` / `import` statements resolve deterministically at `Resolved` confidence.
+                let mut rust_use_map: HashMap<String, (String, String)> = HashMap::new();
+                if fence_lang == Language::Rust {
+                    for u in &sub.rust_uses {
+                        if u.local_name == "*" || u.local_name == "self" || u.target_path.is_empty()
+                        {
+                            continue;
+                        }
+                        if let Some((mod_path, orig_name)) = u.target_path.rsplit_once("::")
+                            && !mod_path.is_empty()
+                            && !orig_name.is_empty()
+                            && orig_name != "*"
+                            && orig_name != "self"
+                        {
+                            let use_line = body
+                                .lines()
+                                .enumerate()
+                                .find(|(_, l)| {
+                                    l.contains("use ")
+                                        && (l.contains(orig_name) || l.contains(&u.local_name))
+                                })
+                                .map(|(idx, _)| idx + 1)
+                                .unwrap_or(1);
+                            doc_refs.push(RawDocRef::FenceRef {
+                                from_symbol_id: owner_id.to_string(),
+                                lang: Language::Rust,
+                                target_name: orig_name.to_string(),
+                                qualifier: Some(mod_path.to_string()),
+                                line: use_line + line_offset,
+                            });
+                            rust_use_map.insert(
+                                u.local_name.clone(),
+                                (mod_path.to_string(), orig_name.to_string()),
+                            );
+                        }
+                    }
+                }
+
+                let mut go_import_aliases: HashMap<String, String> = HashMap::new();
+                if fence_lang == Language::Go {
+                    for imp in &sub.imports {
+                        if let Some((alias, path)) = imp.split_once('=') {
+                            go_import_aliases.insert(alias.to_string(), path.to_string());
+                        } else if let Some(last) = imp.rsplit('/').next() {
+                            go_import_aliases.insert(last.to_string(), imp.clone());
+                            if last.starts_with('v')
+                                && last[1..].chars().all(|c| c.is_ascii_digit())
+                                && let Some(prev) = imp.rsplit('/').nth(1)
+                            {
+                                go_import_aliases.insert(prev.to_string(), imp.clone());
+                            }
+                        }
+                    }
+                }
+
                 for r in sub.refs {
                     if r.qualifier.is_none() && local_names.contains(&r.target_name) {
                         continue;
                     }
+                    let (target_name, qualifier) = if fence_lang == Language::Rust
+                        && r.qualifier.is_none()
+                        && let Some((mod_path, orig_name)) = rust_use_map.get(&r.target_name)
+                    {
+                        (orig_name.clone(), Some(mod_path.clone()))
+                    } else if fence_lang == Language::Go
+                        && let Some(ref q) = r.qualifier
+                        && let Some(imp_path) = go_import_aliases.get(q)
+                    {
+                        (r.target_name, Some(imp_path.clone()))
+                    } else {
+                        (r.target_name, r.qualifier)
+                    };
                     doc_refs.push(RawDocRef::FenceRef {
                         from_symbol_id: owner_id.to_string(),
                         lang: fence_lang,
-                        target_name: r.target_name,
-                        qualifier: r.qualifier,
+                        target_name,
+                        qualifier,
                         line: r.line + line_offset,
                     });
                 }

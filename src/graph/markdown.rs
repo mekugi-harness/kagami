@@ -3,7 +3,7 @@ use crate::model::{
     Confidence, Edge, EdgeKind, FileDocRef, FileExtract, Language, RawDocRef, Symbol, SymbolKind,
     UnresolvedDocLink,
 };
-use globset::GlobSet;
+use globset::{GlobBuilder, GlobSet};
 use rustc_hash::FxHashSet;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -405,6 +405,51 @@ pub fn resolve_markdown_graph(
                             Confidence::Exact,
                         );
                     }
+                } else if known_files.contains(resolved.as_str()) {
+                    section_files
+                        .entry(from_symbol_id.as_str())
+                        .or_default()
+                        .insert(resolved.clone());
+                    doc_files.insert(resolved.clone());
+                    if let Some((start_l, end_l)) = parse_line_fragment(slug) {
+                        let max_lines = file_line_counts
+                            .get(resolved.as_str())
+                            .copied()
+                            .unwrap_or(1);
+                        if start_l == 0 || start_l > max_lines || end_l > max_lines {
+                            push_unresolved(
+                                from_symbol_id,
+                                &ext.file,
+                                *line,
+                                raw_target.clone(),
+                                "broken_anchor",
+                                Confidence::Exact,
+                            );
+                        } else if let Some(sym) =
+                            find_innermost_symbol(&symbols_by_file, &resolved, start_l)
+                        {
+                            push_edge(
+                                from_symbol_id.clone(),
+                                sym.id.clone(),
+                                EdgeKind::DocRef,
+                                Confidence::Exact,
+                                &ext.file,
+                                *line,
+                                true,
+                            );
+                        } else {
+                            push_file_ref(from_symbol_id, &resolved, *line, Confidence::Exact);
+                        }
+                    } else {
+                        push_unresolved(
+                            from_symbol_id,
+                            &ext.file,
+                            *line,
+                            raw_target.clone(),
+                            "broken_anchor",
+                            Confidence::Exact,
+                        );
+                    }
                 } else {
                     push_unresolved(
                         from_symbol_id,
@@ -530,8 +575,10 @@ pub fn resolve_markdown_graph(
             }
         }
 
-        // Pass 3: Tier 3 Inline Backtick Code Spans
-        for r in &ext.doc_refs {
+        // Pass 3a: Tier 3 Inline Backtick path / path:line / path::Symbol spans first so
+        // section_files and doc_files are order-independent for Tiers 3b/3c.
+        let mut handled_inline_indices: HashSet<usize> = HashSet::new();
+        for (r_idx, r) in ext.doc_refs.iter().enumerate() {
             let RawDocRef::InlineCode {
                 from_symbol_id,
                 text,
@@ -551,6 +598,7 @@ pub fn resolve_markdown_graph(
                 && let Some(resolved) =
                     match_repo_file(&ext.file, lhs, known_files, &basename_to_files)
             {
+                handled_inline_indices.insert(r_idx);
                 section_files
                     .entry(from_symbol_id.as_str())
                     .or_default()
@@ -582,6 +630,7 @@ pub fn resolve_markdown_graph(
                 && let Some(resolved) =
                     match_repo_file(&ext.file, lhs, known_files, &basename_to_files)
             {
+                handled_inline_indices.insert(r_idx);
                 section_files
                     .entry(from_symbol_id.as_str())
                     .or_default()
@@ -611,6 +660,7 @@ pub fn resolve_markdown_graph(
                 && let Some(resolved) =
                     match_repo_file(&ext.file, trimmed, known_files, &basename_to_files)
             {
+                handled_inline_indices.insert(r_idx);
                 if let Some(&doc_id) = doc_by_file.get(resolved.as_str()) {
                     push_edge(
                         from_symbol_id.clone(),
@@ -629,6 +679,24 @@ pub fn resolve_markdown_graph(
                     doc_files.insert(resolved.clone());
                     push_file_ref(from_symbol_id, &resolved, *line, Confidence::Resolved);
                 }
+            }
+        }
+
+        // Pass 3b/3c: Tier 3 Inline Backtick qualified symbols & code-shaped bare identifiers
+        for (r_idx, r) in ext.doc_refs.iter().enumerate() {
+            if handled_inline_indices.contains(&r_idx) {
+                continue;
+            }
+            let RawDocRef::InlineCode {
+                from_symbol_id,
+                text,
+                line,
+            } = r
+            else {
+                continue;
+            };
+            let trimmed = text.trim();
+            if trimmed.contains(' ') {
                 continue;
             }
 
@@ -784,6 +852,77 @@ pub fn resolve_markdown_graph(
                             *line,
                             true,
                         );
+                        continue;
+                    }
+                }
+                // Rust module-qualified fence refs (e.g. `use kagami::graph::blast::analyze_blast_radius;`)
+                if *lang == Language::Rust
+                    && let Some(ids) = by_lang_name.get(&(Language::Rust, target_name.as_str()))
+                {
+                    let cands: Vec<&Symbol> = ids
+                        .iter()
+                        .filter_map(|id| symbols.get(id))
+                        .filter(|s| {
+                            s.kind != SymbolKind::Method && rust_mod_path_matches_file(q, &s.file)
+                        })
+                        .collect();
+                    let preferred: Vec<&Symbol> = if cands.len() > 1 {
+                        let crate_prefix = q.split("::").next().unwrap_or("").replace('-', "_");
+                        let narrowed: Vec<&Symbol> = cands
+                            .iter()
+                            .copied()
+                            .filter(|s| {
+                                rust_crate_dir_name(&s.file).is_some_and(|cd| cd == crate_prefix)
+                            })
+                            .collect();
+                        if !narrowed.is_empty() {
+                            narrowed
+                        } else {
+                            cands
+                        }
+                    } else {
+                        cands
+                    };
+                    if let Some(target) = narrow_unique_candidate(
+                        &preferred,
+                        section_files.get(from_symbol_id.as_str()),
+                        &doc_files,
+                    ) {
+                        push_edge(
+                            from_symbol_id.clone(),
+                            target.id.clone(),
+                            EdgeKind::DocRef,
+                            Confidence::Resolved,
+                            &ext.file,
+                            *line,
+                            true,
+                        );
+                        continue;
+                    }
+                }
+                // Go import-qualified fence refs (e.g. `import "example.com/mod/pkg/engine"; engine.Compute()`)
+                if *lang == Language::Go
+                    && let Some(ids) = by_lang_name.get(&(Language::Go, target_name.as_str()))
+                {
+                    let cands: Vec<&Symbol> = ids
+                        .iter()
+                        .filter_map(|id| symbols.get(id))
+                        .filter(|s| go_import_matches_symbol(q, s))
+                        .collect();
+                    if let Some(target) = narrow_unique_candidate(
+                        &cands,
+                        section_files.get(from_symbol_id.as_str()),
+                        &doc_files,
+                    ) {
+                        push_edge(
+                            from_symbol_id.clone(),
+                            target.id.clone(),
+                            EdgeKind::DocRef,
+                            Confidence::Resolved,
+                            &ext.file,
+                            *line,
+                            true,
+                        );
                     }
                 }
             } else if let Some(ids) = by_lang_name.get(&(*lang, target_name.as_str())) {
@@ -829,10 +968,6 @@ pub fn resolve_markdown_graph(
             .or_else(|| ext.symbols.first())
             .map(|s| s.id.clone());
         for imp in &ext.md_imports {
-            let resolved = resolve_doc_or_repo_path(&ext.file, &imp.raw_path, known_files);
-            let Some(&doc_id) = doc_by_file.get(resolved.as_str()) else {
-                continue;
-            };
             let from_id = imp
                 .from_symbol_id
                 .as_ref()
@@ -840,6 +975,37 @@ pub fn resolve_markdown_graph(
                 .cloned()
                 .or_else(|| fallback_owner.clone());
             let Some(from_id) = from_id else {
+                continue;
+            };
+            if imp.raw_path.contains('*')
+                || imp.raw_path.contains('?')
+                || imp.raw_path.contains('[')
+            {
+                let pat = resolve_lexical_path(&ext.file, &imp.raw_path);
+                if let Ok(glob) = GlobBuilder::new(&pat).literal_separator(true).build() {
+                    let matcher = glob.compile_matcher();
+                    let mut matched_docs: Vec<(&str, &str)> = doc_by_file
+                        .iter()
+                        .filter(|&(&doc_file, _)| matcher.is_match(doc_file))
+                        .map(|(&doc_file, &doc_id)| (doc_file, doc_id))
+                        .collect();
+                    matched_docs.sort_unstable_by_key(|&(doc_file, _)| doc_file);
+                    for (_, doc_id) in matched_docs {
+                        push_edge(
+                            from_id.clone(),
+                            doc_id.to_string(),
+                            EdgeKind::Imports,
+                            imp.confidence,
+                            &ext.file,
+                            imp.line,
+                            true,
+                        );
+                    }
+                }
+                continue;
+            }
+            let resolved = resolve_doc_or_repo_path(&ext.file, &imp.raw_path, known_files);
+            let Some(&doc_id) = doc_by_file.get(resolved.as_str()) else {
                 continue;
             };
             push_edge(
@@ -859,6 +1025,79 @@ pub fn resolve_markdown_graph(
         file_doc_refs,
         watched_paths,
     }
+}
+
+fn rust_crate_dir_name(sym_file: &str) -> Option<String> {
+    let (prefix, _) = sym_file.split_once("/src/")?;
+    let dir = prefix.rsplit('/').next().unwrap_or(prefix);
+    if dir.is_empty() {
+        None
+    } else {
+        Some(dir.replace('-', "_"))
+    }
+}
+
+fn rust_mod_path_matches_file(q: &str, sym_file: &str) -> bool {
+    let raw_segs: Vec<&str> = q.split("::").filter(|s| !s.is_empty()).collect();
+    if raw_segs.is_empty() {
+        return false;
+    }
+    let had_crate_prefix = matches!(raw_segs[0], "crate" | "self" | "super");
+    let q_segs: Vec<&str> = raw_segs
+        .into_iter()
+        .skip_while(|s| matches!(*s, "crate" | "self" | "super"))
+        .collect();
+    if !had_crate_prefix
+        && q_segs
+            .first()
+            .is_some_and(|s| matches!(*s, "std" | "core" | "alloc"))
+    {
+        return false;
+    }
+
+    let after_src = if let Some((_, rest)) = sym_file.split_once("/src/") {
+        rest
+    } else if let Some(rest) = sym_file.strip_prefix("src/") {
+        rest
+    } else {
+        sym_file
+    };
+    let no_ext = after_src.strip_suffix(".rs").unwrap_or(after_src);
+    let mut file_segs: Vec<&str> = no_ext.split('/').filter(|s| !s.is_empty()).collect();
+    if matches!(file_segs.last().copied(), Some("mod" | "lib" | "main")) {
+        file_segs.pop();
+    }
+
+    if file_segs.is_empty() {
+        if had_crate_prefix && q_segs.is_empty() {
+            return true;
+        }
+        if !had_crate_prefix && q_segs.len() == 1 {
+            return rust_crate_dir_name(sym_file)
+                .is_some_and(|cd| cd == q_segs[0].replace('-', "_"));
+        }
+        return false;
+    }
+
+    if q_segs == file_segs {
+        return true;
+    }
+    !had_crate_prefix && q_segs.len() == file_segs.len() + 1 && q_segs[1..] == file_segs
+}
+
+fn go_import_matches_symbol(q: &str, sym: &Symbol) -> bool {
+    if sym.kind == SymbolKind::Method {
+        return false;
+    }
+    if !q.contains('/') {
+        return sym.package_or_module == q;
+    }
+    let dir = sym.file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let imp_tail = q.split('/').skip(1).collect::<Vec<_>>().join("/");
+    dir == q
+        || (!imp_tail.is_empty() && (dir == imp_tail || dir.ends_with(&format!("/{}", imp_tail))))
+        || (!dir.is_empty() && q.ends_with(&format!("/{}", dir)))
+        || (dir.is_empty() && q.split('/').count() <= 3)
 }
 
 fn resolve_fence_import_target(

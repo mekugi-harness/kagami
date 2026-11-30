@@ -254,7 +254,8 @@ pub(crate) fn extract_go_md_imports(src: &str, symbols: &[Symbol]) -> Vec<Markdo
         if let Some(rest) = trimmed.strip_prefix("//go:embed") {
             let line_num = idx + 1;
             for tok in rest.split_whitespace() {
-                let clean = tok.trim_matches('"').trim_matches('\x60');
+                let raw_tok = tok.trim_matches('"').trim_matches('\x60');
+                let clean = raw_tok.strip_prefix("all:").unwrap_or(raw_tok);
                 if is_markdown_path(clean) {
                     out.push(MarkdownImportRef {
                         from_symbol_id: find_enclosing_or_next_symbol(symbols, line_num),
