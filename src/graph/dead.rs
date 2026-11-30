@@ -257,7 +257,8 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
         // Suppress orphan reporting for non-entrypoint Markdown files under test/fixture dirs,
         // without overloading is_test (so designated roots like tests/AGENTS.md still propagate
         // liveness and fixtures never become live roots under --scope all).
-        if sym.lang == Language::Markdown
+        if opts.scope == DeadScope::Prod
+            && sym.lang == Language::Markdown
             && sym.kind == SymbolKind::Document
             && is_test_markdown_path(&sym.file)
         {
@@ -292,6 +293,16 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
                                     return false;
                                 }
                                 if opts.scope == DeadScope::Prod && src.is_test {
+                                    return false;
+                                }
+                                if opts.scope == DeadScope::Prod
+                                    && is_doc
+                                    && src.lang == Language::Markdown
+                                    && is_test_markdown_path(&src.file)
+                                    && id_to_idx
+                                        .get(src.id.as_str())
+                                        .is_some_and(|&s_idx| !live[s_idx])
+                                {
                                     return false;
                                 }
                             }
@@ -521,21 +532,6 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
         if !skip_for_liveness {
             outgoing[from].push(to);
         }
-        if from != to
-            && ce.kind != EdgeKind::EnvRef
-            && ce.kind != EdgeKind::Implements
-            && !skip_for_liveness
-            && !(to_is_md && snap.symbols[from].file == snap.symbols[to].file)
-            && !(opts.scope == DeadScope::Prod && snap.symbols[from].is_test)
-        {
-            caller_counts[to] += 1;
-            if to_is_md
-                && snap.symbols[to].kind == SymbolKind::Section
-                && let Some(&d_idx) = doc_idx_by_file.get(snap.symbols[to].file.as_str())
-            {
-                caller_counts[d_idx] += 1;
-            }
-        }
     }
 
     loop {
@@ -589,6 +585,39 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
         }
     }
 
+    for ce in &snap.edges {
+        let from = ce.from as usize;
+        let to = ce.to as usize;
+        if from >= n || to >= n || from == to {
+            continue;
+        }
+        let from_is_md = snap.symbols[from].lang == Language::Markdown;
+        let to_is_md = snap.symbols[to].lang == Language::Markdown;
+        let skip_for_liveness = ce.kind == EdgeKind::EnvRef
+            || ce.kind == EdgeKind::DocRef
+            || (from_is_md && matches!(ce.kind, EdgeKind::WireRpc | EdgeKind::CliExec));
+        if ce.kind == EdgeKind::EnvRef
+            || ce.kind == EdgeKind::Implements
+            || skip_for_liveness
+            || (to_is_md && snap.symbols[from].file == snap.symbols[to].file)
+            || (opts.scope == DeadScope::Prod && snap.symbols[from].is_test)
+            || (opts.scope == DeadScope::Prod
+                && to_is_md
+                && from_is_md
+                && is_test_markdown_path(&snap.symbols[from].file)
+                && !live[from])
+        {
+            continue;
+        }
+        caller_counts[to] += 1;
+        if to_is_md
+            && snap.symbols[to].kind == SymbolKind::Section
+            && let Some(&d_idx) = doc_idx_by_file.get(snap.symbols[to].file.as_str())
+        {
+            caller_counts[d_idx] += 1;
+        }
+    }
+
     let mut dead_list = Vec::new();
     let mut unreferenced = 0usize;
     let mut unreachable_clusters = 0usize;
@@ -619,7 +648,8 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
         if live[idx] {
             continue;
         }
-        if sym.lang == Language::Markdown
+        if opts.scope == DeadScope::Prod
+            && sym.lang == Language::Markdown
             && sym.kind == SymbolKind::Document
             && is_test_markdown_path(&sym.file)
         {
@@ -779,10 +809,11 @@ fn is_known_test_entrypoint(sym: &crate::model::Symbol) -> bool {
     match sym.lang {
         Language::Rust => false,
         Language::Go => {
-            sym.name.starts_with("Test")
-                || sym.name.starts_with("Benchmark")
-                || sym.name.starts_with("Fuzz")
-                || sym.name.starts_with("Example")
+            sym.kind == SymbolKind::Function
+                && (sym.name.starts_with("Test")
+                    || sym.name.starts_with("Benchmark")
+                    || sym.name.starts_with("Fuzz")
+                    || sym.name.starts_with("Example"))
         }
         _ => true,
     }

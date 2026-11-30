@@ -1449,6 +1449,19 @@ pub fn only_in_unused_test_helper() -> i32 {
     2
 }
 
+pub fn gated_only_api() -> i32 {
+    3
+}
+
+pub fn wasm_tested_api() -> i32 {
+    4
+}
+
+#[cfg(test)]
+fn unused_cfg_test_fn() -> i32 {
+    gated_only_api()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1465,13 +1478,18 @@ mod tests {
     fn real_test() {
         assert_eq!(helper_used_by_test(), 1);
     }
+
+    #[wasm_bindgen_test]
+    fn wasm_test() {
+        assert_eq!(wasm_tested_api(), 4);
+    }
 }
 "#,
     );
     write_file(
         root,
         "README.md",
-        "# Home\n\nMentions `exercised_via_helper` and `only_in_unused_test_helper`.\n",
+        "# Home\n\nMentions `exercised_via_helper`, `only_in_unused_test_helper`, `gated_only_api`, and `wasm_tested_api`.\n",
     );
 
     let cfg = KagamiConfig::default();
@@ -1517,6 +1535,37 @@ mod tests {
                 .any(|(s, r)| s.contains("only_in_unused_test_helper") && *r == "stale_ref"),
             "unused #[cfg(test)] helper must NOT suppress stale_ref: {:?}",
             syms
+        );
+        assert!(
+            syms.iter()
+                .any(|(s, r)| s.contains("gated_only_api") && *r == "stale_ref"),
+            "unused #[cfg(test)] fn must NOT suppress stale_ref: {:?}",
+            syms
+        );
+        assert!(
+            !syms
+                .iter()
+                .any(|(s, r)| s.contains("wasm_tested_api") && *r == "stale_ref"),
+            "#[wasm_bindgen_test] must suppress stale_ref: {:?}",
+            syms
+        );
+    }
+
+    // Under --scope prod --no-clusters, fixture link must NOT hide docs/orphan-prod.md!
+    let no_clusters_opts = DeadOptions {
+        include_clusters: false,
+        ..prod_opts.clone()
+    };
+    for rep in [
+        analyze_dead(&graph, &no_clusters_opts),
+        analyze_dead_snapshot(&snap, &no_clusters_opts),
+    ] {
+        assert!(
+            rep.symbols
+                .iter()
+                .any(|s| s.symbol == "docs/orphan-prod.md" && s.reason == "unreferenced"),
+            "fixture link must not hide docs/orphan-prod.md under --no-clusters: {:?}",
+            rep.symbols
         );
     }
 

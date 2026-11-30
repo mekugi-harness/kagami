@@ -195,17 +195,21 @@ fn attr_path(attr: &str) -> &str {
     inner[..end].trim()
 }
 
-fn attr_is_test(attr: &str) -> bool {
+fn attr_is_runnable_test(attr: &str) -> bool {
     let path = attr_path(attr);
     let last = path.rsplit("::").next().unwrap_or(path);
-    if matches!(
+    matches!(
         last,
-        "test" | "bench" | "rstest" | "test_case" | "traced_test"
+        "test" | "bench" | "rstest" | "test_case" | "traced_test" | "wasm_bindgen_test"
     ) || path == "criterion"
         || path.starts_with("criterion::")
-    {
+}
+
+fn attr_is_test(attr: &str) -> bool {
+    if attr_is_runnable_test(attr) {
         return true;
     }
+    let path = attr_path(attr);
     if (path == "cfg" || path.ends_with("::cfg"))
         && let Some(idx) = attr.find("cfg(")
     {
@@ -958,6 +962,9 @@ fn walk_rust_items(
             continue;
         }
         let attrs = std::mem::take(&mut pending_attrs);
+        let has_runnable_test_attr = attrs
+            .iter()
+            .any(|&a| attr_is_runnable_test(node_text(a, ctx.src)));
         let has_test_attr = attrs.iter().any(|&a| attr_is_test(node_text(a, ctx.src)));
         let has_cfg_attr = attrs
             .iter()
@@ -1433,7 +1440,7 @@ fn walk_rust_items(
                     let vis = rust_visibility(child, ctx.src);
                     let is_test = in_test_mod || has_test_attr;
                     let is_cfg = (in_cfg_item || has_cfg_attr) && !is_test;
-                    let is_entrypoint = name == "main" || has_export_attr || has_test_attr;
+                    let is_entrypoint = name == "main" || has_export_attr || has_runnable_test_attr;
                     if !mod_path.is_empty() {
                         ctx.symbol_mod_scopes
                             .insert(id.clone(), mod_path.to_string());
