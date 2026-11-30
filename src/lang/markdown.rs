@@ -964,7 +964,7 @@ fn extract_fenced_code_block(
                                 .split("::")
                                 .find(|s| !matches!(*s, "" | "crate" | "self" | "super"))
                                 .unwrap_or("");
-                            if rust_local_mods.contains(root_mod) {
+                            if !mod_path.starts_with("::") && rust_local_mods.contains(root_mod) {
                                 local_names.insert(local_name);
                                 continue;
                             }
@@ -1004,6 +1004,7 @@ fn extract_fenced_code_block(
                     }
                     if fence_lang == Language::Rust
                         && let Some(ref q) = r.qualifier
+                        && !q.starts_with("::")
                     {
                         let root_mod = q
                             .split("::")
@@ -1180,6 +1181,7 @@ fn collect_rust_fence_use_decls(
         return;
     }
     if node.kind() == "mod_item"
+        && node.parent().is_some_and(|p| p.kind() == "source_file")
         && node.child_by_field_name("body").is_some()
         && let Some(name_n) = node.child_by_field_name("name")
     {
