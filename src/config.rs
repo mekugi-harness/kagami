@@ -343,6 +343,83 @@ fn format_rebased_segments(segs: &[&str], trailing_slash: bool) -> String {
     }
 }
 
+fn expand_brace_alternatives(seg: &str) -> Vec<String> {
+    let bytes = seg.as_bytes();
+    let mut depth = 0usize;
+    let mut open_idx = None;
+    let mut close_idx = None;
+    let mut commas = Vec::new();
+    let mut in_brackets = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'[' if !in_brackets => in_brackets = true,
+            b']' if in_brackets => in_brackets = false,
+            b'{' if !in_brackets => {
+                if depth == 0 {
+                    open_idx = Some(i);
+                }
+                depth += 1;
+            }
+            b',' if !in_brackets && depth == 1 => commas.push(i),
+            b'}' if !in_brackets && depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    close_idx = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let (Some(open), Some(close)) = (open_idx, close_idx) else {
+        return vec![seg.to_string()];
+    };
+    let head = &seg[..open];
+    let tail = &seg[close + 1..];
+    let mut parts = Vec::new();
+    let mut start = open + 1;
+    for comma in commas {
+        parts.push(&seg[start..comma]);
+        start = comma + 1;
+    }
+    parts.push(&seg[start..close]);
+    let mut out = Vec::new();
+    for part in parts {
+        let combined = format!("{head}{part}{tail}");
+        for expanded in expand_brace_alternatives(&combined) {
+            if out.len() >= 64 {
+                return out;
+            }
+            out.push(expanded);
+        }
+    }
+    out
+}
+
+fn rfind_star_outside_brackets(s: &str) -> Option<usize> {
+    let mut in_brackets = false;
+    let mut last = None;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '[' if !in_brackets => in_brackets = true,
+            ']' if in_brackets => in_brackets = false,
+            '*' if !in_brackets => last = Some(i),
+            _ => {}
+        }
+    }
+    last
+}
+
+fn glob_matches_path(pattern: &str, target: &str) -> bool {
+    if !has_glob_meta(pattern) {
+        pattern == target
+    } else {
+        Glob::new(pattern)
+            .ok()
+            .is_some_and(|g| g.compile_matcher().is_match(target))
+    }
+}
+
 fn rebase_patterns_for_nested(
     rel_clean: &str,
     nested_rel: &str,
@@ -352,19 +429,13 @@ fn rebase_patterns_for_nested(
     let mut out: Vec<String> = Vec::new();
     for i in 1..=pat_segs.len() {
         let prefix = pat_segs[..i].join("/");
-        let matched = if !has_glob_meta(&prefix) {
-            prefix == nested_rel
-        } else {
-            Glob::new(&prefix)
-                .ok()
-                .is_some_and(|g| g.compile_matcher().is_match(nested_rel))
-        };
-        if matched {
-            let rest = &pat_segs[i..];
+        let rest = &pat_segs[i..];
+        let last_seg = pat_segs[i - 1];
+
+        if glob_matches_path(&prefix, nested_rel) {
             if rest.is_empty() {
                 return vec![String::new()];
             }
-            let last_seg = pat_segs[i - 1];
             if last_seg == "**" {
                 let cont = format_rebased_segments(&pat_segs[i - 1..], trailing_slash);
                 if !out.contains(&cont) {
@@ -375,15 +446,29 @@ fn rebase_patterns_for_nested(
                 if !out.contains(&direct) {
                     out.push(direct);
                 }
-                if let Some(star_idx) = last_seg.rfind('*') {
-                    let cont_seg = &last_seg[star_idx..];
-                    let mut cont_segs = Vec::with_capacity(rest.len() + 1);
-                    cont_segs.push(cont_seg);
-                    cont_segs.extend_from_slice(rest);
-                    let cont = format_rebased_segments(&cont_segs, trailing_slash);
-                    if !out.contains(&cont) {
-                        out.push(cont);
-                    }
+            }
+        }
+
+        if last_seg != "**" && !rest.is_empty() && last_seg.contains('*') {
+            let before = &pat_segs[..i - 1];
+            for alt in expand_brace_alternatives(last_seg) {
+                let Some(star_idx) = rfind_star_outside_brackets(&alt) else {
+                    continue;
+                };
+                let alt_prefix = &alt[..=star_idx];
+                let mut probe_segs: Vec<&str> = before.to_vec();
+                probe_segs.push(alt_prefix);
+                let probe_pat = probe_segs.join("/");
+                if !glob_matches_path(&probe_pat, nested_rel) {
+                    continue;
+                }
+                let cont_seg = &alt[star_idx..];
+                let mut cont_segs = Vec::with_capacity(rest.len() + 1);
+                cont_segs.push(cont_seg);
+                cont_segs.extend_from_slice(rest);
+                let cont = format_rebased_segments(&cont_segs, trailing_slash);
+                if Glob::new(&cont).is_ok() && !out.contains(&cont) {
+                    out.push(cont);
                 }
             }
         }

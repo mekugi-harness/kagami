@@ -2014,3 +2014,168 @@ fn test_review_round4_separator_spanning_wildcard_into_submodule() {
         sub_json
     );
 }
+
+#[test]
+fn test_review_round5_brace_alternatives_and_suffix_globs() {
+    let dir = TempDir::new().unwrap();
+    let parent = dir.path().join("repo");
+    fs::create_dir_all(&parent).unwrap();
+    git(&parent, &["init", "-b", "main"]);
+    write_file(&parent, "src/main.rs", "fn main() {}\n");
+    write_file(
+        &parent,
+        "packages/app-dep/src/lib.rs",
+        "pub fn parent_suffix_dead() -> i32 { 1 }\n",
+    );
+    git(&parent, &["add", "."]);
+    git(&parent, &["commit", "-m", "init"]);
+
+    // 1. Submodule `packages/foo-dep` with ONLY `components/src/lib.rs` (does NOT end in `-dep`
+    //    before `src/lib.rs`), so `packages/*-dep/src/lib.rs` matches ONLY parent `app-dep`.
+    let foo_dep_src = dir.path().join("foo_dep_src");
+    fs::create_dir_all(&foo_dep_src).unwrap();
+    git(&foo_dep_src, &["init", "-b", "main"]);
+    write_file(
+        &foo_dep_src,
+        "components/src/lib.rs",
+        "pub fn foo_dep_comp_dead() -> i32 { 2 }\n",
+    );
+    git(&foo_dep_src, &["add", "."]);
+    git(&foo_dep_src, &["commit", "-m", "init foo-dep"]);
+
+    // 2. Submodule `packages/plugin` for brace alternation `{d*,plugin}`
+    let plugin_src = dir.path().join("plugin_src");
+    fs::create_dir_all(&plugin_src).unwrap();
+    git(&plugin_src, &["init", "-b", "main"]);
+    write_file(
+        &plugin_src,
+        "src/lib.rs",
+        "pub fn plugin_root_dead() -> i32 { 3 }\n",
+    );
+    write_file(
+        &plugin_src,
+        "components/src/lib.rs",
+        "pub fn plugin_comp_dead() -> i32 { 4 }\n",
+    );
+    git(&plugin_src, &["add", "."]);
+    git(&plugin_src, &["commit", "-m", "init plugin"]);
+
+    git(
+        &parent,
+        &[
+            "submodule",
+            "add",
+            foo_dep_src.to_str().unwrap(),
+            "packages/foo-dep",
+        ],
+    );
+    git(
+        &parent,
+        &[
+            "submodule",
+            "add",
+            plugin_src.to_str().unwrap(),
+            "packages/plugin",
+        ],
+    );
+    git(&parent, &["commit", "-m", "add submodules"]);
+
+    let bin = env!("CARGO_BIN_EXE_kagami");
+
+    // A. `packages/*-dep/src/lib.rs` must succeed on parent `packages/app-dep/src/lib.rs`
+    //    without a false multi-root conflict against `packages/foo-dep/components/src/lib.rs`.
+    let suffix_out = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "dead",
+            "--path",
+            "packages/*-dep/src/lib.rs",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        suffix_out.status.success(),
+        "packages/*-dep/src/lib.rs must not falsely conflict with foo-dep/components: {}",
+        String::from_utf8_lossy(&suffix_out.stderr)
+    );
+    let suffix_json: serde_json::Value = serde_json::from_slice(&suffix_out.stdout).unwrap();
+    assert!(
+        suffix_json["symbols"].as_array().unwrap().iter().any(|s| {
+            s["symbol"].as_str() == Some("parent_suffix_dead")
+                && s["file"].as_str() == Some("packages/app-dep/src/lib.rs")
+        }),
+        "expected parent_suffix_dead from parent checkout: {}",
+        suffix_json
+    );
+
+    // B. Brace glob `packages/{d*,plugin}/src/lib.rs` selects `packages/plugin` cleanly
+    //    (matching `src/lib.rs` and NOT `components/src/lib.rs`, without brace parse errors).
+    let brace_lit = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "dead",
+            "--path",
+            "packages/{d*,plugin}/src/lib.rs",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        brace_lit.status.success(),
+        "brace glob packages/{{d*,plugin}}/src/lib.rs failed: {}",
+        String::from_utf8_lossy(&brace_lit.stderr)
+    );
+    let brace_lit_json: serde_json::Value = serde_json::from_slice(&brace_lit.stdout).unwrap();
+    let brace_syms = brace_lit_json["symbols"].as_array().unwrap();
+    assert!(
+        brace_syms.iter().any(|s| {
+            s["symbol"].as_str() == Some("plugin_root_dead")
+                && s["file"].as_str() == Some("src/lib.rs")
+        }),
+        "expected plugin_root_dead at src/lib.rs: {}",
+        brace_lit_json
+    );
+    assert!(
+        !brace_syms
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("plugin_comp_dead")),
+        "literal plugin alternative must not match components/src/lib.rs: {}",
+        brace_lit_json
+    );
+
+    // C. Brace glob wildcard alternative `packages/{f*,other}/src/lib.rs` matches
+    //    `packages/foo-dep/components/src/lib.rs` via separator-spanning `f*` continuation!
+    let brace_wild = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "--no-cache",
+            "dead",
+            "--path",
+            "packages/{f*,other}/src/lib.rs",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        brace_wild.status.success(),
+        "brace glob packages/{{f*,other}}/src/lib.rs failed: {}",
+        String::from_utf8_lossy(&brace_wild.stderr)
+    );
+    let brace_wild_json: serde_json::Value = serde_json::from_slice(&brace_wild.stdout).unwrap();
+    assert!(
+        brace_wild_json["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["symbol"].as_str() == Some("foo_dep_comp_dead")
+                && s["file"].as_str() == Some("components/src/lib.rs")),
+        "expected foo_dep_comp_dead via brace wildcard continuation: {}",
+        brace_wild_json
+    );
+}
