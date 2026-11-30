@@ -1433,7 +1433,7 @@ fn walk_rust_items(
                     let vis = rust_visibility(child, ctx.src);
                     let is_test = in_test_mod || has_test_attr;
                     let is_cfg = (in_cfg_item || has_cfg_attr) && !is_test;
-                    let is_entrypoint = name == "main" || has_export_attr;
+                    let is_entrypoint = name == "main" || has_export_attr || has_test_attr;
                     if !mod_path.is_empty() {
                         ctx.symbol_mod_scopes
                             .insert(id.clone(), mod_path.to_string());

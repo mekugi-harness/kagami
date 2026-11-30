@@ -1406,3 +1406,135 @@ mod tests {
         );
     }
 }
+
+#[test]
+fn test_pr22_review_regressions_test_root_propagation_fixture_scope_and_unused_test_helper() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    // 1. Agent root inside tests/ must propagate liveness to linked production guide in prod scope
+    write_file(
+        root,
+        "tests/AGENTS.md",
+        "# Test Agents\n\n## Rules\n\nFollow [Testing Guide](../docs/testing-conventions.md).\n",
+    );
+    write_file(
+        root,
+        "docs/testing-conventions.md",
+        "# Testing Conventions\n\nLinked only from tests/AGENTS.md.\n",
+    );
+
+    // 2. Fixture linking to an unreferenced production guide must NOT keep it live under --scope all
+    write_file(
+        root,
+        "crate/tests/fixtures/sample.md",
+        "# Fixture\n\nLinks [Orphan Prod Guide](../../../docs/orphan-prod.md).\n",
+    );
+    write_file(
+        root,
+        "docs/orphan-prod.md",
+        "# Orphan Prod Guide\n\nOnly linked from a test fixture.\n",
+    );
+
+    // 3. Unused #[cfg(test)] helper calling old_api must NOT suppress stale_ref,
+    //    whereas a real #[test] calling via a helper MUST suppress stale_ref.
+    write_file(
+        root,
+        "src/lib.rs",
+        r#"pub fn exercised_via_helper() -> i32 {
+    1
+}
+
+pub fn only_in_unused_test_helper() -> i32 {
+    2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn helper_used_by_test() -> i32 {
+        exercised_via_helper()
+    }
+
+    fn unused_test_helper() -> i32 {
+        only_in_unused_test_helper()
+    }
+
+    #[test]
+    fn real_test() {
+        assert_eq!(helper_used_by_test(), 1);
+    }
+}
+"#,
+    );
+    write_file(
+        root,
+        "README.md",
+        "# Home\n\nMentions `exercised_via_helper` and `only_in_unused_test_helper`.\n",
+    );
+
+    let cfg = KagamiConfig::default();
+    let files = discover_files(root, &cfg.build_ignore_globset().unwrap(), None).unwrap();
+    let graph = CodeGraph::build_for_graph_with_config(root, &files, true, &cfg.markdown).unwrap();
+    let snap = CodeGraph::try_load_cached_snapshot_with_config(root, &files, &cfg.markdown)
+        .expect("cached snapshot should exist");
+
+    let prod_opts = DeadOptions {
+        scope: DeadScope::Prod,
+        langs: Some(HashSet::from([Language::Markdown])),
+        allowlist: HashSet::new(),
+        include_clusters: true,
+        path_filter: None,
+        min_confidence: Confidence::Heuristic,
+        kinds: DeadKinds::Docs,
+    };
+    for rep in [
+        analyze_dead(&graph, &prod_opts),
+        analyze_dead_snapshot(&snap, &prod_opts),
+    ] {
+        let syms: Vec<(&str, &str)> = rep
+            .symbols
+            .iter()
+            .map(|s| (s.symbol.as_str(), s.reason.as_str()))
+            .collect();
+        assert!(
+            !syms
+                .iter()
+                .any(|(s, _)| *s == "docs/testing-conventions.md"),
+            "tests/AGENTS.md must keep docs/testing-conventions.md live: {:?}",
+            syms
+        );
+        assert!(
+            !syms
+                .iter()
+                .any(|(s, r)| s.contains("exercised_via_helper") && *r == "stale_ref"),
+            "helper reached by #[test] must suppress stale_ref: {:?}",
+            syms
+        );
+        assert!(
+            syms.iter()
+                .any(|(s, r)| s.contains("only_in_unused_test_helper") && *r == "stale_ref"),
+            "unused #[cfg(test)] helper must NOT suppress stale_ref: {:?}",
+            syms
+        );
+    }
+
+    // Under --scope all, fixture must NOT act as a live root keeping docs/orphan-prod.md alive
+    let all_opts = DeadOptions {
+        scope: DeadScope::All,
+        ..prod_opts
+    };
+    for rep in [
+        analyze_dead(&graph, &all_opts),
+        analyze_dead_snapshot(&snap, &all_opts),
+    ] {
+        assert!(
+            rep.symbols
+                .iter()
+                .any(|s| s.symbol == "docs/orphan-prod.md" && s.reason == "unreachable_cluster"),
+            "fixture link must not keep docs/orphan-prod.md live in --scope all: {:?}",
+            rep.symbols
+        );
+    }
+}
