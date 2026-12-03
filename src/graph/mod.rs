@@ -7,7 +7,7 @@ pub mod scip;
 
 use crate::cache::{
     CacheData, CacheStore, CachedFile, CargoManifestEntry, FileStat, GraphManifest, GraphSnapshot,
-    ManifestEntry, PARSER_VERSION,
+    IrManifest, IrSigCache, ManifestEntry, PARSER_VERSION,
 };
 use crate::config::{MarkdownConfig, normalize_rel_path};
 use crate::graph::markdown::PathExistence;
@@ -182,6 +182,189 @@ impl CodeGraph {
         let cargo_paths = collect_repo_manifest_paths(root, files);
         let md_fp = md_cfg.fingerprint_bytes();
         try_load_validated_snapshot(&store, root, files, &cargo_paths, &md_fp, prof, t0)
+    }
+
+    /// Load precomputed IR signatures for `kagami similar` without building a `CodeGraph` or
+    /// discovering Cargo crates. On a warm cache hit, validates `ir_manifest.bin` and loads the
+    /// compact `ir_sig.bin` directly without reading `cache.bin` or raw `IrNode` trees.
+    pub fn load_ir_signatures_with_config(
+        root: &Path,
+        files: &[DiscoveredFile],
+        use_cache: bool,
+        strict_literals: bool,
+        md_cfg: &MarkdownConfig,
+    ) -> Result<IrSigCache> {
+        let prof = std::env::var_os("KAGAMI_PROFILE").is_some();
+        let t0 = std::time::Instant::now();
+        let store = CacheStore::new(root);
+        let md_fp = md_cfg.fingerprint_bytes();
+
+        if use_cache
+            && let Some(sig) = try_load_validated_ir_sig(&store, files, &md_fp, strict_literals, prof, t0)
+        {
+            return Ok(sig);
+        }
+
+        let mut prev_cache = if use_cache {
+            store.load()
+        } else {
+            CacheData {
+                version: PARSER_VERSION,
+                md_fp: [0u8; 32],
+                files: HashMap::new(),
+            }
+        };
+        let t_load = t0.elapsed();
+
+        enum IrCacheProbe {
+            HitUnchanged { idx: usize },
+            HitStatUpdated { idx: usize, stat: FileStat },
+            Loaded {
+                idx: usize,
+                stat: FileStat,
+                extract: FileExtract,
+            },
+        }
+
+        let md_fp_hash = *blake3::hash(&md_fp).as_bytes();
+        let md_fp_matches = prev_cache.md_fp == md_fp_hash;
+        let probes: Vec<IrCacheProbe> = files
+            .par_iter()
+            .enumerate()
+            .filter_map(|(idx, df)| {
+                let stat = FileStat::from_path(&df.abs_path).unwrap_or_default();
+                if use_cache
+                    && (df.lang != Language::Markdown || md_fp_matches)
+                    && let Some(cached) = prev_cache.files.get(&df.rel_path)
+                    && cached.stat == stat
+                    && cached.extract.lang == df.lang
+                {
+                    return Some(IrCacheProbe::HitUnchanged { idx });
+                }
+                let bytes = fs::read(&df.abs_path).ok()?;
+                let hash = if df.lang == Language::Markdown {
+                    let mut h = blake3::Hasher::new();
+                    h.update(&bytes);
+                    h.update(&md_fp);
+                    h.finalize().to_hex().to_string()
+                } else {
+                    blake3::hash(&bytes).to_hex().to_string()
+                };
+                if use_cache
+                    && let Some(cached) = prev_cache.files.get(&df.rel_path)
+                    && cached.extract.blake3 == hash
+                    && cached.extract.lang == df.lang
+                {
+                    if cached.stat != stat {
+                        return Some(IrCacheProbe::HitStatUpdated { idx, stat });
+                    }
+                    return Some(IrCacheProbe::HitUnchanged { idx });
+                }
+                if use_cache
+                    && let Some(extract) = store.load_shared_blob(&df.rel_path, df.lang, &hash)
+                {
+                    return Some(IrCacheProbe::Loaded { idx, stat, extract });
+                }
+                let src = String::from_utf8_lossy(&bytes);
+                let extract =
+                    lang::extract_file_with_config(&df.rel_path, df.lang, &src, hash, md_cfg)
+                        .ok()?;
+                if use_cache {
+                    store.save_shared_blob(&extract);
+                }
+                Some(IrCacheProbe::Loaded { idx, stat, extract })
+            })
+            .collect();
+        let t_parse = t0.elapsed();
+
+        let mut active_indices: Vec<usize> = Vec::with_capacity(probes.len());
+        let mut extracts: Vec<FileExtract> = Vec::with_capacity(probes.len());
+        let mut manifest_entries: Vec<ManifestEntry> = if use_cache {
+            Vec::with_capacity(probes.len())
+        } else {
+            Vec::new()
+        };
+
+        if use_cache {
+            let version_changed = prev_cache.version != PARSER_VERSION;
+            let md_fp_changed = prev_cache.md_fp != md_fp_hash;
+            prev_cache.version = PARSER_VERSION;
+            prev_cache.md_fp = md_fp_hash;
+
+            let mut has_new_or_changed = false;
+            for probe in probes {
+                match probe {
+                    IrCacheProbe::HitUnchanged { idx } => {
+                        active_indices.push(idx);
+                    }
+                    IrCacheProbe::HitStatUpdated { idx, stat } => {
+                        if let Some(entry) = prev_cache.files.get_mut(&files[idx].rel_path) {
+                            entry.stat = stat;
+                        }
+                        has_new_or_changed = true;
+                        active_indices.push(idx);
+                    }
+                    IrCacheProbe::Loaded { idx, stat, extract } => {
+                        prev_cache.files.insert(
+                            files[idx].rel_path.clone(),
+                            CachedFile { stat, extract },
+                        );
+                        has_new_or_changed = true;
+                        active_indices.push(idx);
+                    }
+                }
+            }
+
+            let prev_len = prev_cache.files.len();
+            prev_cache.files.retain(|rel, _| root.join(rel).exists());
+            let removed_stale = prev_cache.files.len() != prev_len;
+
+            if version_changed || md_fp_changed || removed_stale || has_new_or_changed {
+                store.save(&prev_cache);
+            }
+
+            for idx in active_indices {
+                if let Some(cached) = prev_cache.files.remove(&files[idx].rel_path) {
+                    manifest_entries.push(ManifestEntry {
+                        rel_path: cached.extract.file.clone(),
+                        lang: cached.extract.lang,
+                        stat: cached.stat,
+                        blake3: cached.extract.blake3.clone(),
+                    });
+                    extracts.push(cached.extract);
+                }
+            }
+        } else {
+            for probe in probes {
+                if let IrCacheProbe::Loaded { extract, .. } = probe {
+                    extracts.push(extract);
+                }
+            }
+        }
+        let t_save = t0.elapsed();
+
+        let fingerprint = compute_ir_fingerprint(&manifest_entries, &md_fp);
+        let sig = crate::ir::similar::build_ir_sig_cache(&extracts, fingerprint, strict_literals);
+        let t_sig = t0.elapsed();
+
+        if use_cache {
+            let manifest = IrManifest {
+                version: PARSER_VERSION,
+                fingerprint,
+                files: manifest_entries,
+            };
+            store.save_ir_sig(&sig);
+            store.save_ir_manifest(&manifest);
+        }
+
+        if prof {
+            eprintln!("[profile]   ir cache_load: {:.3}s", t_load.as_secs_f64());
+            eprintln!("[profile]   ir hash_and_parse: {:.3}s", (t_parse - t_load).as_secs_f64());
+            eprintln!("[profile]   ir cache_save: {:.3}s", (t_save - t_parse).as_secs_f64());
+            eprintln!("[profile]   ir build_sig_cache: {:.3}s ({} funcs)", (t_sig - t_save).as_secs_f64(), sig.funcs.len());
+            eprintln!("[profile]   ir sig_save: {:.3}s", (t0.elapsed() - t_sig).as_secs_f64());
+        }
+        Ok(sig)
     }
 
     fn build_internal(
@@ -1026,6 +1209,88 @@ fn compute_repo_fingerprint(
         hasher.update(&[0u8]);
     }
     *hasher.finalize().as_bytes()
+}
+
+fn compute_ir_fingerprint(files: &[ManifestEntry], md_fp: &[u8]) -> [u8; 32] {
+    compute_repo_fingerprint(files, &[], md_fp)
+}
+
+fn try_load_validated_ir_sig(
+    store: &CacheStore,
+    files: &[DiscoveredFile],
+    md_fp: &[u8],
+    strict_literals: bool,
+    prof: bool,
+    t0: std::time::Instant,
+) -> Option<IrSigCache> {
+    let mut manifest = store.load_ir_manifest()?;
+    if manifest.files.len() != files.len() {
+        return None;
+    }
+    let expected_fp = compute_ir_fingerprint(&manifest.files, md_fp);
+    if manifest.fingerprint != expected_fp {
+        return None;
+    }
+    for (df, entry) in files.iter().zip(manifest.files.iter()) {
+        if df.rel_path != entry.rel_path || df.lang != entry.lang {
+            return None;
+        }
+    }
+
+    let file_checks: Option<Vec<Option<FileStat>>> = files
+        .par_iter()
+        .zip(manifest.files.par_iter())
+        .map(|(df, entry)| {
+            let cur_stat = FileStat::from_path(&df.abs_path)?;
+            if cur_stat == entry.stat {
+                return Some(None);
+            }
+            let bytes = fs::read(&df.abs_path).ok()?;
+            let hash = if df.lang == Language::Markdown {
+                let mut h = blake3::Hasher::new();
+                h.update(&bytes);
+                h.update(md_fp);
+                h.finalize().to_hex().to_string()
+            } else {
+                blake3::hash(&bytes).to_hex().to_string()
+            };
+            if hash == entry.blake3 {
+                Some(Some(cur_stat))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let file_stat_updates = file_checks?;
+    let t_stat = t0.elapsed();
+
+    let sig = store.load_ir_sig()?;
+    if sig.fingerprint != manifest.fingerprint || sig.strict_literals != strict_literals {
+        return None;
+    }
+    let t_load = t0.elapsed();
+
+    let mut manifest_dirty = false;
+    for (entry, upd) in manifest.files.iter_mut().zip(file_stat_updates) {
+        if let Some(new_stat) = upd {
+            entry.stat = new_stat;
+            manifest_dirty = true;
+        }
+    }
+    if manifest_dirty {
+        store.save_ir_manifest(&manifest);
+    }
+
+    if prof {
+        eprintln!(
+            "[profile]   ir_sig HIT: stat={:.3}s load={:.3}s ({} funcs, manifest_dirty={})",
+            t_stat.as_secs_f64(),
+            (t_load - t_stat).as_secs_f64(),
+            sig.funcs.len(),
+            manifest_dirty
+        );
+    }
+    Some(sig)
 }
 
 fn try_load_cached_graph(

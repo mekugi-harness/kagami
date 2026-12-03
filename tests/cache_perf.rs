@@ -536,3 +536,66 @@ fn cross_worktree_shared_blob_cache() {
     assert!(!wt_dir.join(".kagami").exists());
     assert!(wt_store.graph_path().exists());
 }
+
+#[test]
+fn similar_uses_ir_sig_cache_without_building_code_graph() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let cache_base = TempDir::new().unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let body = "let mut acc = 0; for i in 0..items.len() { if items[i] > 10 { acc += items[i] * 2; } else { acc += items[i] + 1; } } acc";
+    fs::write(
+        root.join("src/a.rs"),
+        format!("pub fn alpha(items: &[i32]) -> i32 {{ {body} }}\n"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/b.rs"),
+        format!("pub fn beta(items: &[i32]) -> i32 {{ {body} }}\n"),
+    )
+    .unwrap();
+
+    let run_similar = |extra: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_kagami"))
+            .args([
+                "--root",
+                root.to_str().unwrap(),
+                "--cache-dir",
+                cache_base.path().to_str().unwrap(),
+                "--format",
+                "json",
+            ])
+            .args(extra)
+            .args(["similar", "--min-nodes", "8"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+
+    let uncached = run_similar(&["--no-cache"]);
+    let cached1 = run_similar(&[]);
+    assert_eq!(uncached, cached1, "ir_sig cache must match uncached similar output");
+
+    let store = CacheStore::with_base_dir(root, Some(cache_base.path()));
+    assert!(store.ir_sig_path().exists(), "expected ir_sig.bin to be created");
+    assert!(store.ir_manifest_path().exists(), "expected ir_manifest.bin to be created");
+    assert!(
+        !store.graph_path().exists(),
+        "similar must not build or persist graph.bin"
+    );
+
+    let sig_mtime_1 = fs::metadata(store.ir_sig_path()).unwrap().modified().unwrap();
+    thread::sleep(Duration::from_millis(25));
+    let cached2 = run_similar(&[]);
+    assert_eq!(uncached, cached2);
+    let sig_mtime_2 = fs::metadata(store.ir_sig_path()).unwrap().modified().unwrap();
+    assert_eq!(
+        sig_mtime_1, sig_mtime_2,
+        "warm similar run must reuse ir_sig.bin without rewriting it"
+    );
+}

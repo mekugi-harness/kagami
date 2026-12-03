@@ -1,6 +1,7 @@
 use crate::graph::InterfaceImpl;
 use crate::model::{
-    Confidence, Edge, EdgeKind, FileDocRef, FileExtract, Language, Symbol, UnresolvedDocLink,
+    Confidence, DocUnit, Edge, EdgeKind, FileDocRef, FileExtract, Language, Span, Symbol,
+    UnresolvedDocLink,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -16,6 +17,8 @@ const CACHE_MAGIC: &[u8; 8] = b"KAGAMI02";
 const MANIFEST_MAGIC: &[u8; 8] = b"KAGAMIM2";
 const GRAPH_MAGIC: &[u8; 8] = b"KAGAMIG2";
 const BLOB_MAGIC: &[u8; 8] = b"KAGAMIB1";
+const IR_MANIFEST_MAGIC: &[u8; 8] = b"KAGAMIN1";
+const IR_SIG_MAGIC: &[u8; 8] = b"KAGAMIS1";
 const HEADER_LEN: usize = 12; // 8-byte magic + 4-byte LE version
 const ZSTD_LEVEL: i32 = 3;
 
@@ -212,6 +215,50 @@ pub struct GraphManifest {
     /// (unindexed link targets and package-root marker candidates beside READMEs).
     #[serde(default)]
     pub watched_paths: Vec<(String, bool)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IrManifest {
+    pub version: u32,
+    pub fingerprint: [u8; 32],
+    pub files: Vec<ManifestEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IrSigEntry {
+    pub symbol_id: String,
+    pub name: String,
+    pub file_idx: u32,
+    pub lang: Language,
+    pub span: Span,
+    pub is_doc_fence: bool,
+    pub is_test: bool,
+    pub nodes: u32,
+    pub exact_hash: [u8; 32],
+    pub minhash_lo: [u64; 32],
+    pub minhash_hi: [u64; 32],
+    pub features: Vec<(u64, u32)>,
+}
+
+impl IrSigEntry {
+    #[inline]
+    pub fn minhash_row(&self, idx: usize) -> u64 {
+        if idx < 32 {
+            self.minhash_lo[idx]
+        } else {
+            self.minhash_hi[idx - 32]
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IrSigCache {
+    pub version: u32,
+    pub fingerprint: [u8; 32],
+    pub strict_literals: bool,
+    pub files: Vec<String>,
+    pub funcs: Vec<IrSigEntry>,
+    pub doc_units: Vec<DocUnit>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -463,6 +510,8 @@ pub struct CacheStore {
     path: PathBuf,
     manifest_path: PathBuf,
     graph_path: PathBuf,
+    ir_manifest_path: PathBuf,
+    ir_sig_path: PathBuf,
     legacy_json_path: PathBuf,
     shared_blobs_dir: Option<PathBuf>,
 }
@@ -486,6 +535,8 @@ impl CacheStore {
             path: dir.join("cache.bin"),
             manifest_path: dir.join("manifest.bin"),
             graph_path: dir.join("graph.bin"),
+            ir_manifest_path: dir.join("ir_manifest.bin"),
+            ir_sig_path: dir.join("ir_sig.bin"),
             legacy_json_path: dir.join("cache.json"),
             dir,
             shared_blobs_dir,
@@ -510,6 +561,14 @@ impl CacheStore {
 
     pub fn graph_path(&self) -> &Path {
         &self.graph_path
+    }
+
+    pub fn ir_manifest_path(&self) -> &Path {
+        &self.ir_manifest_path
+    }
+
+    pub fn ir_sig_path(&self) -> &Path {
+        &self.ir_sig_path
     }
 
     fn decode_framed<T: for<'de> Deserialize<'de>>(bytes: &[u8], magic: &[u8; 8]) -> Option<T> {
@@ -670,6 +729,30 @@ impl CacheStore {
         if let Some(bytes) = Self::encode_framed(snapshot, GRAPH_MAGIC) {
             self.write_atomic(&self.graph_path, &bytes);
             self.cleanup_legacy_json();
+        }
+    }
+
+    pub fn load_ir_manifest(&self) -> Option<IrManifest> {
+        let bytes = fs::read(&self.ir_manifest_path).ok()?;
+        let manifest: IrManifest = Self::decode_framed(&bytes, IR_MANIFEST_MAGIC)?;
+        (manifest.version == PARSER_VERSION).then_some(manifest)
+    }
+
+    pub fn save_ir_manifest(&self, manifest: &IrManifest) {
+        if let Some(bytes) = Self::encode_framed(manifest, IR_MANIFEST_MAGIC) {
+            self.write_atomic(&self.ir_manifest_path, &bytes);
+        }
+    }
+
+    pub fn load_ir_sig(&self) -> Option<IrSigCache> {
+        let bytes = fs::read(&self.ir_sig_path).ok()?;
+        let sig: IrSigCache = Self::decode_framed(&bytes, IR_SIG_MAGIC)?;
+        (sig.version == PARSER_VERSION).then_some(sig)
+    }
+
+    pub fn save_ir_sig(&self, sig: &IrSigCache) {
+        if let Some(bytes) = Self::encode_framed(sig, IR_SIG_MAGIC) {
+            self.write_atomic(&self.ir_sig_path, &bytes);
         }
     }
 }

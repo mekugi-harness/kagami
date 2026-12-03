@@ -7,7 +7,7 @@ use kagami::graph::dead::{
 };
 use kagami::graph::scip::{apply_scip_overlay, load_scip_file};
 use kagami::graph::CodeGraph;
-use kagami::ir::similar::{find_similar_all, SimilarOptions};
+use kagami::ir::similar::{find_similar_from_sig_cache, SimilarOptions};
 use kagami::model::{Confidence, Language};
 use kagami::output::{render_blast, render_dead, render_similar, Format};
 use kagami::walker::{discover_files, discover_files_with_filter, discover_files_with_focus};
@@ -407,32 +407,27 @@ fn main() -> Result<()> {
             strict_literals,
             limit,
         } => {
+            let prof = std::env::var_os("KAGAMI_PROFILE").is_some();
+            let t0 = std::time::Instant::now();
             // Index the full repository so --path targets are compared against unchanged code/docs
             // elsewhere, while still admitting vendored/third_party files explicitly selected by --path.
             let files = discover_files_with_focus(&root, &extra_ignores, Some(&resolved_paths))?;
-            let mut graph =
-                CodeGraph::build_with_config(&root, &files, !cli.no_cache, &cfg.markdown)?;
-            if let Some(ref tp) = test_paths {
-                graph.apply_test_paths(tp);
-            }
+            let t_walk = t0.elapsed();
+            let ir_sigs = CodeGraph::load_ir_signatures_with_config(
+                &root,
+                &files,
+                !cli.no_cache,
+                strict_literals,
+                &cfg.markdown,
+            )?;
+            let t_load = t0.elapsed();
             let langs = lang.map(|l| {
                 l.split(',')
                     .filter_map(Language::parse)
                     .collect::<HashSet<_>>()
             });
-            let all_funcs: Vec<_> = graph
-                .extracts
-                .iter()
-                .flat_map(|e| e.ir_funcs.iter().cloned())
-                .collect();
-            let all_doc_units: Vec<_> = graph
-                .extracts
-                .iter()
-                .flat_map(|e| e.doc_units.iter().cloned())
-                .collect();
-            let pairs = find_similar_all(
-                &all_funcs,
-                &all_doc_units,
+            let pairs = find_similar_from_sig_cache(
+                &ir_sigs,
                 &SimilarOptions {
                     min_similarity: min_similarity.clamp(0.0, 1.0),
                     min_nodes,
@@ -445,7 +440,22 @@ fn main() -> Result<()> {
                     path_filter: resolved_paths.glob,
                     focus_paths: resolved_paths.exact,
                 },
+                test_paths.as_ref(),
             );
+            if prof {
+                let t_sim = t0.elapsed() - t_load;
+                eprintln!(
+                    "[profile] discover_files: {:.3}s ({} files)",
+                    t_walk.as_secs_f64(),
+                    files.len()
+                );
+                eprintln!(
+                    "[profile] load_ir_signatures: {:.3}s",
+                    (t_load - t_walk).as_secs_f64()
+                );
+                eprintln!("[profile] find_similar: {:.3}s ({} pairs)", t_sim.as_secs_f64(), pairs.len());
+                eprintln!("[profile] total wall: {:.3}s", t0.elapsed().as_secs_f64());
+            }
             print!("{}", render_similar(&pairs, fmt)?);
         }
     }
