@@ -3695,7 +3695,7 @@ pub fn resolve_rust_module_qualified(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn materialize_rust_trait_and_macro_edges(
+pub(crate) fn materialize_rust_trait_and_macro_edges(
     extracts: &[FileExtract],
     rust_index: &RustTypeIndex<'_>,
     symbols: &HashMap<String, Symbol>,
@@ -3703,7 +3703,7 @@ pub fn materialize_rust_trait_and_macro_edges(
     by_pkg_name: &HashMap<(Language, &str, &str), Vec<String>>,
     by_lang_name: &HashMap<(Language, &str), Vec<String>>,
     edges: &mut Vec<Edge>,
-    seen: &mut FxHashSet<(String, String, EdgeKind)>,
+    seen: &mut crate::graph::EdgeDedup<'_>,
 ) -> Vec<InterfaceImpl> {
     let mut interface_impls = Vec::new();
 
@@ -3712,7 +3712,7 @@ pub fn materialize_rust_trait_and_macro_edges(
             if from == to {
                 return;
             }
-            if seen.insert((from.to_string(), to.to_string(), kind)) {
+            if seen.insert_str(from, to, kind) {
                 edges.push(Edge {
                     from: from.to_string(),
                     to: to.to_string(),

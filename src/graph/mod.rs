@@ -62,6 +62,48 @@ pub struct InterfaceImpl {
     pub method_ids: Vec<String>,
 }
 
+/// Interned edge deduplicator that avoids per-edge `String` clones by mapping known symbol IDs
+/// to dense `u32` indices.
+pub(crate) struct EdgeDedup<'a> {
+    sym_to_idx: FxHashMap<&'a str, u32>,
+    seen_interned: FxHashSet<(u32, u32, EdgeKind)>,
+    seen_fallback: FxHashSet<(String, String, EdgeKind)>,
+}
+
+impl<'a> EdgeDedup<'a> {
+    pub(crate) fn with_index(sym_to_idx: FxHashMap<&'a str, u32>, capacity: usize) -> Self {
+        Self {
+            sym_to_idx,
+            seen_interned: FxHashSet::with_capacity_and_hasher(capacity, Default::default()),
+            seen_fallback: FxHashSet::default(),
+        }
+    }
+
+    pub(crate) fn new(symbols: &'a HashMap<String, Symbol>, capacity: usize) -> Self {
+        let mut sym_to_idx: FxHashMap<&'a str, u32> =
+            FxHashMap::with_capacity_and_hasher(symbols.len(), Default::default());
+        for (i, id) in symbols.keys().enumerate() {
+            sym_to_idx.insert(id.as_str(), i as u32);
+        }
+        Self::with_index(sym_to_idx, capacity)
+    }
+
+    #[inline]
+    pub(crate) fn insert_indices(&mut self, from: u32, to: u32, kind: EdgeKind) -> bool {
+        self.seen_interned.insert((from, to, kind))
+    }
+
+    #[inline]
+    pub(crate) fn insert_str(&mut self, from: &str, to: &str, kind: EdgeKind) -> bool {
+        if let (Some(&fi), Some(&ti)) = (self.sym_to_idx.get(from), self.sym_to_idx.get(to)) {
+            self.seen_interned.insert((fi, ti, kind))
+        } else {
+            self.seen_fallback
+                .insert((from.to_string(), to.to_string(), kind))
+        }
+    }
+}
+
 pub struct CodeGraph {
     pub extracts: Vec<FileExtract>,
     pub symbols: HashMap<String, Symbol>,
@@ -166,39 +208,44 @@ impl CodeGraph {
             }
         }
 
-        let prev_cache = if use_cache {
+        let mut prev_cache = if use_cache {
             store.load()
         } else {
             CacheData {
                 version: PARSER_VERSION,
+                md_fp: [0u8; 32],
                 files: HashMap::new(),
             }
         };
         let t_load = t0.elapsed();
 
-        struct ParsedItem {
-            extract: FileExtract,
-            stat: FileStat,
-            reparsed: bool,
-            stat_changed: bool,
+        enum CacheProbe {
+            /// Unchanged cache hit in `prev_cache` (zero clones).
+            HitUnchanged { idx: usize },
+            /// Content hash matched in `prev_cache`, but `FileStat` needs updating (zero clones).
+            HitStatUpdated { idx: usize, stat: FileStat },
+            /// Loaded from shared worktree blob or freshly parsed.
+            Loaded {
+                idx: usize,
+                stat: FileStat,
+                extract: FileExtract,
+            },
         }
 
-        let parsed: Vec<ParsedItem> = files
+        let md_fp_hash = *blake3::hash(&md_fp).as_bytes();
+        let md_fp_matches = prev_cache.md_fp == md_fp_hash;
+        let probes: Vec<CacheProbe> = files
             .par_iter()
-            .filter_map(|df| {
+            .enumerate()
+            .filter_map(|(idx, df)| {
                 let stat = FileStat::from_path(&df.abs_path).unwrap_or_default();
                 if use_cache
-                    && df.lang != Language::Markdown
+                    && (df.lang != Language::Markdown || md_fp_matches)
                     && let Some(cached) = prev_cache.files.get(&df.rel_path)
                     && cached.stat == stat
                     && cached.extract.lang == df.lang
                 {
-                    return Some(ParsedItem {
-                        extract: cached.extract.clone(),
-                        stat,
-                        reparsed: false,
-                        stat_changed: false,
-                    });
+                    return Some(CacheProbe::HitUnchanged { idx });
                 }
                 let bytes = fs::read(&df.abs_path).ok()?;
                 let hash = if df.lang == Language::Markdown {
@@ -214,21 +261,18 @@ impl CodeGraph {
                     && cached.extract.blake3 == hash
                     && cached.extract.lang == df.lang
                 {
-                    return Some(ParsedItem {
-                        extract: cached.extract.clone(),
-                        stat,
-                        reparsed: false,
-                        stat_changed: cached.stat != stat,
-                    });
+                    if cached.stat != stat {
+                        return Some(CacheProbe::HitStatUpdated { idx, stat });
+                    }
+                    return Some(CacheProbe::HitUnchanged { idx });
                 }
                 if use_cache
                     && let Some(extract) = store.load_shared_blob(&df.rel_path, df.lang, &hash)
                 {
-                    return Some(ParsedItem {
-                        extract,
+                    return Some(CacheProbe::Loaded {
+                        idx,
                         stat,
-                        reparsed: false,
-                        stat_changed: true,
+                        extract,
                     });
                 }
                 let src = String::from_utf8_lossy(&bytes);
@@ -238,64 +282,93 @@ impl CodeGraph {
                 if use_cache {
                     store.save_shared_blob(&extract);
                 }
-                Some(ParsedItem {
-                    extract,
+                Some(CacheProbe::Loaded {
+                    idx,
                     stat,
-                    reparsed: true,
-                    stat_changed: true,
+                    extract,
                 })
             })
             .collect();
         let t_parse = t0.elapsed();
 
-        if use_cache {
-            let mut next_cache = prev_cache;
-            let version_changed = next_cache.version != PARSER_VERSION;
-            next_cache.version = PARSER_VERSION;
-            let prev_len = next_cache.files.len();
-            if allow_graph_cache {
-                let current_paths: FxHashSet<&str> =
-                    parsed.iter().map(|p| p.extract.file.as_str()).collect();
-                next_cache
-                    .files
-                    .retain(|rel, _| current_paths.contains(rel.as_str()));
-            } else {
-                next_cache.files.retain(|rel, _| root.join(rel).exists());
-            }
-            let removed_stale = next_cache.files.len() != prev_len;
-            let has_new_or_changed = parsed.iter().any(|p| {
-                p.reparsed || p.stat_changed || !next_cache.files.contains_key(&p.extract.file)
-            });
-
-            if version_changed || removed_stale || has_new_or_changed {
-                for item in &parsed {
-                    next_cache.files.insert(
-                        item.extract.file.clone(),
-                        CachedFile {
-                            stat: item.stat,
-                            extract: item.extract.clone(),
-                        },
-                    );
-                }
-                store.save(&next_cache);
-            }
-        }
-        let t_save = t0.elapsed();
-
-        let manifest_entries: Vec<ManifestEntry> = if use_cache && allow_graph_cache {
-            parsed
-                .iter()
-                .map(|p| ManifestEntry {
-                    rel_path: p.extract.file.clone(),
-                    lang: p.extract.lang,
-                    stat: p.stat,
-                    blake3: p.extract.blake3.clone(),
-                })
-                .collect()
+        let mut active_indices: Vec<usize> = Vec::with_capacity(probes.len());
+        let mut extracts: Vec<FileExtract> = Vec::with_capacity(probes.len());
+        let mut manifest_entries: Vec<ManifestEntry> = if use_cache && allow_graph_cache {
+            Vec::with_capacity(probes.len())
         } else {
             Vec::new()
         };
-        let extracts: Vec<FileExtract> = parsed.into_iter().map(|p| p.extract).collect();
+
+        if use_cache {
+            let version_changed = prev_cache.version != PARSER_VERSION;
+            let md_fp_changed = prev_cache.md_fp != md_fp_hash;
+            prev_cache.version = PARSER_VERSION;
+            prev_cache.md_fp = md_fp_hash;
+
+            let mut has_new_or_changed = false;
+            for probe in probes {
+                match probe {
+                    CacheProbe::HitUnchanged { idx } => {
+                        active_indices.push(idx);
+                    }
+                    CacheProbe::HitStatUpdated { idx, stat } => {
+                        if let Some(entry) = prev_cache.files.get_mut(&files[idx].rel_path) {
+                            entry.stat = stat;
+                        }
+                        has_new_or_changed = true;
+                        active_indices.push(idx);
+                    }
+                    CacheProbe::Loaded { idx, stat, extract } => {
+                        prev_cache.files.insert(
+                            files[idx].rel_path.clone(),
+                            CachedFile { stat, extract },
+                        );
+                        has_new_or_changed = true;
+                        active_indices.push(idx);
+                    }
+                }
+            }
+
+            let prev_len = prev_cache.files.len();
+            if allow_graph_cache {
+                let current_paths: FxHashSet<&str> = active_indices
+                    .iter()
+                    .map(|&idx| files[idx].rel_path.as_str())
+                    .collect();
+                prev_cache
+                    .files
+                    .retain(|rel, _| current_paths.contains(rel.as_str()));
+            } else {
+                prev_cache.files.retain(|rel, _| root.join(rel).exists());
+            }
+            let removed_stale = prev_cache.files.len() != prev_len;
+
+            if version_changed || md_fp_changed || removed_stale || has_new_or_changed {
+                store.save(&prev_cache);
+            }
+
+            // Move FileExtracts out of prev_cache without cloning a single unchanged extract.
+            for idx in active_indices {
+                if let Some(cached) = prev_cache.files.remove(&files[idx].rel_path) {
+                    if allow_graph_cache {
+                        manifest_entries.push(ManifestEntry {
+                            rel_path: cached.extract.file.clone(),
+                            lang: cached.extract.lang,
+                            stat: cached.stat,
+                            blake3: cached.extract.blake3.clone(),
+                        });
+                    }
+                    extracts.push(cached.extract);
+                }
+            }
+        } else {
+            for probe in probes {
+                if let CacheProbe::Loaded { extract, .. } = probe {
+                    extracts.push(extract);
+                }
+            }
+        }
+        let t_save = t0.elapsed();
 
         let crate_roots = discover_cargo_crates(root, &extracts);
         let t_crates = t0.elapsed();
@@ -652,9 +725,32 @@ impl CodeGraph {
             .map(|e| (e.file.as_str(), e.ts_star_reexports.as_slice()))
             .collect();
 
-        let per_file_edges_res: Result<Vec<Vec<Edge>>> = extracts
+        // Intern all symbol IDs to dense u32 indices for zero-clone resolution & edge dedup.
+        let mut sym_ids: Vec<&str> = Vec::with_capacity(symbols.len());
+        let mut sym_langs: Vec<Language> = Vec::with_capacity(symbols.len());
+        let mut sym_to_idx: FxHashMap<&str, u32> =
+            FxHashMap::with_capacity_and_hasher(symbols.len(), Default::default());
+        for (id, sym) in &symbols {
+            let idx = sym_ids.len() as u32;
+            sym_to_idx.insert(id.as_str(), idx);
+            sym_ids.push(id.as_str());
+            sym_langs.push(sym.lang);
+        }
+
+        struct RawResolvedEdge {
+            from_idx: u32,
+            to_idx: u32,
+            kind: EdgeKind,
+            confidence: Confidence,
+            file_idx: u32,
+            line: u32,
+            cross_lang: bool,
+        }
+
+        let per_file_edges_res: Result<Vec<Vec<RawResolvedEdge>>> = extracts
             .par_iter()
-            .map(|ext| {
+            .enumerate()
+            .map(|(file_idx, ext)| {
                 if control.is_cancelled() {
                     return Err(CancelledError.into());
                 }
@@ -674,14 +770,25 @@ impl CodeGraph {
                 }
 
                 let mut qbuf = String::with_capacity(64);
-                let mut local_edges = Vec::new();
+                let mut local_edges: Vec<RawResolvedEdge> = Vec::new();
+                let mut last_from: (&str, Option<u32>) = ("", None);
                 for (ref_idx, r) in ext.refs.iter().enumerate() {
                     if ref_idx & 63 == 0 && control.is_cancelled() {
                         return Err(CancelledError.into());
                     }
-                    if !symbols.contains_key(&r.from_symbol_id) {
-                        continue;
-                    }
+                    let from_idx = if last_from.0 == r.from_symbol_id.as_str() {
+                        match last_from.1 {
+                            Some(i) => i,
+                            None => continue,
+                        }
+                    } else {
+                        let looked = sym_to_idx.get(r.from_symbol_id.as_str()).copied();
+                        last_from = (r.from_symbol_id.as_str(), looked);
+                        match looked {
+                            Some(i) => i,
+                            None => continue,
+                        }
+                    };
                     let resolved = resolve_ref(
                         ext,
                         r,
@@ -705,22 +812,21 @@ impl CodeGraph {
                         resolved
                     };
                     for (target_id, conf) in resolved {
-                        if target_id == r.from_symbol_id {
+                        let Some(&to_idx) = sym_to_idx.get(target_id.as_str()) else {
+                            continue;
+                        };
+                        if to_idx == from_idx {
                             continue;
                         }
-                        let cross_lang = symbols
-                            .get(&target_id)
-                            .map(|t| t.lang != ext.lang)
-                            .unwrap_or(false);
-                        local_edges.push(Edge {
-                            from: r.from_symbol_id.clone(),
-                            to: target_id,
+                        let cross_lang = sym_langs[to_idx as usize] != ext.lang;
+                        local_edges.push(RawResolvedEdge {
+                            from_idx,
+                            to_idx,
                             kind: r.kind,
                             confidence: conf,
-                            file: ext.file.clone(),
-                            line: r.line,
+                            file_idx: file_idx as u32,
+                            line: r.line as u32,
                             cross_lang,
-                            via_bridge: None,
                         });
                     }
                 }
@@ -735,12 +841,20 @@ impl CodeGraph {
 
         let total_raw_edges: usize = per_file_edges.iter().map(Vec::len).sum();
         let mut edges: Vec<Edge> = Vec::with_capacity(total_raw_edges);
-        let mut seen: FxHashSet<(String, String, EdgeKind)> =
-            FxHashSet::with_capacity_and_hasher(total_raw_edges, Default::default());
+        let mut seen = EdgeDedup::with_index(sym_to_idx, total_raw_edges);
         for file_edges in per_file_edges {
-            for edge in file_edges {
-                if seen.insert((edge.from.clone(), edge.to.clone(), edge.kind)) {
-                    edges.push(edge);
+            for re in file_edges {
+                if seen.insert_indices(re.from_idx, re.to_idx, re.kind) {
+                    edges.push(Edge {
+                        from: sym_ids[re.from_idx as usize].to_string(),
+                        to: sym_ids[re.to_idx as usize].to_string(),
+                        kind: re.kind,
+                        confidence: re.confidence,
+                        file: extracts[re.file_idx as usize].file.clone(),
+                        line: re.line as usize,
+                        cross_lang: re.cross_lang,
+                        via_bridge: None,
+                    });
                 }
             }
         }
@@ -1766,14 +1880,10 @@ fn materialize_go_interface_edges(
     symbols: &HashMap<String, Symbol>,
     by_pkg_name: &HashMap<(Language, &str, &str), Vec<String>>,
     edges: &mut Vec<Edge>,
-    seen: &mut FxHashSet<(String, String, EdgeKind)>,
+    seen: &mut EdgeDedup<'_>,
 ) -> Vec<InterfaceImpl> {
     let mut push_impl_edge = |type_id: &str, method_id: &str, conf: Confidence| {
-        if seen.insert((
-            type_id.to_string(),
-            method_id.to_string(),
-            EdgeKind::Implements,
-        )) {
+        if seen.insert_str(type_id, method_id, EdgeKind::Implements) {
             let (file, line) = symbols
                 .get(method_id)
                 .map(|s| (s.file.clone(), s.span.start_line))

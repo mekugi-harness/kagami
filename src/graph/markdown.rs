@@ -228,7 +228,12 @@ pub fn resolve_markdown_graph(
     edges: &mut Vec<Edge>,
     seen: &mut FxHashSet<(String, String, EdgeKind)>,
 ) -> MarkdownResolutionResult {
-    resolve_markdown_graph_with_paths(
+    let mut dedup = crate::graph::EdgeDedup::new(symbols, seen.len());
+    for (from, to, kind) in seen.iter() {
+        dedup.insert_str(from, to, *kind);
+    }
+    let start_len = edges.len();
+    let res = resolve_markdown_graph_with_paths(
         PathExistence::from_root(root),
         extracts,
         known_files,
@@ -238,8 +243,12 @@ pub fn resolve_markdown_graph(
         by_lang_qname,
         rust_crate_src_dirs,
         edges,
-        seen,
-    )
+        &mut dedup,
+    );
+    for e in &edges[start_len..] {
+        seen.insert((e.from.clone(), e.to.clone(), e.kind));
+    }
+    res
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -253,7 +262,7 @@ pub(crate) fn resolve_markdown_graph_with_paths(
     by_lang_qname: &HashMap<(Language, &str), Vec<String>>,
     rust_crate_src_dirs: &HashMap<String, (String, String)>,
     edges: &mut Vec<Edge>,
-    seen: &mut FxHashSet<(String, String, EdgeKind)>,
+    seen: &mut crate::graph::EdgeDedup<'_>,
 ) -> MarkdownResolutionResult {
     let mut doc_by_file: HashMap<&str, &str> = HashMap::new();
     let mut section_by_file_slug: HashMap<(&str, String), &str> = HashMap::new();
@@ -321,7 +330,7 @@ pub(crate) fn resolve_markdown_graph_with_paths(
         if from == to {
             return;
         }
-        if seen.insert((from.clone(), to.clone(), kind)) {
+        if seen.insert_str(&from, &to, kind) {
             edges.push(Edge {
                 from,
                 to,

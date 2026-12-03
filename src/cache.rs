@@ -182,6 +182,8 @@ pub struct CachedFile {
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct CacheData {
     pub version: u32,
+    #[serde(default)]
+    pub md_fp: [u8; 32],
     pub files: HashMap<String, CachedFile>,
 }
 
@@ -625,6 +627,7 @@ impl CacheStore {
         let Ok(bytes) = fs::read(&self.path) else {
             return CacheData {
                 version: PARSER_VERSION,
+                md_fp: [0u8; 32],
                 files: HashMap::new(),
             };
         };
@@ -632,6 +635,7 @@ impl CacheStore {
             Some(data) if data.version == PARSER_VERSION => data,
             _ => CacheData {
                 version: PARSER_VERSION,
+                md_fp: [0u8; 32],
                 files: HashMap::new(),
             },
         }
