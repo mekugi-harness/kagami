@@ -106,11 +106,15 @@ per-parse `parse_timeout_micros`). Run `analyze_blast_radius`, `analyze_dead`
   `--path` (or `blast-radius <file_path>`) targets a nested git worktree or
   submodule under `--root` (including gitignored worktrees or submodules under
   `vendor/` / `third_party/`), `kagami` automatically re-roots analysis,
-  configuration, allowlists, and `.kagami/` cache to that worktree/submodule
+  configuration, allowlists, and per-checkout cache to that worktree/submodule
   and rebases output paths relative to it. Combining targets across multiple
   git roots exits with an error.
-- `--no-cache`: Bypass the incremental binary caches under `.kagami/`
-  (`cache.bin`, `manifest.bin`, `graph.bin`).
+- `--no-cache`: Bypass the externalized zstd-compressed incremental caches
+  (`cache.bin`, `manifest.bin`, `graph.bin`, `ir_sig.bin`, `ir_manifest.bin`).
+- `--cache-dir <dir>`: Override the external cache base directory (default:
+  `$KAGAMI_CACHE_DIR`, `$XDG_CACHE_HOME/kagami`, or `$HOME/.cache/kagami`).
+  Git worktrees sharing the same `git-common-dir` automatically share
+  content-addressed per-file extract blobs without writing inside working trees.
 - `--scip <path>`: Repeatable SCIP index file (`.scip` or `.scip.json`).
 - `--format <md|json>`: Output format (default: `md`). Markdown locations use
   `file:start-end` for multiline symbols and `file:line` for single-line
