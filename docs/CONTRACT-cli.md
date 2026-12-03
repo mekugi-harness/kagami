@@ -2,8 +2,9 @@
 
 ## Global Flags
 - `--root <dir>`: Repository root (default: current directory).
-- `--path <path-or-glob>`: Repeatable relative path or glob filter restricting reported results (or indexed scope for `blast-radius`). Literal paths containing glob metacharacters (such as SvelteKit/Next.js `[id]` routes) are matched literally. For `dead` and `similar`, the full repository is indexed and `--path` is applied as a post-filter so callers and duplicate helpers outside `--path` remain visible. When `--path` (or `blast-radius <file_path>`) resolves inside a nested git worktree or submodule strictly below `--root` (detected via a `.git` file or directory), analysis re-roots to that nested repository—isolating the `CodeGraph`, `.kagami.toml`, `.deadcode-allowlist`, and `.kagami/` cache—and rebases target paths relative to it. Passing targets that span multiple distinct git roots returns a non-zero error; pass `--root` explicitly or invoke `kagami` separately per root.
-- `--no-cache`: Bypass `.kagami/` binary caches (`cache.bin`, `manifest.bin`, `graph.bin`).
+- `--path <path-or-glob>`: Repeatable relative path or glob filter restricting reported results (or indexed scope for `blast-radius`). Literal paths containing glob metacharacters (such as SvelteKit/Next.js `[id]` routes) are matched literally. For `dead` and `similar`, the full repository is indexed and `--path` is applied as a post-filter so callers and duplicate helpers outside `--path` remain visible. When `--path` (or `blast-radius <file_path>`) resolves inside a nested git worktree or submodule strictly below `--root` (detected via a `.git` file or directory), analysis re-roots to that nested repository—isolating the `CodeGraph`, `.kagami.toml`, `.deadcode-allowlist`, and per-checkout cache—and rebases target paths relative to it. Passing targets that span multiple distinct git roots returns a non-zero error; pass `--root` explicitly or invoke `kagami` separately per root.
+- `--no-cache`: Bypass externalized zstd-compressed binary caches (`cache.bin`, `manifest.bin`, `graph.bin`, `ir_sig.bin`, `ir_manifest.bin`).
+- `--cache-dir <dir>`: Override the external cache base directory (default: `$KAGAMI_CACHE_DIR`, `$XDG_CACHE_HOME/kagami`, or `$HOME/.cache/kagami`). Per-file extracts are shared across git worktrees under the same `git-common-dir`; working trees are never written to.
 - `--scip <path>`: Repeatable path to SCIP index files (`.scip` protobuf or `.scip.json`) to overlay compiler-exact edges (`Confidence::Exact`).
 - `--format <md|json>`: Output format (command-specific default: `md`). Markdown locations render `file:start-end` for multiline symbols and `file:line` for single-line symbols; JSON output includes `span: { start_line, end_line }` (`span_a`/`span_b` for `similar`).
 
@@ -19,8 +20,9 @@ Returns the resolved symbol (or Markdown document/section), its direct reference
 - `--include-env`: Include `EnvKey` bridge edges.
 - `--no-tests`: Exclude test files/functions from results.
 - `--no-docs`: Exclude Markdown (`md`) documents and sections from results.
+- `--limit <N>`: Max rows in Markdown output (default: `100`; `0` = unlimited). JSON output always includes all impacts.
 - `--format <md|json>`: Output format (default: `md`).
-- **Exit codes**: `0` on success, `2` if file or symbol not found.
+- **Exit codes**: `0` on success, `2` if file or symbol not found (includes up to 10 candidate symbols defined in the file when the file is indexed).
 
 ### 2. `kagami dead`
 Returns symbols with no reachable call site (and, for Markdown docs, orphaned documents, broken links/anchors, and stale code references).
@@ -36,6 +38,7 @@ Returns symbols with no reachable call site (and, for Markdown docs, orphaned do
 Returns a JSON array or Markdown table of structurally similar functions/recipes, duplicated Markdown sections/documents, and duplicated fenced code blocks.
 - `--lang <go,rust,ts,js,svelte,just,sh,md>`: Restrict compared units to selected languages (default: all indexed languages, including Markdown).
 - `--no-docs`: Exclude Markdown prose sections and fenced code blocks from similarity comparison.
+- `--no-tests`: Exclude test functions and `.kagami.toml` `test_paths` files from similarity comparison.
 - `--min-similarity <0.0-1.0>`: Minimum similarity score (default: `0.85`).
 - `--min-nodes <N>`: Minimum canonical IR node count per function (or mapped minimum normalized token/shingle count for Markdown units; default: `12`).
 - `--cross-lang`: Compare functions across different languages and compare Markdown fenced code blocks against real source code (default: `false`, intra-language and `md <-> md` only).

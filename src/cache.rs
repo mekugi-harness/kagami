@@ -1,19 +1,140 @@
 use crate::graph::InterfaceImpl;
 use crate::model::{
-    Confidence, Edge, EdgeKind, FileDocRef, FileExtract, Language, Symbol, UnresolvedDocLink,
+    Confidence, DocUnit, Edge, EdgeKind, FileDocRef, FileExtract, Language, Span, Symbol,
+    UnresolvedDocLink,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
 
-pub const PARSER_VERSION: u32 = 17;
+pub const PARSER_VERSION: u32 = 18;
 
-const CACHE_MAGIC: &[u8; 8] = b"KAGAMI01";
-const MANIFEST_MAGIC: &[u8; 8] = b"KAGAMIM1";
-const GRAPH_MAGIC: &[u8; 8] = b"KAGAMIG1";
+const CACHE_MAGIC: &[u8; 8] = b"KAGAMI02";
+const MANIFEST_MAGIC: &[u8; 8] = b"KAGAMIM2";
+const GRAPH_MAGIC: &[u8; 8] = b"KAGAMIG2";
+const BLOB_MAGIC: &[u8; 8] = b"KAGAMIB1";
+const IR_MANIFEST_MAGIC: &[u8; 8] = b"KAGAMIN1";
+const IR_SIG_MAGIC: &[u8; 8] = b"KAGAMIS1";
 const HEADER_LEN: usize = 12; // 8-byte magic + 4-byte LE version
+const ZSTD_LEVEL: i32 = 3;
+
+static CLI_CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Override the process-wide base directory used by `CacheStore::new`.
+/// Typically called once from CLI argument parsing when `--cache-dir` is passed.
+pub fn set_cache_base_dir_override(dir: PathBuf) {
+    let _ = CLI_CACHE_DIR.set(dir);
+}
+
+/// Resolve the base directory for kagami's externalized cache storage.
+/// Precedence: explicit override > `--cache-dir` process override > `KAGAMI_CACHE_DIR` >
+/// `$XDG_CACHE_HOME/kagami` > `$HOME/.cache/kagami` > system temp fallback.
+pub fn resolve_cache_base_dir(override_dir: Option<&Path>) -> PathBuf {
+    if let Some(dir) = override_dir {
+        return dir.to_path_buf();
+    }
+    if let Some(dir) = CLI_CACHE_DIR.get() {
+        return dir.clone();
+    }
+    if let Some(dir) = std::env::var_os("KAGAMI_CACHE_DIR")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
+        && !xdg.is_empty()
+    {
+        let p = PathBuf::from(xdg);
+        if p.is_absolute() {
+            return p.join("kagami");
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home).join(".cache").join("kagami");
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA")
+        && !local.is_empty()
+    {
+        return PathBuf::from(local).join("kagami").join("cache");
+    }
+    std::env::temp_dir().join("kagami-cache")
+}
+
+/// Compute a stable per-checkout cache directory under `base_dir/checkouts/`.
+pub fn checkout_cache_dir(root: &Path, base_dir: &Path) -> PathBuf {
+    let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon_str = canon.to_string_lossy();
+    let hash = blake3::hash(canon_str.as_bytes()).to_hex();
+    let raw_name = canon
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("repo");
+    let sanitized: String = raw_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(24)
+        .collect();
+    let label = if sanitized.is_empty() {
+        "repo"
+    } else {
+        sanitized.as_str()
+    };
+    base_dir
+        .join("checkouts")
+        .join(format!("{}-{}", label, &hash[..16]))
+}
+
+/// Resolve the canonical `git-common-dir` for a git repository or linked worktree without
+/// spawning a subprocess. Returns `None` if `root` is not a git checkout root.
+pub fn detect_git_common_dir(root: &Path) -> Option<PathBuf> {
+    let dot_git = root.join(".git");
+    let meta = fs::metadata(&dot_git).ok()?;
+    if meta.is_dir() {
+        return Some(fs::canonicalize(&dot_git).unwrap_or(dot_git));
+    }
+    if !meta.is_file() {
+        return None;
+    }
+    let text = fs::read_to_string(&dot_git).ok()?;
+    let gitdir_raw = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+        .trim();
+    if gitdir_raw.is_empty() {
+        return None;
+    }
+    let gitdir_path = {
+        let p = PathBuf::from(gitdir_raw);
+        if p.is_absolute() { p } else { root.join(p) }
+    };
+    let commondir_file = gitdir_path.join("commondir");
+    if let Ok(common_raw) = fs::read_to_string(&commondir_file) {
+        let trimmed = common_raw.trim();
+        if !trimmed.is_empty() {
+            let cp = PathBuf::from(trimmed);
+            let resolved = if cp.is_absolute() {
+                cp
+            } else {
+                gitdir_path.join(cp)
+            };
+            return Some(fs::canonicalize(&resolved).unwrap_or(resolved));
+        }
+    }
+    Some(fs::canonicalize(&gitdir_path).unwrap_or(gitdir_path))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct FileStat {
@@ -64,6 +185,8 @@ pub struct CachedFile {
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct CacheData {
     pub version: u32,
+    #[serde(default)]
+    pub md_fp: [u8; 32],
     pub files: HashMap<String, CachedFile>,
 }
 
@@ -92,6 +215,50 @@ pub struct GraphManifest {
     /// (unindexed link targets and package-root marker candidates beside READMEs).
     #[serde(default)]
     pub watched_paths: Vec<(String, bool)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IrManifest {
+    pub version: u32,
+    pub fingerprint: [u8; 32],
+    pub files: Vec<ManifestEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IrSigEntry {
+    pub symbol_id: String,
+    pub name: String,
+    pub file_idx: u32,
+    pub lang: Language,
+    pub span: Span,
+    pub is_doc_fence: bool,
+    pub is_test: bool,
+    pub nodes: u32,
+    pub exact_hash: [u8; 32],
+    pub minhash_lo: [u64; 32],
+    pub minhash_hi: [u64; 32],
+    pub features: Vec<(u64, u32)>,
+}
+
+impl IrSigEntry {
+    #[inline]
+    pub fn minhash_row(&self, idx: usize) -> u64 {
+        if idx < 32 {
+            self.minhash_lo[idx]
+        } else {
+            self.minhash_hi[idx - 32]
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IrSigCache {
+    pub version: u32,
+    pub fingerprint: [u8; 32],
+    pub strict_literals: bool,
+    pub files: Vec<String>,
+    pub funcs: Vec<IrSigEntry>,
+    pub doc_units: Vec<DocUnit>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -343,19 +510,45 @@ pub struct CacheStore {
     path: PathBuf,
     manifest_path: PathBuf,
     graph_path: PathBuf,
+    ir_manifest_path: PathBuf,
+    ir_sig_path: PathBuf,
     legacy_json_path: PathBuf,
+    shared_blobs_dir: Option<PathBuf>,
 }
 
 impl CacheStore {
     pub fn new(root: &Path) -> Self {
-        let dir = root.join(".kagami");
+        Self::with_base_dir(root, None)
+    }
+
+    pub fn with_base_dir(root: &Path, override_base: Option<&Path>) -> Self {
+        let base_dir = resolve_cache_base_dir(override_base);
+        let dir = checkout_cache_dir(root, &base_dir);
+        let shared_blobs_dir = detect_git_common_dir(root).map(|common_dir| {
+            let common_hash = blake3::hash(common_dir.to_string_lossy().as_bytes()).to_hex();
+            base_dir
+                .join("shared")
+                .join(&common_hash[..16])
+                .join("blobs")
+        });
         Self {
             path: dir.join("cache.bin"),
             manifest_path: dir.join("manifest.bin"),
             graph_path: dir.join("graph.bin"),
+            ir_manifest_path: dir.join("ir_manifest.bin"),
+            ir_sig_path: dir.join("ir_sig.bin"),
             legacy_json_path: dir.join("cache.json"),
             dir,
+            shared_blobs_dir,
         }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn shared_blobs_dir(&self) -> Option<&Path> {
+        self.shared_blobs_dir.as_deref()
     }
 
     pub fn cache_path(&self) -> &Path {
@@ -370,6 +563,14 @@ impl CacheStore {
         &self.graph_path
     }
 
+    pub fn ir_manifest_path(&self) -> &Path {
+        &self.ir_manifest_path
+    }
+
+    pub fn ir_sig_path(&self) -> &Path {
+        &self.ir_sig_path
+    }
+
     fn decode_framed<T: for<'de> Deserialize<'de>>(bytes: &[u8], magic: &[u8; 8]) -> Option<T> {
         if bytes.len() < HEADER_LEN || &bytes[..8] != magic {
             return None;
@@ -378,41 +579,115 @@ impl CacheStore {
         if ver != PARSER_VERSION {
             return None;
         }
-        postcard::from_bytes(&bytes[HEADER_LEN..]).ok()
+        let decompressed = zstd::stream::decode_all(&bytes[HEADER_LEN..]).ok()?;
+        postcard::from_bytes(&decompressed).ok()
     }
 
     fn encode_framed<T: Serialize>(value: &T, magic: &[u8; 8]) -> Option<Vec<u8>> {
         let payload = postcard::to_stdvec(value).ok()?;
-        let mut buf = Vec::with_capacity(HEADER_LEN + payload.len());
+        let compressed = zstd::bulk::compress(&payload, ZSTD_LEVEL).ok()?;
+        let mut buf = Vec::with_capacity(HEADER_LEN + compressed.len());
         buf.extend_from_slice(magic);
         buf.extend_from_slice(&PARSER_VERSION.to_le_bytes());
-        buf.extend_from_slice(&payload);
+        buf.extend_from_slice(&compressed);
         Some(buf)
     }
 
-    fn write_atomic(&self, target: &Path, bytes: &[u8]) {
-        if let Ok(meta) = fs::symlink_metadata(&self.dir)
+    fn write_atomic_in(dir: &Path, target: &Path, bytes: &[u8]) {
+        if let Ok(meta) = fs::symlink_metadata(dir)
             && meta.file_type().is_symlink()
         {
             return;
         }
-        if fs::create_dir_all(&self.dir).is_err() {
+        if fs::create_dir_all(dir).is_err() {
             return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
         }
         if let Ok(meta) = fs::symlink_metadata(target)
             && meta.file_type().is_symlink()
         {
             return;
         }
-        let tmp = target.with_extension(format!("bin.{}.tmp", std::process::id()));
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = target.with_extension(format!("bin.{}.{}.tmp", std::process::id(), seq));
         if fs::symlink_metadata(&tmp)
             .map(|m| m.file_type().is_symlink())
             .unwrap_or(false)
         {
             return;
         }
-        if fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, target).is_err() {
+        let write_ok = {
+            #[cfg(unix)]
+            {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp)
+                    .and_then(|mut f| f.write_all(bytes))
+                    .is_ok()
+            }
+            #[cfg(not(unix))]
+            {
+                fs::write(&tmp, bytes).is_ok()
+            }
+        };
+        if write_ok && fs::rename(&tmp, target).is_err() {
             let _ = fs::remove_file(&tmp);
+        }
+    }
+
+    fn write_atomic(&self, target: &Path, bytes: &[u8]) {
+        Self::write_atomic_in(&self.dir, target, bytes);
+    }
+
+    fn shared_blob_path(&self, rel_path: &str, lang: Language, blake3_hash: &str) -> Option<PathBuf> {
+        let base = self.shared_blobs_dir.as_ref()?;
+        let mut h = blake3::Hasher::new();
+        h.update(&PARSER_VERSION.to_le_bytes());
+        h.update(&[lang as u8]);
+        h.update(rel_path.as_bytes());
+        h.update(&[0u8]);
+        h.update(blake3_hash.as_bytes());
+        let key = h.finalize().to_hex();
+        Some(base.join(&key[..2]).join(format!("{}.bin", &key[..32])))
+    }
+
+    /// Load a content-addressed `FileExtract` shared across git worktrees under the same
+    /// `git-common-dir`. Returns `None` on miss or when not inside a git repo.
+    pub fn load_shared_blob(
+        &self,
+        rel_path: &str,
+        lang: Language,
+        blake3_hash: &str,
+    ) -> Option<FileExtract> {
+        let path = self.shared_blob_path(rel_path, lang, blake3_hash)?;
+        let bytes = fs::read(&path).ok()?;
+        let extract: FileExtract = Self::decode_framed(&bytes, BLOB_MAGIC)?;
+        (extract.file == rel_path && extract.lang == lang && extract.blake3 == blake3_hash)
+            .then_some(extract)
+    }
+
+    /// Persist a content-addressed `FileExtract` into the cross-worktree shared blob pool.
+    /// No-op if already present or not inside a git repo.
+    pub fn save_shared_blob(&self, extract: &FileExtract) {
+        let Some(path) = self.shared_blob_path(&extract.file, extract.lang, &extract.blake3) else {
+            return;
+        };
+        if path.exists() {
+            return;
+        }
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if let Some(bytes) = Self::encode_framed(extract, BLOB_MAGIC) {
+            Self::write_atomic_in(parent, &path, &bytes);
         }
     }
 
@@ -434,6 +709,7 @@ impl CacheStore {
         let Ok(bytes) = fs::read(&self.path) else {
             return CacheData {
                 version: PARSER_VERSION,
+                md_fp: [0u8; 32],
                 files: HashMap::new(),
             };
         };
@@ -441,6 +717,7 @@ impl CacheStore {
             Some(data) if data.version == PARSER_VERSION => data,
             _ => CacheData {
                 version: PARSER_VERSION,
+                md_fp: [0u8; 32],
                 files: HashMap::new(),
             },
         }
@@ -475,6 +752,30 @@ impl CacheStore {
         if let Some(bytes) = Self::encode_framed(snapshot, GRAPH_MAGIC) {
             self.write_atomic(&self.graph_path, &bytes);
             self.cleanup_legacy_json();
+        }
+    }
+
+    pub fn load_ir_manifest(&self) -> Option<IrManifest> {
+        let bytes = fs::read(&self.ir_manifest_path).ok()?;
+        let manifest: IrManifest = Self::decode_framed(&bytes, IR_MANIFEST_MAGIC)?;
+        (manifest.version == PARSER_VERSION).then_some(manifest)
+    }
+
+    pub fn save_ir_manifest(&self, manifest: &IrManifest) {
+        if let Some(bytes) = Self::encode_framed(manifest, IR_MANIFEST_MAGIC) {
+            self.write_atomic(&self.ir_manifest_path, &bytes);
+        }
+    }
+
+    pub fn load_ir_sig(&self) -> Option<IrSigCache> {
+        let bytes = fs::read(&self.ir_sig_path).ok()?;
+        let sig: IrSigCache = Self::decode_framed(&bytes, IR_SIG_MAGIC)?;
+        (sig.version == PARSER_VERSION).then_some(sig)
+    }
+
+    pub fn save_ir_sig(&self, sig: &IrSigCache) {
+        if let Some(bytes) = Self::encode_framed(sig, IR_SIG_MAGIC) {
+            self.write_atomic(&self.ir_sig_path, &bytes);
         }
     }
 }

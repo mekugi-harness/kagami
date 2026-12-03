@@ -1,6 +1,7 @@
 use kagami::cache::{CacheStore, PARSER_VERSION};
 use kagami::config::KagamiConfig;
 use kagami::graph::CodeGraph;
+use kagami::graph::blast::{BlastOptions, Direction, analyze_blast_radius, analyze_blast_snapshot};
 use kagami::graph::dead::{DeadKinds, DeadOptions, DeadScope, analyze_dead, analyze_dead_snapshot};
 use kagami::model::Confidence;
 use kagami::walker::discover_files;
@@ -67,9 +68,9 @@ fn binary_cache_round_trip_and_legacy_json_cleanup() {
     let root = dir.path();
     let files = discover_all(root);
 
-    let kagami_dir = root.join(".kagami");
-    fs::create_dir_all(&kagami_dir).unwrap();
-    let legacy_json = kagami_dir.join("cache.json");
+    let store = CacheStore::new(root);
+    fs::create_dir_all(store.dir()).unwrap();
+    let legacy_json = store.dir().join("cache.json");
     fs::write(&legacy_json, b"{\"version\":13,\"files\":{}}").unwrap();
     assert!(legacy_json.exists());
 
@@ -77,11 +78,14 @@ fn binary_cache_round_trip_and_legacy_json_cleanup() {
     let uncached_report = analyze_dead(&uncached, &dead_opts(DeadKinds::All));
 
     let cached1 = CodeGraph::build_for_graph(root, &files, true).unwrap();
-    let store = CacheStore::new(root);
     assert!(store.cache_path().exists());
     assert!(store.manifest_path().exists());
     assert!(store.graph_path().exists());
     assert!(!legacy_json.exists(), "legacy cache.json should be removed");
+    assert!(
+        !root.join(".kagami").exists(),
+        "externalized cache must not create .kagami/ inside working tree"
+    );
 
     let cached2 = CodeGraph::build_for_graph(root, &files, true).unwrap();
     assert!(
@@ -131,13 +135,13 @@ fn corrupt_and_stale_version_cache_recovery() {
     assert_eq!(baseline, r_corrupt);
 
     let mut stale_cache = Vec::new();
-    stale_cache.extend_from_slice(b"KAGAMI01");
+    stale_cache.extend_from_slice(b"KAGAMI02");
     stale_cache.extend_from_slice(&(PARSER_VERSION - 1).to_le_bytes());
     stale_cache.extend_from_slice(&[0u8; 16]);
     fs::write(store.cache_path(), &stale_cache).unwrap();
 
     let mut stale_graph = Vec::new();
-    stale_graph.extend_from_slice(b"KAGAMIG1");
+    stale_graph.extend_from_slice(b"KAGAMIG2");
     stale_graph.extend_from_slice(&(PARSER_VERSION - 1).to_le_bytes());
     stale_graph.extend_from_slice(&[0u8; 16]);
     fs::write(store.graph_path(), &stale_graph).unwrap();
@@ -380,5 +384,329 @@ fn same_size_preserved_mtime_edit_invalidates_cache() {
     assert!(
         !r2.symbols.iter().any(|s| s.symbol == "deadGo"),
         "deadGo should now be live after equal-size preserved-mtime edit"
+    );
+}
+
+#[test]
+fn externalized_cache_override_and_zstd_compression() {
+    let dir = setup_polyglot_repo();
+    let root = dir.path();
+    let custom_cache = TempDir::new().unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_kagami"))
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--cache-dir",
+            custom_cache.path().to_str().unwrap(),
+            "dead",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !root.join(".kagami").exists(),
+        "working tree must remain free of .kagami/"
+    );
+
+    let store = CacheStore::with_base_dir(root, Some(custom_cache.path()));
+    assert!(store.cache_path().exists(), "expected cache.bin under --cache-dir");
+    assert!(store.graph_path().exists(), "expected graph.bin under --cache-dir");
+    assert!(
+        store.manifest_path().exists(),
+        "expected manifest.bin under --cache-dir"
+    );
+
+    let raw_cache = fs::read(store.cache_path()).unwrap();
+    assert_eq!(&raw_cache[..8], b"KAGAMI02");
+    assert_eq!(&raw_cache[12..16], &[0x28, 0xB5, 0x2F, 0xFD]);
+    let raw_graph = fs::read(store.graph_path()).unwrap();
+    assert_eq!(&raw_graph[..8], b"KAGAMIG2");
+    assert_eq!(&raw_graph[12..16], &[0x28, 0xB5, 0x2F, 0xFD]);
+}
+
+#[test]
+fn cross_worktree_shared_blob_cache() {
+    let dir = setup_polyglot_repo();
+    let main_repo = dir.path().join("repo");
+    let wt_dir = dir.path().join("wt1");
+    let cache_base = TempDir::new().unwrap();
+    fs::create_dir_all(main_repo.join("src")).unwrap();
+    fs::write(
+        main_repo.join("Cargo.toml"),
+        "[package]\nname = \"wt_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        main_repo.join("src/lib.rs"),
+        "pub fn shared_live() -> i32 { 1 }\npub fn shared_dead() -> i32 { 2 }\n",
+    )
+    .unwrap();
+    fs::write(
+        main_repo.join("src/main.rs"),
+        "use wt_demo::shared_live;\nfn main() { let _ = shared_live(); }\n",
+    )
+    .unwrap();
+
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .current_dir(cwd)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            st.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&st.stderr)
+        );
+    };
+
+    run_git(&main_repo, &["init", "-b", "main"]);
+    run_git(&main_repo, &["add", "."]);
+    run_git(&main_repo, &["commit", "-m", "init"]);
+    run_git(&main_repo, &["worktree", "add", wt_dir.to_str().unwrap(), "-b", "wt-branch"]);
+
+    let main_store = CacheStore::with_base_dir(&main_repo, Some(cache_base.path()));
+    let wt_store = CacheStore::with_base_dir(&wt_dir, Some(cache_base.path()));
+    assert!(main_store.shared_blobs_dir().is_some());
+    assert_eq!(
+        main_store.shared_blobs_dir(),
+        wt_store.shared_blobs_dir(),
+        "linked worktree must share the same git-common-dir blob bucket"
+    );
+    assert_ne!(
+        main_store.dir(),
+        wt_store.dir(),
+        "per-checkout cache directories must remain isolated"
+    );
+
+    let out_main = std::process::Command::new(env!("CARGO_BIN_EXE_kagami"))
+        .args([
+            "--root",
+            main_repo.to_str().unwrap(),
+            "--cache-dir",
+            cache_base.path().to_str().unwrap(),
+            "dead",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_main.status.success());
+
+    let blobs_dir = main_store.shared_blobs_dir().unwrap();
+    let mut blob_count = 0usize;
+    for entry in fs::read_dir(blobs_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.is_dir() {
+            blob_count += fs::read_dir(p).unwrap().count();
+        }
+    }
+    assert_eq!(blob_count, 2, "expected 2 shared extract blobs (lib.rs + main.rs)");
+
+    let out_wt = std::process::Command::new(env!("CARGO_BIN_EXE_kagami"))
+        .args([
+            "--root",
+            wt_dir.to_str().unwrap(),
+            "--cache-dir",
+            cache_base.path().to_str().unwrap(),
+            "dead",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_wt.status.success());
+    assert_eq!(out_main.stdout, out_wt.stdout);
+    assert!(!main_repo.join(".kagami").exists());
+    assert!(!wt_dir.join(".kagami").exists());
+    assert!(wt_store.graph_path().exists());
+}
+
+#[test]
+fn similar_uses_ir_sig_cache_without_building_code_graph() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let cache_base = TempDir::new().unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let body = "let mut acc = 0; for i in 0..items.len() { if items[i] > 10 { acc += items[i] * 2; } else { acc += items[i] + 1; } } acc";
+    fs::write(
+        root.join("src/a.rs"),
+        format!("pub fn alpha(items: &[i32]) -> i32 {{ {body} }}\n"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/b.rs"),
+        format!("pub fn beta(items: &[i32]) -> i32 {{ {body} }}\n"),
+    )
+    .unwrap();
+
+    let run_similar = |extra: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_kagami"))
+            .args([
+                "--root",
+                root.to_str().unwrap(),
+                "--cache-dir",
+                cache_base.path().to_str().unwrap(),
+                "--format",
+                "json",
+            ])
+            .args(extra)
+            .args(["similar", "--min-nodes", "8"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+
+    let uncached = run_similar(&["--no-cache"]);
+    let cached1 = run_similar(&[]);
+    assert_eq!(uncached, cached1, "ir_sig cache must match uncached similar output");
+
+    let store = CacheStore::with_base_dir(root, Some(cache_base.path()));
+    assert!(store.ir_sig_path().exists(), "expected ir_sig.bin to be created");
+    assert!(store.ir_manifest_path().exists(), "expected ir_manifest.bin to be created");
+    assert!(
+        !store.graph_path().exists(),
+        "similar must not build or persist graph.bin"
+    );
+
+    let sig_mtime_1 = fs::metadata(store.ir_sig_path()).unwrap().modified().unwrap();
+    thread::sleep(Duration::from_millis(25));
+    let cached2 = run_similar(&[]);
+    assert_eq!(uncached, cached2);
+    let sig_mtime_2 = fs::metadata(store.ir_sig_path()).unwrap().modified().unwrap();
+    assert_eq!(
+        sig_mtime_1, sig_mtime_2,
+        "warm similar run must reuse ir_sig.bin without rewriting it"
+    );
+}
+
+#[test]
+fn blast_snapshot_parity_limit_and_missing_symbol_hints() {
+    let dir = setup_polyglot_repo();
+    let root = dir.path();
+    let cache_base = TempDir::new().unwrap();
+    fs::write(
+        root.join("src/extra.rs"),
+        "use demo_crate::used_helper;\npub fn caller_one() -> i32 { used_helper() }\npub fn caller_two() -> i32 { used_helper() }\n",
+    )
+    .unwrap();
+    let files = discover_all(root);
+
+    let full = CodeGraph::build_for_graph(root, &files, true).unwrap();
+    let snap = CodeGraph::try_load_cached_snapshot(root, &files)
+        .expect("expected warm GraphSnapshot after build_for_graph");
+
+    for direction in [Direction::Both, Direction::Callers, Direction::Callees] {
+        let opts = BlastOptions {
+            depth: 3,
+            direction,
+            cross_lang: true,
+            include_env: false,
+            include_tests: true,
+            include_docs: true,
+        };
+        let r_full = analyze_blast_radius(&full, "src/lib.rs", "used_helper", &opts).unwrap();
+        let r_snap = analyze_blast_snapshot(&snap, "src/lib.rs", "used_helper", &opts).unwrap();
+        assert_eq!(
+            serde_json::to_string(&r_full).unwrap(),
+            serde_json::to_string(&r_snap).unwrap(),
+            "snapshot blast-radius mismatch for {direction:?}"
+        );
+        if direction == Direction::Callers {
+            assert!(r_snap.total_impacted >= 2);
+        }
+    }
+
+    // Missing symbol error must suggest candidate symbols defined in the file.
+    let err = analyze_blast_snapshot(
+        &snap,
+        "src/lib.rs",
+        "nonexistent_sym",
+        &BlastOptions {
+            depth: 2,
+            direction: Direction::Both,
+            cross_lang: true,
+            include_env: false,
+            include_tests: true,
+            include_docs: true,
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("defined symbols:") && err.contains("used_helper") && err.contains("unused_helper"),
+        "expected in-file candidate symbol hints in error, got: {err}"
+    );
+
+    // CLI --limit truncates markdown output with footer, while --limit 0 shows all rows.
+    let out_lim = std::process::Command::new(env!("CARGO_BIN_EXE_kagami"))
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--cache-dir",
+            cache_base.path().to_str().unwrap(),
+            "blast-radius",
+            "src/lib.rs",
+            "used_helper",
+            "--direction",
+            "callers",
+            "--limit",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_lim.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_lim.stderr)
+    );
+    let md_lim = String::from_utf8_lossy(&out_lim.stdout);
+    assert!(
+        md_lim.contains("Showing 1 of"),
+        "expected truncation footer with --limit 1, got:\n{md_lim}"
+    );
+
+    let out_all = std::process::Command::new(env!("CARGO_BIN_EXE_kagami"))
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--cache-dir",
+            cache_base.path().to_str().unwrap(),
+            "blast-radius",
+            "src/lib.rs",
+            "used_helper",
+            "--direction",
+            "callers",
+            "--limit",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_all.status.success());
+    let md_all = String::from_utf8_lossy(&out_all.stdout);
+    assert!(
+        !md_all.contains("Showing 1 of"),
+        "expected --limit 0 to disable truncation"
     );
 }

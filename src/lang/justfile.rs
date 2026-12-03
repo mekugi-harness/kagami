@@ -239,6 +239,7 @@ pub fn extract_with_control(
                                             params: Vec::new(),
                                             body: bash::lower_bash_node(tree.root_node(), &body_src),
                                             is_doc_fence: false,
+                                            is_test: name.contains("test"),
                                         });
                                     }
                                     Err(ParseFailure::Cancelled) => {

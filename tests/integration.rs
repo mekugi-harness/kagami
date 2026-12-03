@@ -316,3 +316,117 @@ func K() {}
     let paths: Vec<&str> = files.iter().map(|f| f.rel_path.as_str()).collect();
     assert_eq!(paths, vec!["keep.go"]);
 }
+
+#[test]
+fn test_similar_no_tests_filters_test_funcs_and_test_paths() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("fixtures")).unwrap();
+    fs::write(root.join(".kagami.toml"), "test_paths = [\"fixtures/**\"]\n").unwrap();
+
+    let body = "let mut acc = 0; for i in 0..items.len() { if items[i] > 10 { acc += items[i] * 2; } else { acc += items[i] + 1; } } acc";
+    fs::write(
+        root.join("src/prod.rs"),
+        format!(
+            "pub fn prod_a(items: &[i32]) -> i32 {{ {body} }}\npub fn prod_b(items: &[i32]) -> i32 {{ {body} }}\n#[cfg(test)]\nmod tests {{\n    fn helper_a(items: &[i32]) -> i32 {{ {body} }}\n    fn helper_b(items: &[i32]) -> i32 {{ {body} }}\n}}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("fixtures/custom_helper.rs"),
+        format!(
+            "pub fn fixture_a(items: &[i32]) -> i32 {{ {body} }}\npub fn fixture_b(items: &[i32]) -> i32 {{ {body} }}\n"
+        ),
+    )
+    .unwrap();
+
+    let cfg = KagamiConfig::load(root).unwrap();
+    let ignores = cfg.build_ignore_globset().unwrap();
+    let test_paths = cfg.build_test_paths_globset().unwrap();
+    let files = discover_files(root, &ignores, None).unwrap();
+    let mut graph = CodeGraph::build(root, &files, false).unwrap();
+    if let Some(ref tp) = test_paths {
+        graph.apply_test_paths(tp);
+    }
+    let all_funcs: Vec<_> = graph
+        .extracts
+        .iter()
+        .flat_map(|e| e.ir_funcs.iter().cloned())
+        .collect();
+
+    let with_tests = find_similar(
+        &all_funcs,
+        &SimilarOptions {
+            min_similarity: 0.85,
+            min_nodes: 8,
+            include_tests: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        with_tests
+            .iter()
+            .any(|p| p.symbol_a.contains("helper_") || p.symbol_b.contains("helper_")),
+        "expected #[cfg(test)] helpers when include_tests=true: {:?}",
+        with_tests
+    );
+    assert!(
+        with_tests
+            .iter()
+            .any(|p| p.file_a.starts_with("fixtures/") || p.file_b.starts_with("fixtures/")),
+        "expected test_paths fixture helpers when include_tests=true: {:?}",
+        with_tests
+    );
+
+    let no_tests = find_similar(
+        &all_funcs,
+        &SimilarOptions {
+            min_similarity: 0.85,
+            min_nodes: 8,
+            include_tests: false,
+            ..Default::default()
+        },
+    );
+    assert!(
+        !no_tests.is_empty(),
+        "expected prod_a/prod_b pair to remain with include_tests=false"
+    );
+    assert!(
+        no_tests.iter().all(|p| {
+            !p.symbol_a.contains("helper_")
+                && !p.symbol_b.contains("helper_")
+                && !p.file_a.starts_with("fixtures/")
+                && !p.file_b.starts_with("fixtures/")
+        }),
+        "include_tests=false must suppress both #[cfg(test)] and test_paths duplicates: {:?}",
+        no_tests
+    );
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_kagami"))
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--no-cache",
+            "--format",
+            "json",
+            "similar",
+            "--no-tests",
+            "--min-nodes",
+            "8",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let arr = json.as_array().unwrap();
+    assert!(!arr.is_empty());
+    for item in arr {
+        let fa = item["file_a"].as_str().unwrap();
+        let fb = item["file_b"].as_str().unwrap();
+        let sa = item["symbol_a"].as_str().unwrap();
+        let sb = item["symbol_b"].as_str().unwrap();
+        assert!(!fa.starts_with("fixtures/") && !fb.starts_with("fixtures/"));
+        assert!(!sa.contains("helper_") && !sb.contains("helper_"));
+    }
+}

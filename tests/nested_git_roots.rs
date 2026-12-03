@@ -1,3 +1,4 @@
+use kagami::cache::CacheStore;
 use kagami::config::resolve_target_root;
 use std::fs;
 use std::path::Path;
@@ -302,14 +303,20 @@ pub fn compute_metric_copy(vals: &[i32], offset: i32) -> i32 {
         "target_fn called by wt_caller must remain live: {}",
         dead_json
     );
-    // Cache isolation: worktree `.kagami/` has binary cache files; parent `.kagami/` untouched.
+    // Cache isolation: externalized worktree cache has binary cache files; parent cache and working trees untouched.
+    let wt_store = CacheStore::new(&wt);
+    let parent_store = CacheStore::new(&parent);
     assert!(
-        wt.join(".kagami/cache.bin").exists() && wt.join(".kagami/graph.bin").exists(),
-        "expected isolated cache under worktree .kagami/"
+        wt_store.cache_path().exists() && wt_store.graph_path().exists(),
+        "expected isolated externalized cache for worktree"
     );
     assert!(
-        !parent.join(".kagami").exists(),
-        "parent .kagami/ must remain untouched when re-rooted to worktree"
+        !wt.join(".kagami").exists() && !parent.join(".kagami").exists(),
+        "working trees must not receive in-tree .kagami/ cache writes"
+    );
+    assert!(
+        !parent_store.cache_path().exists() && !parent_store.graph_path().exists(),
+        "parent cache must remain untouched when re-rooted to worktree"
     );
 
     // 2. Directory-level --path .worktrees/pr-112 (whole worktree) + .kagami.toml isolation
@@ -910,13 +917,19 @@ fn main() {{
         "vendor/submod .deadcode-allowlist must be respected: {}",
         vendor_dead_json
     );
+    let submod_store = CacheStore::new(&parent.join("vendor/submod"));
+    let parent_sub_store = CacheStore::new(&parent);
     assert!(
-        parent.join("vendor/submod/.kagami/cache.bin").exists(),
-        "expected isolated cache in vendor/submod/.kagami/"
+        submod_store.cache_path().exists(),
+        "expected isolated externalized cache for vendor/submod"
     );
     assert!(
-        !parent.join(".kagami").exists(),
-        "parent .kagami/ must remain untouched"
+        !parent.join("vendor/submod/.kagami").exists() && !parent.join(".kagami").exists(),
+        "working trees must not receive in-tree .kagami/ cache writes"
+    );
+    assert!(
+        !parent_sub_store.cache_path().exists(),
+        "parent cache must remain untouched"
     );
 
     let vendor_blast = Command::new(bin)
@@ -2544,10 +2557,14 @@ fn test_review_round7_dir_glob_parent_agreement_symlink_prefix_and_whole_checkou
         "first whole-checkout blast-radius failed: {}",
         String::from_utf8_lossy(&blast_warm_1.stderr)
     );
-    let graph_bin = wt1.join(".kagami/graph.bin");
+    let graph_bin = CacheStore::new(&wt1).graph_path().to_path_buf();
     assert!(
         graph_bin.exists(),
-        "expected whole-checkout blast-radius to create .kagami/graph.bin"
+        "expected whole-checkout blast-radius to create externalized graph.bin"
+    );
+    assert!(
+        !wt1.join(".kagami").exists(),
+        "working tree must not receive in-tree .kagami/ writes"
     );
     let mtime_1 = fs::metadata(&graph_bin).unwrap().modified().unwrap();
     let blast_warm_2 = Command::new(bin)

@@ -190,4 +190,6 @@ pub struct IrFunc {
     pub body: IrNode,
     #[serde(default)]
     pub is_doc_fence: bool,
+    #[serde(default)]
+    pub is_test: bool,
 }

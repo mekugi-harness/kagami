@@ -1,13 +1,15 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use kagami::config::{KagamiConfig, load_allowlist, resolve_path_filters, resolve_target_root};
-use kagami::graph::blast::{analyze_blast_radius, BlastOptions, Direction};
+use kagami::graph::blast::{
+    analyze_blast_radius, analyze_blast_snapshot, BlastOptions, Direction,
+};
 use kagami::graph::dead::{
     analyze_dead, analyze_dead_snapshot, DeadKinds, DeadOptions, DeadScope,
 };
 use kagami::graph::scip::{apply_scip_overlay, load_scip_file};
 use kagami::graph::CodeGraph;
-use kagami::ir::similar::{find_similar_all, SimilarOptions};
+use kagami::ir::similar::{find_similar_from_sig_cache, SimilarOptions};
 use kagami::model::{Confidence, Language};
 use kagami::output::{render_blast, render_dead, render_similar, Format};
 use kagami::walker::{discover_files, discover_files_with_filter, discover_files_with_focus};
@@ -30,9 +32,13 @@ struct Cli {
     #[arg(long = "path", global = true)]
     paths: Vec<String>,
 
-    /// Disable incremental cache (.kagami/)
+    /// Disable incremental cache
     #[arg(long, global = true)]
     no_cache: bool,
+
+    /// Override cache base directory (default: $XDG_CACHE_HOME/kagami or $HOME/.cache/kagami)
+    #[arg(long = "cache-dir", global = true)]
+    cache_dir: Option<PathBuf>,
 
     /// Optional SCIP index file(s) (.scip or .scip.json) for compiler-exact edge precision
     #[arg(long = "scip", global = true)]
@@ -155,6 +161,9 @@ enum Commands {
         /// Exclude Markdown documents and sections from results
         #[arg(long)]
         no_docs: bool,
+        /// Max rows in markdown output (0 = unlimited)
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
     },
     /// Return symbols with no reachable call site
     Dead {
@@ -188,6 +197,9 @@ enum Commands {
         /// Exclude Markdown prose sections and fenced code blocks
         #[arg(long)]
         no_docs: bool,
+        /// Exclude test functions and test-path files
+        #[arg(long)]
+        no_tests: bool,
         /// Minimum similarity score in [0.0, 1.0]
         #[arg(long = "min-similarity", default_value_t = 0.85)]
         min_similarity: f64,
@@ -208,6 +220,9 @@ enum Commands {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(ref cache_dir) = cli.cache_dir {
+        kagami::cache::set_cache_base_dir_override(cache_dir.clone());
+    }
     let base_root = cli.root.canonicalize().unwrap_or(cli.root.clone());
     let target_file = match &cli.command {
         Commands::BlastRadius { file_path, .. } => Some(file_path.as_str()),
@@ -231,7 +246,10 @@ fn main() -> Result<()> {
             include_env,
             no_tests,
             no_docs,
+            limit,
         } => {
+            let prof = std::env::var_os("KAGAMI_PROFILE").is_some();
+            let t0 = std::time::Instant::now();
             let file_path = target.file_path.unwrap_or(file_path);
             let norm_fp = file_path.trim_start_matches("./").replace('\\', "/");
             let is_md = norm_fp.to_ascii_lowercase().ends_with(".md")
@@ -249,48 +267,82 @@ fn main() -> Result<()> {
             };
             let blast_scope = (!resolved_paths.is_empty()).then_some(&resolved_paths);
             let files = discover_files_with_filter(&root, &extra_ignores, blast_scope)?;
-            let mut graph = if blast_scope.is_some() {
-                CodeGraph::build_for_scoped_graph_with_config(
-                    &root,
-                    &files,
-                    !cli.no_cache,
-                    &cfg.markdown,
-                )?
-            } else {
-                CodeGraph::build_for_graph_with_config(
-                    &root,
-                    &files,
-                    !cli.no_cache,
-                    &cfg.markdown,
-                )?
+            let t_walk = t0.elapsed();
+            let blast_opts = BlastOptions {
+                depth,
+                direction: direction.into(),
+                cross_lang: !no_cross_lang,
+                include_env,
+                include_tests: !no_tests,
+                include_docs: !no_docs,
             };
-            if let Some(ref tp) = test_paths {
-                graph.apply_test_paths(tp);
-            }
-            for scip_path in &cli.scip_files {
-                let idx = load_scip_file(scip_path)?;
-                apply_scip_overlay(&mut graph, &idx, &root);
-            }
-            let report = match analyze_blast_radius(
-                &graph,
-                &file_path,
-                &symbol_str,
-                &BlastOptions {
-                    depth,
-                    direction: direction.into(),
-                    cross_lang: !no_cross_lang,
-                    include_env,
-                    include_tests: !no_tests,
-                    include_docs: !no_docs,
-                },
-            ) {
+            let (t_build, t_pre_blast, report_res) = if !cli.no_cache
+                && cli.scip_files.is_empty()
+                && blast_scope.is_none()
+                && let Some(mut snap) =
+                    CodeGraph::try_load_cached_snapshot_with_config(&root, &files, &cfg.markdown)
+            {
+                let tb = t0.elapsed();
+                if let Some(ref tp) = test_paths {
+                    for sym in &mut snap.symbols {
+                        if tp.is_match(&sym.file) {
+                            sym.is_test = true;
+                        }
+                    }
+                }
+                let tp_blast = t0.elapsed();
+                let rep = analyze_blast_snapshot(&snap, &file_path, &symbol_str, &blast_opts);
+                (tb, tp_blast, rep)
+            } else {
+                let mut graph = if blast_scope.is_some() {
+                    CodeGraph::build_for_scoped_graph_with_config(
+                        &root,
+                        &files,
+                        !cli.no_cache,
+                        &cfg.markdown,
+                    )?
+                } else {
+                    CodeGraph::build_for_graph_with_config(
+                        &root,
+                        &files,
+                        !cli.no_cache,
+                        &cfg.markdown,
+                    )?
+                };
+                let tb = t0.elapsed();
+                if let Some(ref tp) = test_paths {
+                    graph.apply_test_paths(tp);
+                }
+                for scip_path in &cli.scip_files {
+                    let idx = load_scip_file(scip_path)?;
+                    apply_scip_overlay(&mut graph, &idx, &root);
+                }
+                let tp_blast = t0.elapsed();
+                let rep = analyze_blast_radius(&graph, &file_path, &symbol_str, &blast_opts);
+                (tb, tp_blast, rep)
+            };
+            let report = match report_res {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("Error: {}", e);
                     std::process::exit(2);
                 }
             };
-            print!("{}", render_blast(&report, fmt)?);
+            if prof {
+                let t_blast = t0.elapsed() - t_pre_blast;
+                eprintln!(
+                    "[profile] discover_files: {:.3}s ({} files)",
+                    t_walk.as_secs_f64(),
+                    files.len()
+                );
+                eprintln!(
+                    "[profile] CodeGraph::build total: {:.3}s",
+                    (t_build - t_walk).as_secs_f64()
+                );
+                eprintln!("[profile] analyze_blast: {:.3}s", t_blast.as_secs_f64());
+                eprintln!("[profile] total wall: {:.3}s", t0.elapsed().as_secs_f64());
+            }
+            print!("{}", render_blast(&report, fmt, limit)?);
         }
         Commands::Dead {
             scope,
@@ -390,35 +442,34 @@ fn main() -> Result<()> {
         Commands::Similar {
             lang,
             no_docs,
+            no_tests,
             min_similarity,
             min_nodes,
             cross_lang,
             strict_literals,
             limit,
         } => {
+            let prof = std::env::var_os("KAGAMI_PROFILE").is_some();
+            let t0 = std::time::Instant::now();
             // Index the full repository so --path targets are compared against unchanged code/docs
             // elsewhere, while still admitting vendored/third_party files explicitly selected by --path.
             let files = discover_files_with_focus(&root, &extra_ignores, Some(&resolved_paths))?;
-            let graph =
-                CodeGraph::build_with_config(&root, &files, !cli.no_cache, &cfg.markdown)?;
+            let t_walk = t0.elapsed();
+            let ir_sigs = CodeGraph::load_ir_signatures_with_config(
+                &root,
+                &files,
+                !cli.no_cache,
+                strict_literals,
+                &cfg.markdown,
+            )?;
+            let t_load = t0.elapsed();
             let langs = lang.map(|l| {
                 l.split(',')
                     .filter_map(Language::parse)
                     .collect::<HashSet<_>>()
             });
-            let all_funcs: Vec<_> = graph
-                .extracts
-                .iter()
-                .flat_map(|e| e.ir_funcs.iter().cloned())
-                .collect();
-            let all_doc_units: Vec<_> = graph
-                .extracts
-                .iter()
-                .flat_map(|e| e.doc_units.iter().cloned())
-                .collect();
-            let pairs = find_similar_all(
-                &all_funcs,
-                &all_doc_units,
+            let pairs = find_similar_from_sig_cache(
+                &ir_sigs,
                 &SimilarOptions {
                     min_similarity: min_similarity.clamp(0.0, 1.0),
                     min_nodes,
@@ -427,10 +478,26 @@ fn main() -> Result<()> {
                     limit,
                     langs,
                     include_docs: !no_docs,
+                    include_tests: !no_tests,
                     path_filter: resolved_paths.glob,
                     focus_paths: resolved_paths.exact,
                 },
+                test_paths.as_ref(),
             );
+            if prof {
+                let t_sim = t0.elapsed() - t_load;
+                eprintln!(
+                    "[profile] discover_files: {:.3}s ({} files)",
+                    t_walk.as_secs_f64(),
+                    files.len()
+                );
+                eprintln!(
+                    "[profile] load_ir_signatures: {:.3}s",
+                    (t_load - t_walk).as_secs_f64()
+                );
+                eprintln!("[profile] find_similar: {:.3}s ({} pairs)", t_sim.as_secs_f64(), pairs.len());
+                eprintln!("[profile] total wall: {:.3}s", t0.elapsed().as_secs_f64());
+            }
             print!("{}", render_similar(&pairs, fmt)?);
         }
     }
