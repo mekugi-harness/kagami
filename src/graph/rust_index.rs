@@ -473,6 +473,9 @@ pub fn propagate_rust_cfg_test_modules(
             for sym in &mut ext.symbols {
                 sym.is_test = true;
             }
+            for func in &mut ext.ir_funcs {
+                func.is_test = true;
+            }
             for u in &mut ext.rust_uses {
                 u.is_test = true;
             }

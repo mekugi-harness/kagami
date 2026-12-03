@@ -35,6 +35,7 @@ pub struct SimilarOptions {
     pub limit: usize,
     pub langs: Option<HashSet<Language>>,
     pub include_docs: bool,
+    pub include_tests: bool,
     /// Optional glob post-filter: emit pairs where `file_a` or `file_b` matches.
     pub path_filter: Option<GlobSet>,
     /// Optional exact repo-relative file path set (normalized with `/` separators): emit pairs
@@ -53,6 +54,7 @@ impl Default for SimilarOptions {
             limit: 100,
             langs: None,
             include_docs: true,
+            include_tests: true,
             path_filter: None,
             focus_paths: None,
         }
@@ -106,6 +108,9 @@ pub fn find_similar_cancellable(
     for (idx, f) in funcs.iter().enumerate() {
         if idx & 63 == 0 && is_cancelled(cancel) {
             return Err(CancelledError.into());
+        }
+        if !opts.include_tests && f.is_test {
+            continue;
         }
         let lang_ok = if f.is_doc_fence {
             if !opts.include_docs {

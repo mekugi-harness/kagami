@@ -181,6 +181,7 @@ fn collect_bash_walk(
                             params: Vec::new(),
                             body: lower_bash_node(body, src),
                             is_doc_fence: false,
+                            is_test: rel_path.contains("test"),
                         });
                     }
                     continue;

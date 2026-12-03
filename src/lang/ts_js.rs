@@ -1444,6 +1444,7 @@ fn walk_ts_nodes(
                             params,
                             body: lower_ts_node(body, src),
                             is_doc_fence: false,
+                            is_test: is_test_file,
                         });
                     }
                 }
@@ -1509,6 +1510,7 @@ fn walk_ts_nodes(
                                         params,
                                         body: lower_ts_node(body, src),
                                         is_doc_fence: false,
+                                        is_test: is_test_file,
                                     });
                                 }
                             } else if lang != Language::Svelte && name_node.kind() == "identifier" {
@@ -1730,6 +1732,7 @@ fn walk_ts_nodes(
                                             params,
                                             body: lower_ts_node(mbody, src),
                                             is_doc_fence: false,
+                                            is_test: is_test_file,
                                         });
                                     }
                                 }

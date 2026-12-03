@@ -188,6 +188,9 @@ enum Commands {
         /// Exclude Markdown prose sections and fenced code blocks
         #[arg(long)]
         no_docs: bool,
+        /// Exclude test functions and test-path files
+        #[arg(long)]
+        no_tests: bool,
         /// Minimum similarity score in [0.0, 1.0]
         #[arg(long = "min-similarity", default_value_t = 0.85)]
         min_similarity: f64,
@@ -390,6 +393,7 @@ fn main() -> Result<()> {
         Commands::Similar {
             lang,
             no_docs,
+            no_tests,
             min_similarity,
             min_nodes,
             cross_lang,
@@ -399,8 +403,11 @@ fn main() -> Result<()> {
             // Index the full repository so --path targets are compared against unchanged code/docs
             // elsewhere, while still admitting vendored/third_party files explicitly selected by --path.
             let files = discover_files_with_focus(&root, &extra_ignores, Some(&resolved_paths))?;
-            let graph =
+            let mut graph =
                 CodeGraph::build_with_config(&root, &files, !cli.no_cache, &cfg.markdown)?;
+            if let Some(ref tp) = test_paths {
+                graph.apply_test_paths(tp);
+            }
             let langs = lang.map(|l| {
                 l.split(',')
                     .filter_map(Language::parse)
@@ -427,6 +434,7 @@ fn main() -> Result<()> {
                     limit,
                     langs,
                     include_docs: !no_docs,
+                    include_tests: !no_tests,
                     path_filter: resolved_paths.glob,
                     focus_paths: resolved_paths.exact,
                 },

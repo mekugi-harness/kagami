@@ -331,6 +331,14 @@ impl CodeGraph {
                 sym.is_test = true;
             }
         }
+        for ext in &mut self.extracts {
+            if test_paths.is_match(&ext.file) {
+                ext.is_test_file = true;
+                for func in &mut ext.ir_funcs {
+                    func.is_test = true;
+                }
+            }
+        }
     }
 
     /// Build a `CodeGraph` entirely from in-memory `(rel_path, bytes)` sources with zero

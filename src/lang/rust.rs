@@ -1664,6 +1664,7 @@ fn walk_rust_items(
                             params,
                             body: ir_body,
                             is_doc_fence: false,
+                            is_test,
                         });
                     }
                 }

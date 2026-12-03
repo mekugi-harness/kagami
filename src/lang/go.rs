@@ -144,6 +144,7 @@ pub fn extract_with_control(
                             params,
                             body: ir_body,
                             is_doc_fence: false,
+                            is_test,
                         });
                     }
                 }
@@ -218,6 +219,7 @@ pub fn extract_with_control(
                             params,
                             body: ir_body,
                             is_doc_fence: false,
+                            is_test: is_test_file,
                         });
                     }
                 }
