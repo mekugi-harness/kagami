@@ -1,7 +1,9 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use kagami::config::{KagamiConfig, load_allowlist, resolve_path_filters, resolve_target_root};
-use kagami::graph::blast::{analyze_blast_radius, BlastOptions, Direction};
+use kagami::graph::blast::{
+    analyze_blast_radius, analyze_blast_snapshot, BlastOptions, Direction,
+};
 use kagami::graph::dead::{
     analyze_dead, analyze_dead_snapshot, DeadKinds, DeadOptions, DeadScope,
 };
@@ -159,6 +161,9 @@ enum Commands {
         /// Exclude Markdown documents and sections from results
         #[arg(long)]
         no_docs: bool,
+        /// Max rows in markdown output (0 = unlimited)
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
     },
     /// Return symbols with no reachable call site
     Dead {
@@ -241,7 +246,10 @@ fn main() -> Result<()> {
             include_env,
             no_tests,
             no_docs,
+            limit,
         } => {
+            let prof = std::env::var_os("KAGAMI_PROFILE").is_some();
+            let t0 = std::time::Instant::now();
             let file_path = target.file_path.unwrap_or(file_path);
             let norm_fp = file_path.trim_start_matches("./").replace('\\', "/");
             let is_md = norm_fp.to_ascii_lowercase().ends_with(".md")
@@ -259,48 +267,82 @@ fn main() -> Result<()> {
             };
             let blast_scope = (!resolved_paths.is_empty()).then_some(&resolved_paths);
             let files = discover_files_with_filter(&root, &extra_ignores, blast_scope)?;
-            let mut graph = if blast_scope.is_some() {
-                CodeGraph::build_for_scoped_graph_with_config(
-                    &root,
-                    &files,
-                    !cli.no_cache,
-                    &cfg.markdown,
-                )?
-            } else {
-                CodeGraph::build_for_graph_with_config(
-                    &root,
-                    &files,
-                    !cli.no_cache,
-                    &cfg.markdown,
-                )?
+            let t_walk = t0.elapsed();
+            let blast_opts = BlastOptions {
+                depth,
+                direction: direction.into(),
+                cross_lang: !no_cross_lang,
+                include_env,
+                include_tests: !no_tests,
+                include_docs: !no_docs,
             };
-            if let Some(ref tp) = test_paths {
-                graph.apply_test_paths(tp);
-            }
-            for scip_path in &cli.scip_files {
-                let idx = load_scip_file(scip_path)?;
-                apply_scip_overlay(&mut graph, &idx, &root);
-            }
-            let report = match analyze_blast_radius(
-                &graph,
-                &file_path,
-                &symbol_str,
-                &BlastOptions {
-                    depth,
-                    direction: direction.into(),
-                    cross_lang: !no_cross_lang,
-                    include_env,
-                    include_tests: !no_tests,
-                    include_docs: !no_docs,
-                },
-            ) {
+            let (t_build, t_pre_blast, report_res) = if !cli.no_cache
+                && cli.scip_files.is_empty()
+                && blast_scope.is_none()
+                && let Some(mut snap) =
+                    CodeGraph::try_load_cached_snapshot_with_config(&root, &files, &cfg.markdown)
+            {
+                let tb = t0.elapsed();
+                if let Some(ref tp) = test_paths {
+                    for sym in &mut snap.symbols {
+                        if tp.is_match(&sym.file) {
+                            sym.is_test = true;
+                        }
+                    }
+                }
+                let tp_blast = t0.elapsed();
+                let rep = analyze_blast_snapshot(&snap, &file_path, &symbol_str, &blast_opts);
+                (tb, tp_blast, rep)
+            } else {
+                let mut graph = if blast_scope.is_some() {
+                    CodeGraph::build_for_scoped_graph_with_config(
+                        &root,
+                        &files,
+                        !cli.no_cache,
+                        &cfg.markdown,
+                    )?
+                } else {
+                    CodeGraph::build_for_graph_with_config(
+                        &root,
+                        &files,
+                        !cli.no_cache,
+                        &cfg.markdown,
+                    )?
+                };
+                let tb = t0.elapsed();
+                if let Some(ref tp) = test_paths {
+                    graph.apply_test_paths(tp);
+                }
+                for scip_path in &cli.scip_files {
+                    let idx = load_scip_file(scip_path)?;
+                    apply_scip_overlay(&mut graph, &idx, &root);
+                }
+                let tp_blast = t0.elapsed();
+                let rep = analyze_blast_radius(&graph, &file_path, &symbol_str, &blast_opts);
+                (tb, tp_blast, rep)
+            };
+            let report = match report_res {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("Error: {}", e);
                     std::process::exit(2);
                 }
             };
-            print!("{}", render_blast(&report, fmt)?);
+            if prof {
+                let t_blast = t0.elapsed() - t_pre_blast;
+                eprintln!(
+                    "[profile] discover_files: {:.3}s ({} files)",
+                    t_walk.as_secs_f64(),
+                    files.len()
+                );
+                eprintln!(
+                    "[profile] CodeGraph::build total: {:.3}s",
+                    (t_build - t_walk).as_secs_f64()
+                );
+                eprintln!("[profile] analyze_blast: {:.3}s", t_blast.as_secs_f64());
+                eprintln!("[profile] total wall: {:.3}s", t0.elapsed().as_secs_f64());
+            }
+            print!("{}", render_blast(&report, fmt, limit)?);
         }
         Commands::Dead {
             scope,

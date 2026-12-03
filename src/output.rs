@@ -18,7 +18,7 @@ pub fn format_location(file: &str, span: Span) -> String {
     }
 }
 
-pub fn render_blast(report: &BlastRadiusReport, fmt: Format) -> Result<String> {
+pub fn render_blast(report: &BlastRadiusReport, fmt: Format, limit: usize) -> Result<String> {
     match fmt {
         Format::Json => Ok(serde_json::to_string_pretty(report)?),
         Format::Md => {
@@ -45,7 +45,12 @@ pub fn render_blast(report: &BlastRadiusReport, fmt: Format) -> Result<String> {
             }
             out.push_str("| Hop | Dir | Lang | Symbol | Location | Edge | Confidence | Bridge |\n");
             out.push_str("| --- | --- | --- | --- | --- | --- | --- | --- |\n");
-            for item in &report.impacts {
+            let iter: Box<dyn Iterator<Item = _>> = if limit > 0 {
+                Box::new(report.impacts.iter().take(limit))
+            } else {
+                Box::new(report.impacts.iter())
+            };
+            for item in iter {
                 let bridge = item.via_bridge.as_deref().unwrap_or("-");
                 out.push_str(&format!(
                     "| {} | {} | {} | `{}` | `{}` | {:?} | {:?} | {} |\n",
@@ -57,6 +62,12 @@ pub fn render_blast(report: &BlastRadiusReport, fmt: Format) -> Result<String> {
                     item.edge_kind,
                     item.confidence,
                     bridge
+                ));
+            }
+            if limit > 0 && report.impacts.len() > limit {
+                out.push_str(&format!(
+                    "\n_Showing {} of {} impacted symbols. Use `--limit 0` or `--format json` for all._\n",
+                    limit, report.impacts.len()
                 ));
             }
             Ok(out)
@@ -247,10 +258,15 @@ mod tests {
             ],
         };
 
-        let md = render_blast(&report, Format::Md).unwrap();
+        let md = render_blast(&report, Format::Md, 100).unwrap();
         assert!(md.contains("## Blast Radius: `CONST_VAL` (rust — `src/lib.rs:3`)"));
         assert!(md.contains("| 1 | caller | rust | `multi_fn` | `src/app.rs:10-24` |"));
         assert!(md.contains("| 1 | caller | rust | `ONE_LINE` | `src/app.rs:5` |"));
+
+        let md_limited = render_blast(&report, Format::Md, 1).unwrap();
+        assert!(md_limited.contains("multi_fn"));
+        assert!(!md_limited.contains("ONE_LINE"));
+        assert!(md_limited.contains("Showing 1 of 2 impacted symbols"));
     }
 
     #[test]

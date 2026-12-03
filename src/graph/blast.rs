@@ -1,7 +1,9 @@
+use crate::cache::GraphSnapshot;
 use crate::graph::CodeGraph;
 use crate::lang::markdown::github_slug;
 use crate::model::{Confidence, EdgeKind, Language, Span, Symbol, SymbolKind};
 use anyhow::{Result, bail};
+use rustc_hash::FxHashSet;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
@@ -124,7 +126,10 @@ pub fn analyze_blast_radius(
     }
 
     if matches.is_empty() {
-        bail!("symbol '{}' not found in '{}'", effective_query, norm_file);
+        bail!(
+            "{}",
+            format_symbol_not_found(effective_query, &norm_file, &candidate_file_syms)
+        );
     }
     matches.sort_by_key(|s| s.span.start_line);
     let target = matches[0].clone();
@@ -322,6 +327,381 @@ pub fn analyze_blast_radius(
                         is_test: src_sym.is_test,
                     });
                     queue.push_back((src_sym.id.clone(), 1, "caller"));
+                }
+            }
+        }
+    }
+
+    impacts.sort_by(|a, b| {
+        a.hop
+            .cmp(&b.hop)
+            .then_with(|| a.direction.cmp(&b.direction))
+            .then_with(|| a.file.cmp(&b.file))
+            .then_with(|| a.span.start_line.cmp(&b.span.start_line))
+    });
+
+    let mut by_language = BTreeMap::new();
+    for item in &impacts {
+        *by_language
+            .entry(item.lang.as_str().to_string())
+            .or_insert(0) += 1;
+    }
+
+    Ok(BlastRadiusReport {
+        target,
+        total_impacted: impacts.len(),
+        by_language,
+        impacts,
+    })
+}
+
+fn format_symbol_not_found(
+    effective_query: &str,
+    norm_file: &str,
+    candidate_file_syms: &[&Symbol],
+) -> String {
+    if candidate_file_syms.is_empty() {
+        return format!("symbol '{}' not found in '{}'", effective_query, norm_file);
+    }
+    let mut ordered: Vec<&Symbol> = candidate_file_syms.to_vec();
+    ordered.sort_by_key(|s| (s.span.start_line, s.qualified_name.as_str()));
+    let mut unique_names: Vec<&str> = Vec::new();
+    for sym in ordered {
+        let label = if sym.qualified_name.is_empty() {
+            sym.name.as_str()
+        } else {
+            sym.qualified_name.as_str()
+        };
+        if !unique_names.contains(&label) {
+            unique_names.push(label);
+        }
+    }
+    const MAX_HINTS: usize = 10;
+    if unique_names.len() <= MAX_HINTS {
+        format!(
+            "symbol '{}' not found in '{}' (defined symbols: {})",
+            effective_query,
+            norm_file,
+            unique_names.join(", ")
+        )
+    } else {
+        let remaining = unique_names.len() - MAX_HINTS;
+        format!(
+            "symbol '{}' not found in '{}' (defined symbols: {}, +{} more)",
+            effective_query,
+            norm_file,
+            unique_names[..MAX_HINTS].join(", "),
+            remaining
+        )
+    }
+}
+
+/// Fast-path blast-radius analysis operating directly on a cached `GraphSnapshot` without
+/// hydrating a full `CodeGraph` (zero per-edge String allocations).
+pub fn analyze_blast_snapshot(
+    snap: &GraphSnapshot,
+    file_path: &str,
+    symbol_query: &str,
+    opts: &BlastOptions,
+) -> Result<BlastRadiusReport> {
+    let norm_file = file_path.trim_start_matches("./").replace('\\', "/");
+    let is_md_query = norm_file.to_ascii_lowercase().ends_with(".md")
+        || norm_file.to_ascii_lowercase().ends_with(".markdown");
+    let effective_query = if is_md_query && symbol_query.trim().is_empty() {
+        "<doc>"
+    } else {
+        symbol_query.trim()
+    };
+    let stripped_hash = effective_query.strip_prefix('#').unwrap_or(effective_query);
+    let slug_query = if is_md_query && effective_query != "<doc>" {
+        Some(github_slug(stripped_hash))
+    } else {
+        None
+    };
+
+    let exact_file_syms: Vec<(u32, &Symbol)> = snap
+        .symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.file == norm_file)
+        .map(|(i, s)| (i as u32, s))
+        .collect();
+    let candidate_file_syms: Vec<(u32, &Symbol)> = if !exact_file_syms.is_empty() {
+        exact_file_syms
+    } else {
+        let suffix = format!("/{}", norm_file);
+        let suffix_syms: Vec<(u32, &Symbol)> = snap
+            .symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.file.ends_with(&suffix))
+            .map(|(i, s)| (i as u32, s))
+            .collect();
+        let mut distinct_files: Vec<&str> = suffix_syms
+            .iter()
+            .map(|(_, s)| s.file.as_str())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        distinct_files.sort_unstable();
+        if distinct_files.len() > 1 {
+            bail!(
+                "ambiguous file path '{}'; matches multiple files: {}",
+                norm_file,
+                distinct_files.join(", ")
+            );
+        }
+        suffix_syms
+    };
+
+    let mut matches: Vec<(u32, &Symbol)> = candidate_file_syms
+        .iter()
+        .copied()
+        .filter(|(_, s)| {
+            s.name == effective_query
+                || s.qualified_name == effective_query
+                || (is_md_query && s.name == stripped_hash)
+                || slug_query
+                    .as_deref()
+                    .is_some_and(|sq| !sq.is_empty() && s.name == sq)
+        })
+        .collect();
+
+    if matches.is_empty() && !is_md_query {
+        matches = candidate_file_syms
+            .iter()
+            .copied()
+            .filter(|(_, s)| {
+                s.qualified_name.ends_with(effective_query) || s.name.contains(stripped_hash)
+            })
+            .collect();
+    }
+
+    if matches.is_empty() {
+        let sym_refs: Vec<&Symbol> = candidate_file_syms.iter().map(|(_, s)| *s).collect();
+        bail!(
+            "{}",
+            format_symbol_not_found(effective_query, &norm_file, &sym_refs)
+        );
+    }
+    matches.sort_by_key(|(_, s)| s.span.start_line);
+    let (target_idx, target_ref) = matches[0];
+    let target = target_ref.clone();
+
+    let n_syms = snap.symbols.len();
+    let need_callers = matches!(opts.direction, Direction::Callers | Direction::Both);
+    let need_callees = matches!(opts.direction, Direction::Callees | Direction::Both);
+    let mut incoming: Vec<Vec<usize>> = if need_callers {
+        vec![Vec::new(); n_syms]
+    } else {
+        Vec::new()
+    };
+    let mut outgoing: Vec<Vec<usize>> = if need_callees {
+        vec![Vec::new(); n_syms]
+    } else {
+        Vec::new()
+    };
+    for (eidx, ce) in snap.edges.iter().enumerate() {
+        if need_callers && (ce.to as usize) < n_syms {
+            incoming[ce.to as usize].push(eidx);
+        }
+        if need_callees && (ce.from as usize) < n_syms {
+            outgoing[ce.from as usize].push(eidx);
+        }
+    }
+
+    const DIR_CALLER: u8 = 0;
+    const DIR_CALLEE: u8 = 1;
+    let mut visited: FxHashSet<(u32, u8)> = FxHashSet::default();
+    let mut visited_file_refs: FxHashSet<u32> = FxHashSet::default();
+
+    let mut seed_indices: Vec<u32> = vec![target_idx];
+    if target.lang == Language::Markdown {
+        match target.kind {
+            SymbolKind::Document => {
+                for (i, s) in snap.symbols.iter().enumerate() {
+                    if s.file == target.file && s.kind == SymbolKind::Section {
+                        seed_indices.push(i as u32);
+                    }
+                }
+            }
+            SymbolKind::Section => {
+                for (i, s) in snap.symbols.iter().enumerate() {
+                    if s.file == target.file
+                        && s.kind == SymbolKind::Section
+                        && (i as u32) != target_idx
+                        && s.span.start_line >= target.span.start_line
+                        && s.span.end_line <= target.span.end_line
+                    {
+                        seed_indices.push(i as u32);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for &sid in &seed_indices {
+        visited.insert((sid, DIR_CALLER));
+        visited.insert((sid, DIR_CALLEE));
+    }
+
+    let mut queue: VecDeque<(u32, usize, u8)> = VecDeque::new();
+    if need_callers {
+        for &sid in &seed_indices {
+            queue.push_back((sid, 0, DIR_CALLER));
+        }
+    }
+    if need_callees {
+        for &sid in &seed_indices {
+            queue.push_back((sid, 0, DIR_CALLEE));
+        }
+    }
+
+    let mut impacts = Vec::new();
+
+    while let Some((curr_idx, dist, dir)) = queue.pop_front() {
+        if opts.depth > 0 && dist >= opts.depth {
+            continue;
+        }
+        let curr_sym = &snap.symbols[curr_idx as usize];
+        let mut expanded_ids: Vec<u32> = vec![curr_idx];
+        if curr_sym.lang == Language::Markdown {
+            if dir == DIR_CALLER && dist > 0 && curr_sym.kind == SymbolKind::Section {
+                for (i, s) in snap.symbols.iter().enumerate() {
+                    if s.file == curr_sym.file
+                        && s.kind == SymbolKind::Document
+                        && (i as u32) != curr_idx
+                    {
+                        expanded_ids.push(i as u32);
+                    }
+                }
+            } else if dir == DIR_CALLEE && curr_sym.kind == SymbolKind::Document {
+                for (i, s) in snap.symbols.iter().enumerate() {
+                    if s.file == curr_sym.file
+                        && s.kind == SymbolKind::Section
+                        && (i as u32) != curr_idx
+                    {
+                        expanded_ids.push(i as u32);
+                    }
+                }
+            }
+        }
+
+        if dir == DIR_CALLEE && opts.cross_lang && curr_sym.lang == Language::Markdown {
+            for fdr in &snap.file_doc_refs {
+                if !expanded_ids.contains(&fdr.from) {
+                    continue;
+                }
+                if visited_file_refs.insert(fdr.target_file_idx) {
+                    let Some(target_file) = snap.files.get(fdr.target_file_idx as usize) else {
+                        continue;
+                    };
+                    impacts.push(ImpactItem {
+                        hop: dist + 1,
+                        direction: "callee".to_string(),
+                        symbol: target_file.clone(),
+                        file: target_file.clone(),
+                        lang: fdr.target_lang,
+                        span: Span {
+                            start_line: 1,
+                            end_line: 1,
+                        },
+                        edge_kind: EdgeKind::DocRef,
+                        confidence: fdr.confidence,
+                        cross_lang: true,
+                        via_bridge: Some(format!("FileRef:{}", target_file)),
+                        is_test: false,
+                    });
+                }
+            }
+        }
+
+        let dir_str = if dir == DIR_CALLER { "caller" } else { "callee" };
+        for &eid in &expanded_ids {
+            let edge_indices = if dir == DIR_CALLER {
+                &incoming[eid as usize]
+            } else {
+                &outgoing[eid as usize]
+            };
+            for &eidx in edge_indices {
+                let edge = &snap.edges[eidx];
+                if !opts.cross_lang && edge.cross_lang {
+                    continue;
+                }
+                if !opts.include_env && edge.kind == EdgeKind::EnvRef {
+                    continue;
+                }
+                let next_idx = if dir == DIR_CALLER {
+                    edge.from
+                } else {
+                    edge.to
+                };
+                let Some(next_sym) = snap.symbols.get(next_idx as usize) else {
+                    continue;
+                };
+                if !opts.include_docs && next_sym.lang == Language::Markdown {
+                    continue;
+                }
+                if !opts.include_tests && next_sym.is_test {
+                    continue;
+                }
+                if visited.insert((next_idx, dir)) {
+                    let via_bridge = edge
+                        .via_bridge
+                        .and_then(|bi| snap.bridges.get(bi as usize).cloned());
+                    impacts.push(ImpactItem {
+                        hop: dist + 1,
+                        direction: dir_str.to_string(),
+                        symbol: next_sym.qualified_name.clone(),
+                        file: next_sym.file.clone(),
+                        lang: next_sym.lang,
+                        span: next_sym.span,
+                        edge_kind: edge.kind,
+                        confidence: edge.confidence,
+                        cross_lang: edge.cross_lang || next_sym.lang != target.lang,
+                        via_bridge,
+                        is_test: next_sym.is_test,
+                    });
+                    queue.push_back((next_idx, dist + 1, dir));
+                }
+            }
+        }
+
+        if dist == 0
+            && dir == DIR_CALLER
+            && target.lang != Language::Markdown
+            && opts.include_docs
+            && opts.cross_lang
+        {
+            for fdr in &snap.file_doc_refs {
+                let Some(target_file) = snap.files.get(fdr.target_file_idx as usize) else {
+                    continue;
+                };
+                if target_file != &target.file {
+                    continue;
+                }
+                let Some(src_sym) = snap.symbols.get(fdr.from as usize) else {
+                    continue;
+                };
+                if !opts.include_tests && src_sym.is_test {
+                    continue;
+                }
+                if visited.insert((fdr.from, DIR_CALLER)) {
+                    impacts.push(ImpactItem {
+                        hop: 1,
+                        direction: "caller".to_string(),
+                        symbol: src_sym.qualified_name.clone(),
+                        file: src_sym.file.clone(),
+                        lang: src_sym.lang,
+                        span: src_sym.span,
+                        edge_kind: EdgeKind::DocRef,
+                        confidence: fdr.confidence,
+                        cross_lang: true,
+                        via_bridge: Some(format!("FileRef:{}", target.file)),
+                        is_test: src_sym.is_test,
+                    });
+                    queue.push_back((fdr.from, 1, DIR_CALLER));
                 }
             }
         }

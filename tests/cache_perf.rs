@@ -1,6 +1,7 @@
 use kagami::cache::{CacheStore, PARSER_VERSION};
 use kagami::config::KagamiConfig;
 use kagami::graph::CodeGraph;
+use kagami::graph::blast::{BlastOptions, Direction, analyze_blast_radius, analyze_blast_snapshot};
 use kagami::graph::dead::{DeadKinds, DeadOptions, DeadScope, analyze_dead, analyze_dead_snapshot};
 use kagami::model::Confidence;
 use kagami::walker::discover_files;
@@ -597,5 +598,115 @@ fn similar_uses_ir_sig_cache_without_building_code_graph() {
     assert_eq!(
         sig_mtime_1, sig_mtime_2,
         "warm similar run must reuse ir_sig.bin without rewriting it"
+    );
+}
+
+#[test]
+fn blast_snapshot_parity_limit_and_missing_symbol_hints() {
+    let dir = setup_polyglot_repo();
+    let root = dir.path();
+    let cache_base = TempDir::new().unwrap();
+    fs::write(
+        root.join("src/extra.rs"),
+        "use demo_crate::used_helper;\npub fn caller_one() -> i32 { used_helper() }\npub fn caller_two() -> i32 { used_helper() }\n",
+    )
+    .unwrap();
+    let files = discover_all(root);
+
+    let full = CodeGraph::build_for_graph(root, &files, true).unwrap();
+    let snap = CodeGraph::try_load_cached_snapshot(root, &files)
+        .expect("expected warm GraphSnapshot after build_for_graph");
+
+    for direction in [Direction::Both, Direction::Callers, Direction::Callees] {
+        let opts = BlastOptions {
+            depth: 3,
+            direction,
+            cross_lang: true,
+            include_env: false,
+            include_tests: true,
+            include_docs: true,
+        };
+        let r_full = analyze_blast_radius(&full, "src/lib.rs", "used_helper", &opts).unwrap();
+        let r_snap = analyze_blast_snapshot(&snap, "src/lib.rs", "used_helper", &opts).unwrap();
+        assert_eq!(
+            serde_json::to_string(&r_full).unwrap(),
+            serde_json::to_string(&r_snap).unwrap(),
+            "snapshot blast-radius mismatch for {direction:?}"
+        );
+        if direction == Direction::Callers {
+            assert!(r_snap.total_impacted >= 2);
+        }
+    }
+
+    // Missing symbol error must suggest candidate symbols defined in the file.
+    let err = analyze_blast_snapshot(
+        &snap,
+        "src/lib.rs",
+        "nonexistent_sym",
+        &BlastOptions {
+            depth: 2,
+            direction: Direction::Both,
+            cross_lang: true,
+            include_env: false,
+            include_tests: true,
+            include_docs: true,
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("defined symbols:") && err.contains("used_helper") && err.contains("unused_helper"),
+        "expected in-file candidate symbol hints in error, got: {err}"
+    );
+
+    // CLI --limit truncates markdown output with footer, while --limit 0 shows all rows.
+    let out_lim = std::process::Command::new(env!("CARGO_BIN_EXE_kagami"))
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--cache-dir",
+            cache_base.path().to_str().unwrap(),
+            "blast-radius",
+            "src/lib.rs",
+            "used_helper",
+            "--direction",
+            "callers",
+            "--limit",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_lim.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_lim.stderr)
+    );
+    let md_lim = String::from_utf8_lossy(&out_lim.stdout);
+    assert!(
+        md_lim.contains("Showing 1 of"),
+        "expected truncation footer with --limit 1, got:\n{md_lim}"
+    );
+
+    let out_all = std::process::Command::new(env!("CARGO_BIN_EXE_kagami"))
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--cache-dir",
+            cache_base.path().to_str().unwrap(),
+            "blast-radius",
+            "src/lib.rs",
+            "used_helper",
+            "--direction",
+            "callers",
+            "--limit",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_all.status.success());
+    let md_all = String::from_utf8_lossy(&out_all.stdout);
+    assert!(
+        !md_all.contains("Showing 1 of"),
+        "expected --limit 0 to disable truncation"
     );
 }
