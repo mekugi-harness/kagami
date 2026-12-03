@@ -30,9 +30,13 @@ struct Cli {
     #[arg(long = "path", global = true)]
     paths: Vec<String>,
 
-    /// Disable incremental cache (.kagami/)
+    /// Disable incremental cache
     #[arg(long, global = true)]
     no_cache: bool,
+
+    /// Override cache base directory (default: $XDG_CACHE_HOME/kagami or $HOME/.cache/kagami)
+    #[arg(long = "cache-dir", global = true)]
+    cache_dir: Option<PathBuf>,
 
     /// Optional SCIP index file(s) (.scip or .scip.json) for compiler-exact edge precision
     #[arg(long = "scip", global = true)]
@@ -211,6 +215,9 @@ enum Commands {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(ref cache_dir) = cli.cache_dir {
+        kagami::cache::set_cache_base_dir_override(cache_dir.clone());
+    }
     let base_root = cli.root.canonicalize().unwrap_or(cli.root.clone());
     let target_file = match &cli.command {
         Commands::BlastRadius { file_path, .. } => Some(file_path.as_str()),

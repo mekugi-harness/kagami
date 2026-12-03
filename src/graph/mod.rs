@@ -221,10 +221,23 @@ impl CodeGraph {
                         stat_changed: cached.stat != stat,
                     });
                 }
+                if use_cache
+                    && let Some(extract) = store.load_shared_blob(&df.rel_path, df.lang, &hash)
+                {
+                    return Some(ParsedItem {
+                        extract,
+                        stat,
+                        reparsed: false,
+                        stat_changed: true,
+                    });
+                }
                 let src = String::from_utf8_lossy(&bytes);
                 let extract =
                     lang::extract_file_with_config(&df.rel_path, df.lang, &src, hash, md_cfg)
                         .ok()?;
+                if use_cache {
+                    store.save_shared_blob(&extract);
+                }
                 Some(ParsedItem {
                     extract,
                     stat,
