@@ -602,6 +602,11 @@ impl CacheStore {
         if fs::create_dir_all(dir).is_err() {
             return;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
         if let Ok(meta) = fs::symlink_metadata(target)
             && meta.file_type().is_symlink()
         {
@@ -615,7 +620,25 @@ impl CacheStore {
         {
             return;
         }
-        if fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, target).is_err() {
+        let write_ok = {
+            #[cfg(unix)]
+            {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp)
+                    .and_then(|mut f| f.write_all(bytes))
+                    .is_ok()
+            }
+            #[cfg(not(unix))]
+            {
+                fs::write(&tmp, bytes).is_ok()
+            }
+        };
+        if write_ok && fs::rename(&tmp, target).is_err() {
             let _ = fs::remove_file(&tmp);
         }
     }

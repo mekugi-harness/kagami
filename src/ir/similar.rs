@@ -297,7 +297,19 @@ pub fn find_similar_from_sig_cache(
             .as_ref()
             .is_none_or(|ls| ls.contains(&Language::Markdown))
     {
-        results.extend(find_similar_docs(&cache.doc_units, &unlimited));
+        if !opts.include_tests
+            && let Some(tp) = test_paths
+        {
+            let filtered_docs: Vec<DocUnit> = cache
+                .doc_units
+                .iter()
+                .filter(|u| !tp.is_match(&u.file))
+                .cloned()
+                .collect();
+            results.extend(find_similar_docs(&filtered_docs, &unlimited));
+        } else {
+            results.extend(find_similar_docs(&cache.doc_units, &unlimited));
+        }
     }
 
     sort_similar_pairs(&mut results);

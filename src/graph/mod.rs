@@ -316,6 +316,16 @@ impl CodeGraph {
             }
 
             let prev_len = prev_cache.files.len();
+            if md_fp_changed {
+                let active_md: FxHashSet<&str> = active_indices
+                    .iter()
+                    .filter(|&&idx| files[idx].lang == Language::Markdown)
+                    .map(|&idx| files[idx].rel_path.as_str())
+                    .collect();
+                prev_cache.files.retain(|rel, entry| {
+                    entry.extract.lang != Language::Markdown || active_md.contains(rel.as_str())
+                });
+            }
             prev_cache.files.retain(|rel, _| root.join(rel).exists());
             let removed_stale = prev_cache.files.len() != prev_len;
 
@@ -343,6 +353,8 @@ impl CodeGraph {
         }
         let t_save = t0.elapsed();
 
+        let crate_roots = discover_cargo_crates(root, &extracts);
+        crate::graph::rust_index::propagate_rust_cfg_test_modules(&mut extracts, &crate_roots);
         let fingerprint = compute_ir_fingerprint(&manifest_entries, &md_fp);
         let sig = crate::ir::similar::build_ir_sig_cache(&extracts, fingerprint, strict_literals);
         let t_sig = t0.elapsed();
@@ -513,6 +525,16 @@ impl CodeGraph {
             }
 
             let prev_len = prev_cache.files.len();
+            if md_fp_changed {
+                let active_md: FxHashSet<&str> = active_indices
+                    .iter()
+                    .filter(|&&idx| files[idx].lang == Language::Markdown)
+                    .map(|&idx| files[idx].rel_path.as_str())
+                    .collect();
+                prev_cache.files.retain(|rel, entry| {
+                    entry.extract.lang != Language::Markdown || active_md.contains(rel.as_str())
+                });
+            }
             if allow_graph_cache {
                 let current_paths: FxHashSet<&str> = active_indices
                     .iter()
