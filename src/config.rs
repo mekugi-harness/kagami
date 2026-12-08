@@ -777,15 +777,82 @@ fn resolve_single_target(base_root: &Path, raw: &str) -> SingleTarget {
     entries.remove(0)
 }
 
-fn format_multi_root_error(entries: &[(&str, &Path)]) -> anyhow::Error {
-    let mut details = String::new();
-    for (raw, root) in entries {
-        details.push_str(&format!("\n  - '{}' -> {}", raw, root.display()));
+/// Error returned when `--path` filters or target files span multiple distinct git roots.
+#[derive(Debug, Clone)]
+pub struct MultiRootError {
+    /// Deduplicated `(raw_arg, resolved_root)` mappings in discovery order.
+    pub entries: Vec<(String, PathBuf)>,
+    /// Distinct detected git roots in discovery order.
+    pub roots: Vec<PathBuf>,
+    /// For commands targeting a single file (e.g. `blast-radius <file>`), the root owning that file.
+    pub target_file_root: Option<PathBuf>,
+}
+
+pub fn shell_quote_arg(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'/' | b'.' | b'_' | b'-' | b':' | b'+' | b'=' | b'@')
+        })
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
     }
-    anyhow::anyhow!(
-        "target paths span multiple git roots:{}\nRun kagami separately per git root or pass --root explicitly.",
-        details
-    )
+}
+
+impl MultiRootError {
+    pub fn format_with_commands(&self, commands: &[String]) -> String {
+        let mut details = String::new();
+        for (raw, root) in &self.entries {
+            details.push_str(&format!("\n  - '{}' -> {}", raw, root.display()));
+        }
+        let mut cmds = String::new();
+        for cmd in commands {
+            cmds.push_str(&format!("\n  {}", cmd));
+        }
+        format!(
+            "target paths span multiple git roots:{}\nRun separately per git root:{}",
+            details, cmds
+        )
+    }
+}
+
+impl std::fmt::Display for MultiRootError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let commands: Vec<String> = self
+            .roots
+            .iter()
+            .map(|r| format!("kagami --root {} <command>", shell_quote_arg(&r.to_string_lossy())))
+            .collect();
+        write!(f, "{}", self.format_with_commands(&commands))
+    }
+}
+
+impl std::error::Error for MultiRootError {}
+
+fn format_multi_root_error(
+    entries: &[(&str, &Path)],
+    target_file_root: Option<&Path>,
+) -> anyhow::Error {
+    let mut dedup_entries: Vec<(String, PathBuf)> = Vec::new();
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for &(raw, root) in entries {
+        if !dedup_entries
+            .iter()
+            .any(|(r, p)| r == raw && p.as_path() == root)
+        {
+            dedup_entries.push((raw.to_string(), root.to_path_buf()));
+        }
+        if !roots.iter().any(|p| p.as_path() == root) {
+            roots.push(root.to_path_buf());
+        }
+    }
+    anyhow::Error::new(MultiRootError {
+        entries: dedup_entries,
+        roots,
+        target_file_root: target_file_root.map(Path::to_path_buf),
+    })
 }
 
 /// Detect whether `--path` arguments or a command target file (e.g. `blast-radius <file_path>`)
@@ -826,7 +893,10 @@ pub fn resolve_target_root(
             .iter()
             .map(|t| (t.raw.as_str(), t.root.as_path()))
             .collect();
-        return Err(format_multi_root_error(&entries));
+        return Err(format_multi_root_error(
+            &entries,
+            resolved_file.as_ref().map(|rf| rf.root.as_path()),
+        ));
     }
 
     let path_root = distinct_roots.first().copied();
@@ -850,7 +920,10 @@ pub fn resolve_target_root(
                         .map(|t| (t.raw.as_str(), t.root.as_path()))
                         .collect();
                     entries.push((rf.raw.as_str(), nested_check.root.as_path()));
-                    return Err(format_multi_root_error(&entries));
+                    return Err(format_multi_root_error(
+                        &entries,
+                        Some(nested_check.root.as_path()),
+                    ));
                 }
                 (pr.to_path_buf(), Some(rf.rebased))
             }
@@ -860,7 +933,7 @@ pub fn resolve_target_root(
                     .map(|t| (t.raw.as_str(), t.root.as_path()))
                     .collect();
                 entries.push((rf.raw.as_str(), rf.root.as_path()));
-                return Err(format_multi_root_error(&entries));
+                return Err(format_multi_root_error(&entries, Some(rf.root.as_path())));
             }
             None => (rf.root, Some(rf.rebased)),
         },

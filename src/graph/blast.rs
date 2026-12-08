@@ -1,7 +1,7 @@
 use crate::cache::GraphSnapshot;
 use crate::graph::CodeGraph;
 use crate::lang::markdown::github_slug;
-use crate::model::{Confidence, EdgeKind, Language, Span, Symbol, SymbolKind};
+use crate::model::{Confidence, EdgeKind, Language, Span, Symbol, SymbolKind, Visibility};
 use anyhow::{Result, bail};
 use rustc_hash::FxHashSet;
 use serde::Serialize;
@@ -45,6 +45,67 @@ pub struct BlastRadiusReport {
     pub total_impacted: usize,
     pub by_language: BTreeMap<String, usize>,
     pub impacts: Vec<ImpactItem>,
+}
+
+fn is_file_seed_symbol(sym: &Symbol, include_tests: bool) -> bool {
+    if matches!(
+        sym.kind,
+        SymbolKind::WireContract | SymbolKind::ExecTarget | SymbolKind::EnvKey
+    ) {
+        return false;
+    }
+    include_tests || !sym.is_test
+}
+
+fn build_file_target(candidate_file_syms: &[&Symbol]) -> Symbol {
+    let first = candidate_file_syms[0];
+    let start_line = candidate_file_syms
+        .iter()
+        .map(|s| s.span.start_line)
+        .min()
+        .unwrap_or(1);
+    let end_line = candidate_file_syms
+        .iter()
+        .map(|s| s.span.end_line)
+        .max()
+        .unwrap_or(start_line);
+    Symbol {
+        id: format!("{}::<file>", first.file),
+        name: "<file>".to_string(),
+        qualified_name: "<file>".to_string(),
+        kind: SymbolKind::Document,
+        lang: first.lang,
+        file: first.file.clone(),
+        span: Span {
+            start_line,
+            end_line,
+        },
+        visibility: Visibility::Public,
+        is_test: candidate_file_syms.iter().all(|s| s.is_test),
+        is_entrypoint: candidate_file_syms.iter().any(|s| s.is_entrypoint),
+        is_dynamic_candidate: false,
+        package_or_module: first.package_or_module.clone(),
+    }
+}
+
+fn build_empty_file_target(file: String, lang: Language) -> Symbol {
+    Symbol {
+        id: format!("{}::<file>", file),
+        name: "<file>".to_string(),
+        qualified_name: "<file>".to_string(),
+        kind: SymbolKind::Document,
+        lang,
+        file,
+        span: Span {
+            start_line: 1,
+            end_line: 1,
+        },
+        visibility: Visibility::Public,
+        is_test: false,
+        is_entrypoint: false,
+        is_dynamic_candidate: false,
+        package_or_module: String::new(),
+    }
 }
 
 pub fn analyze_blast_radius(
@@ -101,41 +162,92 @@ pub fn analyze_blast_radius(
         suffix_syms
     };
 
-    let mut matches: Vec<&Symbol> = candidate_file_syms
-        .iter()
-        .copied()
-        .filter(|s| {
-            s.name == effective_query
-                || s.qualified_name == effective_query
-                || (is_md_query && s.name == stripped_hash)
-                || slug_query
-                    .as_deref()
-                    .is_some_and(|sq| !sq.is_empty() && s.name == sq)
-        })
-        .collect();
+    let is_code_file_query =
+        !is_md_query && (effective_query.is_empty() || effective_query == "<file>");
 
-    if matches.is_empty() && !is_md_query {
-        // Fallback for code symbols: allow suffix match like Type.Method vs Method
-        matches = candidate_file_syms
+    let (target, mut seed_ids): (Symbol, Vec<String>) = if is_code_file_query {
+        if candidate_file_syms.is_empty() {
+            // Fallback for indexed files with no extracted symbols (e.g. mod.rs) that still
+            // have file-level Markdown DocRefs targeting them.
+            let exact_fdr = graph
+                .file_doc_refs
+                .iter()
+                .find(|f| f.target_file == norm_file);
+            let matched_fdr = if let Some(f) = exact_fdr {
+                Some((f.target_file.clone(), f.target_lang))
+            } else {
+                let suffix = format!("/{}", norm_file);
+                let mut distinct: Vec<(&str, Language)> = graph
+                    .file_doc_refs
+                    .iter()
+                    .filter(|f| f.target_file.ends_with(&suffix))
+                    .map(|f| (f.target_file.as_str(), f.target_lang))
+                    .collect();
+                distinct.sort_by(|a, b| a.0.cmp(b.0));
+                distinct.dedup_by(|a, b| a.0 == b.0);
+                if distinct.len() > 1 {
+                    let names: Vec<&str> = distinct.iter().map(|(f, _)| *f).collect();
+                    bail!(
+                        "ambiguous file path '{}'; matches multiple files: {}",
+                        norm_file,
+                        names.join(", ")
+                    );
+                }
+                distinct.first().map(|(f, l)| ((*f).to_string(), *l))
+            };
+            let Some((fdr_file, fdr_lang)) = matched_fdr else {
+                bail!("no symbols found in '{}'", norm_file);
+            };
+            (build_empty_file_target(fdr_file, fdr_lang), Vec::new())
+        } else {
+            let mut ordered = candidate_file_syms.clone();
+            ordered.sort_by_key(|s| (s.span.start_line, s.id.as_str()));
+            let target = build_file_target(&ordered);
+            let seeds: Vec<String> = ordered
+                .iter()
+                .filter(|s| is_file_seed_symbol(s, opts.include_tests))
+                .map(|s| s.id.clone())
+                .collect();
+            (target, seeds)
+        }
+    } else {
+        let mut matches: Vec<&Symbol> = candidate_file_syms
             .iter()
             .copied()
             .filter(|s| {
-                s.qualified_name.ends_with(effective_query) || s.name.contains(stripped_hash)
+                s.name == effective_query
+                    || s.qualified_name == effective_query
+                    || (is_md_query && s.name == stripped_hash)
+                    || slug_query
+                        .as_deref()
+                        .is_some_and(|sq| !sq.is_empty() && s.name == sq)
             })
             .collect();
-    }
 
-    if matches.is_empty() {
-        bail!(
-            "{}",
-            format_symbol_not_found(effective_query, &norm_file, &candidate_file_syms)
-        );
-    }
-    matches.sort_by_key(|s| s.span.start_line);
-    let target = matches[0].clone();
+        if matches.is_empty() && !is_md_query {
+            // Fallback for code symbols: allow suffix match like Type.Method vs Method
+            matches = candidate_file_syms
+                .iter()
+                .copied()
+                .filter(|s| {
+                    s.qualified_name.ends_with(effective_query) || s.name.contains(stripped_hash)
+                })
+                .collect();
+        }
+
+        if matches.is_empty() {
+            bail!(
+                "{}",
+                format_symbol_not_found(effective_query, &norm_file, &candidate_file_syms)
+            );
+        }
+        matches.sort_by_key(|s| s.span.start_line);
+        let target = matches[0].clone();
+        let seed_ids = vec![target.id.clone()];
+        (target, seed_ids)
+    };
 
     let mut visited: HashSet<(String, &'static str)> = HashSet::new();
-    let mut seed_ids: Vec<String> = vec![target.id.clone()];
     if target.lang == Language::Markdown {
         match target.kind {
             SymbolKind::Document => {
@@ -167,6 +279,13 @@ pub fn analyze_blast_radius(
         visited.insert((sid.clone(), "caller"));
         visited.insert((sid.clone(), "callee"));
     }
+    if is_code_file_query {
+        // Exclude all symbols defined in the queried file itself from appearing as impacts.
+        for s in &candidate_file_syms {
+            visited.insert((s.id.clone(), "caller"));
+            visited.insert((s.id.clone(), "callee"));
+        }
+    }
 
     let mut queue: VecDeque<(String, usize, &'static str)> = VecDeque::new();
     if matches!(opts.direction, Direction::Callers | Direction::Both) {
@@ -181,8 +300,51 @@ pub fn analyze_blast_radius(
     }
 
     let mut impacts = Vec::new();
+    let mut pending_file_doc_refs = matches!(opts.direction, Direction::Callers | Direction::Both)
+        && target.lang != Language::Markdown
+        && opts.include_docs
+        && opts.cross_lang;
 
-    while let Some((curr_id, dist, dir)) = queue.pop_front() {
+    loop {
+        let next_is_deeper = queue.front().is_none_or(|(_, dist, _)| *dist > 0);
+        if pending_file_doc_refs && next_is_deeper {
+            // File Anchor Rule (ADR-0004 §2): after expanding all direct hop-1 edges on the code
+            // target(s), surface file-level DocRefs targeting its file at hop 1 with
+            // via_bridge = Some("FileRef:<path>") without shadowing direct symbol DocRefs or
+            // fanning out to sibling symbols. Also runs when seed_ids is empty (e.g. test-only
+            // file with --no-tests, or symbol-less file referenced by docs).
+            pending_file_doc_refs = false;
+            for fdr in &graph.file_doc_refs {
+                if fdr.target_file != target.file {
+                    continue;
+                }
+                let Some(src_sym) = graph.symbols.get(&fdr.from_symbol_id) else {
+                    continue;
+                };
+                if !opts.include_tests && src_sym.is_test {
+                    continue;
+                }
+                if visited.insert((src_sym.id.clone(), "caller")) {
+                    impacts.push(ImpactItem {
+                        hop: 1,
+                        direction: "caller".to_string(),
+                        symbol: src_sym.qualified_name.clone(),
+                        file: src_sym.file.clone(),
+                        lang: src_sym.lang,
+                        span: src_sym.span,
+                        edge_kind: EdgeKind::DocRef,
+                        confidence: fdr.confidence,
+                        cross_lang: true,
+                        via_bridge: Some(format!("FileRef:{}", target.file)),
+                        is_test: src_sym.is_test,
+                    });
+                    queue.push_back((src_sym.id.clone(), 1, "caller"));
+                }
+            }
+        }
+        let Some((curr_id, dist, dir)) = queue.pop_front() else {
+            break;
+        };
         if opts.depth > 0 && dist >= opts.depth {
             continue;
         }
@@ -292,44 +454,6 @@ pub fn analyze_blast_radius(
             }
         }
 
-        // File Anchor Rule (ADR-0004 §2): after expanding direct hop-1 incoming edges on a code
-        // target, surface file-level DocRefs targeting its file at hop 1 with
-        // via_bridge = Some("FileRef:<path>") without shadowing direct symbol DocRefs or fanning
-        // out to sibling symbols.
-        if dist == 0
-            && dir == "caller"
-            && target.lang != Language::Markdown
-            && opts.include_docs
-            && opts.cross_lang
-        {
-            for fdr in &graph.file_doc_refs {
-                if fdr.target_file != target.file {
-                    continue;
-                }
-                let Some(src_sym) = graph.symbols.get(&fdr.from_symbol_id) else {
-                    continue;
-                };
-                if !opts.include_tests && src_sym.is_test {
-                    continue;
-                }
-                if visited.insert((src_sym.id.clone(), "caller")) {
-                    impacts.push(ImpactItem {
-                        hop: 1,
-                        direction: "caller".to_string(),
-                        symbol: src_sym.qualified_name.clone(),
-                        file: src_sym.file.clone(),
-                        lang: src_sym.lang,
-                        span: src_sym.span,
-                        edge_kind: EdgeKind::DocRef,
-                        confidence: fdr.confidence,
-                        cross_lang: true,
-                        via_bridge: Some(format!("FileRef:{}", target.file)),
-                        is_test: src_sym.is_test,
-                    });
-                    queue.push_back((src_sym.id.clone(), 1, "caller"));
-                }
-            }
-        }
     }
 
     impacts.sort_by(|a, b| {
@@ -454,39 +578,94 @@ pub fn analyze_blast_snapshot(
         suffix_syms
     };
 
-    let mut matches: Vec<(u32, &Symbol)> = candidate_file_syms
-        .iter()
-        .copied()
-        .filter(|(_, s)| {
-            s.name == effective_query
-                || s.qualified_name == effective_query
-                || (is_md_query && s.name == stripped_hash)
-                || slug_query
-                    .as_deref()
-                    .is_some_and(|sq| !sq.is_empty() && s.name == sq)
-        })
-        .collect();
+    let is_code_file_query =
+        !is_md_query && (effective_query.is_empty() || effective_query == "<file>");
 
-    if matches.is_empty() && !is_md_query {
-        matches = candidate_file_syms
-            .iter()
-            .copied()
-            .filter(|(_, s)| {
-                s.qualified_name.ends_with(effective_query) || s.name.contains(stripped_hash)
-            })
-            .collect();
-    }
+    let (target, target_idx_opt, mut seed_indices): (Symbol, Option<u32>, Vec<u32>) =
+        if is_code_file_query {
+            if candidate_file_syms.is_empty() {
+                let exact_fdr = snap.file_doc_refs.iter().find(|f| {
+                    snap.files
+                        .get(f.target_file_idx as usize)
+                        .is_some_and(|tf| tf == &norm_file)
+                });
+                let matched_fdr = if let Some(f) = exact_fdr {
+                    snap.files
+                        .get(f.target_file_idx as usize)
+                        .map(|tf| (tf.clone(), f.target_lang))
+                } else {
+                    let suffix = format!("/{}", norm_file);
+                    let mut distinct: Vec<(&str, Language)> = snap
+                        .file_doc_refs
+                        .iter()
+                        .filter_map(|f| {
+                            let tf = snap.files.get(f.target_file_idx as usize)?;
+                            tf.ends_with(&suffix).then_some((tf.as_str(), f.target_lang))
+                        })
+                        .collect();
+                    distinct.sort_by(|a, b| a.0.cmp(b.0));
+                    distinct.dedup_by(|a, b| a.0 == b.0);
+                    if distinct.len() > 1 {
+                        let names: Vec<&str> = distinct.iter().map(|(f, _)| *f).collect();
+                        bail!(
+                            "ambiguous file path '{}'; matches multiple files: {}",
+                            norm_file,
+                            names.join(", ")
+                        );
+                    }
+                    distinct.first().map(|(f, l)| ((*f).to_string(), *l))
+                };
+                let Some((fdr_file, fdr_lang)) = matched_fdr else {
+                    bail!("no symbols found in '{}'", norm_file);
+                };
+                (build_empty_file_target(fdr_file, fdr_lang), None, Vec::new())
+            } else {
+                let mut ordered = candidate_file_syms.clone();
+                ordered.sort_by_key(|(_, s)| (s.span.start_line, s.id.as_str()));
+                let sym_refs: Vec<&Symbol> = ordered.iter().map(|(_, s)| *s).collect();
+                let target = build_file_target(&sym_refs);
+                let seeds: Vec<u32> = ordered
+                    .iter()
+                    .filter(|(_, s)| is_file_seed_symbol(s, opts.include_tests))
+                    .map(|(idx, _)| *idx)
+                    .collect();
+                (target, None, seeds)
+            }
+        } else {
+            let mut matches: Vec<(u32, &Symbol)> = candidate_file_syms
+                .iter()
+                .copied()
+                .filter(|(_, s)| {
+                    s.name == effective_query
+                        || s.qualified_name == effective_query
+                        || (is_md_query && s.name == stripped_hash)
+                        || slug_query
+                            .as_deref()
+                            .is_some_and(|sq| !sq.is_empty() && s.name == sq)
+                })
+                .collect();
 
-    if matches.is_empty() {
-        let sym_refs: Vec<&Symbol> = candidate_file_syms.iter().map(|(_, s)| *s).collect();
-        bail!(
-            "{}",
-            format_symbol_not_found(effective_query, &norm_file, &sym_refs)
-        );
-    }
-    matches.sort_by_key(|(_, s)| s.span.start_line);
-    let (target_idx, target_ref) = matches[0];
-    let target = target_ref.clone();
+            if matches.is_empty() && !is_md_query {
+                matches = candidate_file_syms
+                    .iter()
+                    .copied()
+                    .filter(|(_, s)| {
+                        s.qualified_name.ends_with(effective_query) || s.name.contains(stripped_hash)
+                    })
+                    .collect();
+            }
+
+            if matches.is_empty() {
+                let sym_refs: Vec<&Symbol> = candidate_file_syms.iter().map(|(_, s)| *s).collect();
+                bail!(
+                    "{}",
+                    format_symbol_not_found(effective_query, &norm_file, &sym_refs)
+                );
+            }
+            matches.sort_by_key(|(_, s)| s.span.start_line);
+            let (target_idx, target_ref) = matches[0];
+            (target_ref.clone(), Some(target_idx), vec![target_idx])
+        };
 
     let n_syms = snap.symbols.len();
     let need_callers = matches!(opts.direction, Direction::Callers | Direction::Both);
@@ -515,7 +694,6 @@ pub fn analyze_blast_snapshot(
     let mut visited: FxHashSet<(u32, u8)> = FxHashSet::default();
     let mut visited_file_refs: FxHashSet<u32> = FxHashSet::default();
 
-    let mut seed_indices: Vec<u32> = vec![target_idx];
     if target.lang == Language::Markdown {
         match target.kind {
             SymbolKind::Document => {
@@ -529,7 +707,7 @@ pub fn analyze_blast_snapshot(
                 for (i, s) in snap.symbols.iter().enumerate() {
                     if s.file == target.file
                         && s.kind == SymbolKind::Section
-                        && (i as u32) != target_idx
+                        && Some(i as u32) != target_idx_opt
                         && s.span.start_line >= target.span.start_line
                         && s.span.end_line <= target.span.end_line
                     {
@@ -545,6 +723,12 @@ pub fn analyze_blast_snapshot(
         visited.insert((sid, DIR_CALLER));
         visited.insert((sid, DIR_CALLEE));
     }
+    if is_code_file_query {
+        for &(idx, _) in &candidate_file_syms {
+            visited.insert((idx, DIR_CALLER));
+            visited.insert((idx, DIR_CALLEE));
+        }
+    }
 
     let mut queue: VecDeque<(u32, usize, u8)> = VecDeque::new();
     if need_callers {
@@ -559,8 +743,49 @@ pub fn analyze_blast_snapshot(
     }
 
     let mut impacts = Vec::new();
+    let mut pending_file_doc_refs = need_callers
+        && target.lang != Language::Markdown
+        && opts.include_docs
+        && opts.cross_lang;
 
-    while let Some((curr_idx, dist, dir)) = queue.pop_front() {
+    loop {
+        let next_is_deeper = queue.front().is_none_or(|(_, dist, _)| *dist > 0);
+        if pending_file_doc_refs && next_is_deeper {
+            pending_file_doc_refs = false;
+            for fdr in &snap.file_doc_refs {
+                let Some(target_file) = snap.files.get(fdr.target_file_idx as usize) else {
+                    continue;
+                };
+                if target_file != &target.file {
+                    continue;
+                }
+                let Some(src_sym) = snap.symbols.get(fdr.from as usize) else {
+                    continue;
+                };
+                if !opts.include_tests && src_sym.is_test {
+                    continue;
+                }
+                if visited.insert((fdr.from, DIR_CALLER)) {
+                    impacts.push(ImpactItem {
+                        hop: 1,
+                        direction: "caller".to_string(),
+                        symbol: src_sym.qualified_name.clone(),
+                        file: src_sym.file.clone(),
+                        lang: src_sym.lang,
+                        span: src_sym.span,
+                        edge_kind: EdgeKind::DocRef,
+                        confidence: fdr.confidence,
+                        cross_lang: true,
+                        via_bridge: Some(format!("FileRef:{}", target.file)),
+                        is_test: src_sym.is_test,
+                    });
+                    queue.push_back((fdr.from, 1, DIR_CALLER));
+                }
+            }
+        }
+        let Some((curr_idx, dist, dir)) = queue.pop_front() else {
+            break;
+        };
         if opts.depth > 0 && dist >= opts.depth {
             continue;
         }
@@ -668,43 +893,6 @@ pub fn analyze_blast_snapshot(
             }
         }
 
-        if dist == 0
-            && dir == DIR_CALLER
-            && target.lang != Language::Markdown
-            && opts.include_docs
-            && opts.cross_lang
-        {
-            for fdr in &snap.file_doc_refs {
-                let Some(target_file) = snap.files.get(fdr.target_file_idx as usize) else {
-                    continue;
-                };
-                if target_file != &target.file {
-                    continue;
-                }
-                let Some(src_sym) = snap.symbols.get(fdr.from as usize) else {
-                    continue;
-                };
-                if !opts.include_tests && src_sym.is_test {
-                    continue;
-                }
-                if visited.insert((fdr.from, DIR_CALLER)) {
-                    impacts.push(ImpactItem {
-                        hop: 1,
-                        direction: "caller".to_string(),
-                        symbol: src_sym.qualified_name.clone(),
-                        file: src_sym.file.clone(),
-                        lang: src_sym.lang,
-                        span: src_sym.span,
-                        edge_kind: EdgeKind::DocRef,
-                        confidence: fdr.confidence,
-                        cross_lang: true,
-                        via_bridge: Some(format!("FileRef:{}", target.file)),
-                        is_test: src_sym.is_test,
-                    });
-                    queue.push_back((fdr.from, 1, DIR_CALLER));
-                }
-            }
-        }
     }
 
     impacts.sort_by(|a, b| {
