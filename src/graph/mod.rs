@@ -2418,6 +2418,11 @@ fn resolve_ts_module_file(qual: &str, known_files: &HashSet<&str>) -> Option<Str
         "/index.ts",
         "/index.tsx",
         "/index.js",
+        "/index.jsx",
+        "/index.mts",
+        "/index.cts",
+        "/index.mjs",
+        "/index.cjs",
     ] {
         candidates.push(format!("{}{}", qual, suffix));
     }

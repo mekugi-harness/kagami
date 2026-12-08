@@ -4,8 +4,8 @@ Polyglot static analysis CLI and Rust library for **cross-language blast
 radius**, **dead-code reachability**, and **canonical-IR structural
 similarity**.
 
-Supports Go, Rust, JavaScript/TypeScript, Svelte, `justfile`, Bash/POSIX shell
-scripts, and Markdown (`.md`/`.markdown`).
+Supports Go, Rust, JavaScript/TypeScript (including JSX/TSX), Svelte,
+`justfile`, Bash/POSIX shell scripts, and Markdown (`.md`/`.markdown`).
 
 ## Installation
 
