@@ -1,6 +1,9 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
-use kagami::config::{KagamiConfig, load_allowlist, resolve_path_filters, resolve_target_root};
+use kagami::config::{
+    KagamiConfig, MultiRootError, load_allowlist, resolve_path_filters, resolve_target_root,
+    shell_quote_arg,
+};
 use kagami::graph::blast::{
     analyze_blast_radius, analyze_blast_snapshot, BlastOptions, Direction,
 };
@@ -14,7 +17,8 @@ use kagami::model::{Confidence, Language};
 use kagami::output::{render_blast, render_dead, render_similar, Format};
 use kagami::walker::{discover_files, discover_files_with_filter, discover_files_with_focus};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -27,9 +31,10 @@ struct Cli {
     #[arg(long, global = true, default_value = ".")]
     root: PathBuf,
 
-    /// Restrict scope to matching relative path globs (repeatable; targets inside a nested git
-    /// worktree or submodule re-root analysis to that checkout, and multi-root targets error)
-    #[arg(long = "path", global = true)]
+    /// Restrict scope to matching relative path globs (repeatable and accepts multiple values;
+    /// targets inside a nested git worktree or submodule re-root analysis to that checkout, and
+    /// multi-root targets error with per-root --root commands)
+    #[arg(long = "path", global = true, num_args = 1.., action = clap::ArgAction::Append)]
     paths: Vec<String>,
 
     /// Disable incremental cache
@@ -141,7 +146,7 @@ enum Commands {
     BlastRadius {
         /// File path relative to repo root
         file_path: String,
-        /// Symbol name (or Type.Method / Type::method; optional for Markdown files, defaults to <doc>)
+        /// Symbol name (or Type.Method / Type::method; optional — defaults to <doc> for Markdown or file-level <file> for code)
         symbol: Option<String>,
         /// Max traversal depth (0 = unbounded)
         #[arg(long, default_value_t = 3)]
@@ -218,8 +223,206 @@ enum Commands {
     },
 }
 
+fn is_known_subcommand(arg: &std::ffi::OsStr) -> bool {
+    matches!(
+        arg.to_str(),
+        Some("blast-radius" | "dead" | "similar" | "help")
+    )
+}
+
+/// Rewrite pre-subcommand `--path v1 v2 <subcommand>` tokens as `--path=v1 --path=v2 <subcommand>`
+/// so clap's multi-value `num_args = 1..` does not greedily consume the subcommand name.
+fn has_subcommand_after(args: &[OsString], start: usize) -> bool {
+    let mut i = start;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--" {
+            return false;
+        }
+        if matches!(
+            a.to_str(),
+            Some("--root" | "--cache-dir" | "--scip" | "--format")
+        ) {
+            i += 2;
+            continue;
+        }
+        if is_known_subcommand(a) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn normalize_cli_args(args: Vec<OsString>) -> Vec<OsString> {
+    let mut out = Vec::with_capacity(args.len());
+    if args.is_empty() {
+        return out;
+    }
+    out.push(args[0].clone());
+    let mut i = 1;
+    let mut seen_subcommand = false;
+    while i < args.len() {
+        let arg = &args[i];
+        if seen_subcommand || arg == "--" {
+            out.extend_from_slice(&args[i..]);
+            break;
+        }
+        if arg == "--path" {
+            i += 1;
+            let mut vals = Vec::new();
+            while i < args.len() {
+                let next = &args[i];
+                let is_flag = next.to_str().is_some_and(|s| s.starts_with('-'));
+                if is_flag {
+                    break;
+                }
+                if is_known_subcommand(next) {
+                    // If --path has not yet consumed a required value and another subcommand
+                    // appears later (e.g. `kagami --path dead similar`), treat this token as a
+                    // path value rather than the subcommand.
+                    if vals.is_empty() && has_subcommand_after(&args, i + 1) {
+                        vals.push(next.clone());
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                vals.push(next.clone());
+                i += 1;
+            }
+            if vals.is_empty() {
+                out.push(OsString::from("--path"));
+            } else {
+                for v in vals {
+                    let mut kv = OsString::from("--path=");
+                    kv.push(v);
+                    out.push(kv);
+                }
+            }
+            continue;
+        }
+        if matches!(
+            arg.to_str(),
+            Some("--root" | "--cache-dir" | "--scip" | "--format")
+        ) {
+            out.push(arg.clone());
+            if i + 1 < args.len() {
+                out.push(args[i + 1].clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if is_known_subcommand(arg) {
+            seen_subcommand = true;
+        }
+        out.push(arg.clone());
+        i += 1;
+    }
+    out
+}
+
+fn build_multi_root_commands(
+    normalized_args: &[OsString],
+    base_root: &Path,
+    mre: &MultiRootError,
+) -> Vec<String> {
+    // Strip --root and --path (with their values) from normalized_args[1..] so each suggested
+    // command is directly runnable against its detected git root.
+    let mut tail: Vec<String> = Vec::new();
+    let mut i = 1;
+    while i < normalized_args.len() {
+        let s = normalized_args[i].to_string_lossy();
+        if s == "--root" {
+            i += 2;
+            continue;
+        }
+        if s.starts_with("--root=") || s.starts_with("--path=") {
+            i += 1;
+            continue;
+        }
+        if s == "--path" {
+            i += 1;
+            while i < normalized_args.len() {
+                let next = normalized_args[i].to_string_lossy();
+                if next.starts_with('-') {
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        tail.push(s.into_owned());
+        i += 1;
+    }
+
+    let blast_idx = tail.iter().position(|a| a == "blast-radius");
+
+    // For blast-radius (single target file), only suggest the checkout that owns the target file
+    // so retries never target an unrelated checkout.
+    let suggested_roots: Vec<&PathBuf> = if blast_idx.is_some()
+        && let Some(ref file_root) = mre.target_file_root
+    {
+        vec![file_root]
+    } else {
+        mre.roots.iter().collect()
+    };
+
+    suggested_roots
+        .iter()
+        .map(|target_root| {
+            let mut root_tail = tail.clone();
+            if let Some(bi) = blast_idx
+                && let Ok(rel_prefix) = target_root.strip_prefix(base_root)
+            {
+                let prefix_str = rel_prefix.to_string_lossy().replace('\\', "/");
+                if !prefix_str.is_empty() {
+                    let prefix_slash = format!("{prefix_str}/");
+                    // Find first non-flag positional argument after `blast-radius` (the file path)
+                    let mut j = bi + 1;
+                    while j < root_tail.len() {
+                        let tok = &root_tail[j];
+                        if tok == "--" {
+                            j += 1;
+                            break;
+                        }
+                        if tok.starts_with('-') {
+                            if matches!(
+                                tok.as_str(),
+                                "--depth" | "--direction" | "--limit" | "--format" | "--cache-dir" | "--scip"
+                            ) {
+                                j += 2;
+                            } else {
+                                j += 1;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                    if j < root_tail.len() {
+                        let norm_fp = root_tail[j].trim_start_matches("./").replace('\\', "/");
+                        if let Some(rebased) = norm_fp.strip_prefix(&prefix_slash) {
+                            root_tail[j] = rebased.to_string();
+                        }
+                    }
+                }
+            }
+            let mut parts = vec![
+                "kagami".to_string(),
+                "--root".to_string(),
+                shell_quote_arg(&target_root.to_string_lossy()),
+            ];
+            parts.extend(root_tail.iter().map(|a| shell_quote_arg(a)));
+            parts.join(" ")
+        })
+        .collect()
+}
+
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let normalized_args = normalize_cli_args(std::env::args_os().collect());
+    let cli = Cli::parse_from(&normalized_args);
     if let Some(ref cache_dir) = cli.cache_dir {
         kagami::cache::set_cache_base_dir_override(cache_dir.clone());
     }
@@ -228,7 +431,17 @@ fn main() -> Result<()> {
         Commands::BlastRadius { file_path, .. } => Some(file_path.as_str()),
         _ => None,
     };
-    let target = resolve_target_root(&base_root, &cli.paths, target_file)?;
+    let target = match resolve_target_root(&base_root, &cli.paths, target_file) {
+        Ok(t) => t,
+        Err(e) => {
+            if let Some(mre) = e.downcast_ref::<MultiRootError>() {
+                let cmds = build_multi_root_commands(&normalized_args, &base_root, mre);
+                eprintln!("Error: {}", mre.format_with_commands(&cmds));
+                std::process::exit(1);
+            }
+            return Err(e);
+        }
+    };
     let root = target.root;
     let cfg = KagamiConfig::load(&root)?;
     let extra_ignores = cfg.build_ignore_globset()?;
@@ -257,13 +470,7 @@ fn main() -> Result<()> {
             let symbol_str = match symbol {
                 Some(s) => s,
                 None if is_md => "<doc>".to_string(),
-                None => {
-                    eprintln!(
-                        "Error: symbol argument is required for non-Markdown file '{}'",
-                        file_path
-                    );
-                    std::process::exit(2);
-                }
+                None => String::new(),
             };
             let blast_scope = (!resolved_paths.is_empty()).then_some(&resolved_paths);
             let files = discover_files_with_filter(&root, &extra_ignores, blast_scope)?;

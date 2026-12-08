@@ -36,6 +36,7 @@ referencing Markdown documents for a symbol (or Markdown document/heading):
 
 ```bash
 kagami blast-radius src/main.rs main
+kagami blast-radius src/graph/blast.rs --direction callers
 kagami blast-radius src/graph/blast.rs analyze_blast_radius --depth 2 --direction callers
 kagami blast-radius src/main.rs main --no-tests --no-docs --format json
 kagami blast-radius docs/CONTRACT-cli.md
