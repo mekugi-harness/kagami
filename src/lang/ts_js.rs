@@ -554,6 +554,12 @@ pub fn extract(
     )
 }
 
+fn path_is_tsx(rel_path: &str) -> bool {
+    Path::new(rel_path)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("tsx"))
+}
+
 pub fn extract_with_control(
     rel_path: &str,
     src: &str,
@@ -565,6 +571,16 @@ pub fn extract_with_control(
     extract_with_context(rel_path, src, blake3_hex, lang, line_offset, None, control)
 }
 
+pub(crate) fn extract_tsx_with_control(
+    rel_path: &str,
+    src: &str,
+    blake3_hex: String,
+    line_offset: usize,
+    control: ParseControl<'_>,
+) -> Result<FileExtract> {
+    extract_with_context_inner(rel_path, src, blake3_hex, Language::TypeScript, true, line_offset, None, control)
+}
+
 pub(crate) fn extract_with_context(
     rel_path: &str,
     src: &str,
@@ -574,10 +590,33 @@ pub(crate) fn extract_with_context(
     extra_ctx: Option<&TsRefContext>,
     control: ParseControl<'_>,
 ) -> Result<FileExtract> {
+    extract_with_context_inner(
+        rel_path,
+        src,
+        blake3_hex,
+        lang,
+        path_is_tsx(rel_path),
+        line_offset,
+        extra_ctx,
+        control,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_with_context_inner(
+    rel_path: &str,
+    src: &str,
+    blake3_hex: String,
+    lang: Language,
+    use_tsx: bool,
+    line_offset: usize,
+    extra_ctx: Option<&TsRefContext>,
+    control: ParseControl<'_>,
+) -> Result<FileExtract> {
     let mut parser = Parser::new();
     match lang {
         Language::TypeScript | Language::Svelte => {
-            if rel_path.ends_with(".tsx") {
+            if use_tsx {
                 parser.set_language(&tree_sitter_typescript::LANGUAGE_TSX.into())?;
             } else {
                 parser.set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())?;
@@ -792,6 +831,7 @@ pub(crate) fn extract_with_context(
         &mut embedded_types,
         &mut ts_star_reexports,
     );
+    collect_ts_dynamic_imports(tree.root_node(), src, &mut imports);
 
     let mut md_imports = crate::lang::extract_ts_md_imports(&imports, src, line_offset, None);
     if !md_imports.is_empty() && lang != Language::Svelte {
@@ -1039,6 +1079,47 @@ fn collect_ts_imports(root: Node<'_>, src: &str, rel_path: &str) -> TsImports {
     out
 }
 
+fn first_named_non_comment_child(node: Node<'_>) -> Option<Node<'_>> {
+    let mut c = node.walk();
+    node.children(&mut c)
+        .find(|ch| ch.is_named() && ch.kind() != "comment")
+}
+
+fn extract_dynamic_import_specifier(call_node: Node<'_>, src: &str) -> Option<String> {
+    if call_node.kind() != "call_expression" {
+        return None;
+    }
+    let func = call_node.child_by_field_name("function")?;
+    if func.kind() != "import" {
+        return None;
+    }
+    let args = call_node.child_by_field_name("arguments")?;
+    let first_arg = first_named_non_comment_child(args)?;
+    if !matches!(first_arg.kind(), "string" | "template_string") {
+        return None;
+    }
+    let raw = node_text(first_arg, src);
+    if raw.contains("${") {
+        return None;
+    }
+    Some(strip_quotes(raw))
+}
+
+fn collect_ts_dynamic_imports(root: Node<'_>, src: &str, imports: &mut Vec<String>) {
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if let Some(spec) = extract_dynamic_import_specifier(n, src)
+            && !imports.contains(&spec)
+        {
+            imports.push(spec);
+        }
+        let mut c = n.walk();
+        for ch in n.children(&mut c) {
+            stack.push(ch);
+        }
+    }
+}
+
 fn collect_ts_local_classes(root: Node<'_>, src: &str) -> HashSet<String> {
     let mut classes = HashSet::new();
     fn visit_top(node: Node<'_>, src: &str, out: &mut HashSet<String>) {
@@ -1115,11 +1196,86 @@ fn unwrap_ts_function_value(mut node: Node<'_>) -> Option<Node<'_>> {
     matches!(node.kind(), "arrow_function" | "function_expression").then_some(node)
 }
 
+fn unwrap_ts_type_wrappers(mut node: Node<'_>) -> Node<'_> {
+    loop {
+        match node.kind() {
+            "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "non_null_expression" => {
+                if let Some(inner) = first_named_non_comment_child(node) {
+                    node = inner;
+                } else {
+                    return node;
+                }
+            }
+            _ => return node,
+        }
+    }
+}
+
+fn react_wrapper_callee_name<'a>(node: Node<'a>, src: &'a str) -> Option<&'a str> {
+    let node = unwrap_ts_type_wrappers(node);
+    if node.kind() != "call_expression" {
+        return None;
+    }
+    let func = node.child_by_field_name("function")?;
+    match func.kind() {
+        "identifier" => {
+            let name = node_text(func, src);
+            matches!(name, "memo" | "forwardRef" | "lazy" | "createContext").then_some(name)
+        }
+        "member_expression" => {
+            let obj = func.child_by_field_name("object")?;
+            let prop = func.child_by_field_name("property")?;
+            let prop_name = node_text(prop, src);
+            (node_text(obj, src) == "React"
+                && matches!(prop_name, "memo" | "forwardRef" | "lazy" | "createContext"))
+            .then_some(prop_name)
+        }
+        _ => None,
+    }
+}
+
+fn is_pure_react_wrapper_call(node: Node<'_>, src: &str) -> bool {
+    react_wrapper_callee_name(node, src).is_some()
+}
+
+fn unwrap_react_hoc_inner_fn<'a>(mut node: Node<'a>, src: &str) -> Option<Node<'a>> {
+    let mut unwrapped = false;
+    while let Some(callee) = react_wrapper_callee_name(node, src) {
+        if !matches!(callee, "memo" | "forwardRef") {
+            return None;
+        }
+        let call = unwrap_ts_type_wrappers(node);
+        let args = call.child_by_field_name("arguments")?;
+        let first_arg = first_named_non_comment_child(args)?;
+        unwrapped = true;
+        node = first_arg;
+    }
+    if unwrapped {
+        unwrap_ts_function_value(node)
+    } else {
+        None
+    }
+}
+
 fn contains_ts_call_outside_fn(node: Node<'_>) -> bool {
     let mut stack = vec![node];
     while let Some(n) = stack.pop() {
         match n.kind() {
-            "call_expression" | "new_expression" | "member_expression" => return true,
+            "call_expression" | "new_expression" => return true,
+            "member_expression" => {
+                let in_jsx_tag = n.parent().is_some_and(|p| {
+                    matches!(
+                        p.kind(),
+                        "jsx_opening_element" | "jsx_self_closing_element" | "jsx_closing_element"
+                    )
+                });
+                if !in_jsx_tag {
+                    return true;
+                }
+            }
             "arrow_function" | "function_expression" | "class" => continue,
             _ => {}
         }
@@ -1534,17 +1690,25 @@ fn walk_ts_nodes(
                                             | "trailingSlash"
                                             | "config"
                                     );
+                                let pure_react_wrapper = val_opt
+                                    .is_some_and(|v| is_pure_react_wrapper_call(v, src));
+                                let react_hoc_fn = val_opt
+                                    .and_then(|v| unwrap_react_hoc_inner_fn(v, src));
                                 let is_module_init_call = !is_test_file
+                                    && !pure_react_wrapper
                                     && val_opt.is_some_and(contains_ts_call_outside_fn);
+                                let sym_kind = if react_hoc_fn.is_some() {
+                                    SymbolKind::Function
+                                } else if is_const_decl {
+                                    SymbolKind::Const
+                                } else {
+                                    SymbolKind::Var
+                                };
                                 symbols.push(Symbol {
                                     id: id.clone(),
                                     name: name.clone(),
                                     qualified_name: name.clone(),
-                                    kind: if is_const_decl {
-                                        SymbolKind::Const
-                                    } else {
-                                        SymbolKind::Var
-                                    },
+                                    kind: sym_kind,
                                     lang,
                                     file: rel_path.to_string(),
                                     span,
@@ -1559,6 +1723,22 @@ fn walk_ts_nodes(
                                 }
                                 if let Some(val) = val_opt {
                                     collect_ts_refs_and_bridges(val, src, line_offset, &id, ctx, &[], None, refs, bridges);
+                                    if let Some(inner_fn) = react_hoc_fn
+                                        && let Some(body) = inner_fn.child_by_field_name("body")
+                                    {
+                                        let params = extract_ts_params(inner_fn, src);
+                                        ir_funcs.push(IrFunc {
+                                            symbol_id: id,
+                                            name,
+                                            file: rel_path.to_string(),
+                                            lang,
+                                            span,
+                                            params,
+                                            body: lower_ts_node(body, src),
+                                            is_doc_fence: false,
+                                            is_test: is_test_file,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -1806,19 +1986,68 @@ fn walk_ts_nodes(
     }
 }
 
+fn collect_ordered_pattern_bindings(node: Node<'_>, src: &str, out: &mut Vec<String>) {
+    match node.kind() {
+        "identifier" | "shorthand_property_identifier_pattern" => {
+            let name = node_text(node, src);
+            if !name.is_empty() {
+                out.push(name.to_string());
+            }
+        }
+        "assignment_pattern" => {
+            if let Some(left) = node.child_by_field_name("left") {
+                collect_ordered_pattern_bindings(left, src, out);
+            }
+        }
+        "pair_pattern" => {
+            if let Some(val) = node.child_by_field_name("value") {
+                collect_ordered_pattern_bindings(val, src, out);
+            }
+        }
+        "rest_pattern" | "object_pattern" | "array_pattern" => {
+            let mut c = node.walk();
+            for ch in node.children(&mut c) {
+                if ch.is_named() {
+                    collect_ordered_pattern_bindings(ch, src, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn extract_ts_params(node: Node<'_>, src: &str) -> Vec<String> {
     let mut params = Vec::new();
     if let Some(plist) = node.child_by_field_name("parameters") {
         let mut c = plist.walk();
         for ch in plist.children(&mut c) {
-            if matches!(ch.kind(), "required_parameter" | "optional_parameter" | "identifier") {
+            if matches!(
+                ch.kind(),
+                "required_parameter"
+                    | "optional_parameter"
+                    | "identifier"
+                    | "object_pattern"
+                    | "array_pattern"
+                    | "assignment_pattern"
+                    | "rest_pattern"
+            ) {
                 if let Some(pat) = ch.child_by_field_name("pattern") {
-                    params.push(node_text(pat, src).to_string());
+                    let before = params.len();
+                    collect_ordered_pattern_bindings(pat, src, &mut params);
+                    if params.len() == before {
+                        params.push(node_text(pat, src).to_string());
+                    }
                 } else {
-                    params.push(node_text(ch, src).to_string());
+                    let before = params.len();
+                    collect_ordered_pattern_bindings(ch, src, &mut params);
+                    if params.len() == before {
+                        params.push(node_text(ch, src).to_string());
+                    }
                 }
             }
         }
+    } else if let Some(p) = node.child_by_field_name("parameter") {
+        collect_ordered_pattern_bindings(p, src, &mut params);
     }
     params
 }
@@ -1855,6 +2084,9 @@ fn is_ts_value_identifier(n: Node<'_>) -> bool {
         | "labeled_statement"
         | "break_statement"
         | "continue_statement"
+        | "jsx_namespace_name"
+        | "jsx_closing_element"
+        | "jsx_attribute"
         | "property_signature" => false,
         "assignment_pattern" => {
             parent.child_by_field_name("left").map(|l| l.id()) != Some(n.id())
@@ -1866,6 +2098,9 @@ fn is_ts_value_identifier(n: Node<'_>) -> bool {
         "call_expression" => {
             parent.child_by_field_name("function").map(|f| f.id()) != Some(n.id())
         }
+        "jsx_opening_element" | "jsx_self_closing_element" => {
+            parent.child_by_field_name("name").map(|nm| nm.id()) != Some(n.id())
+        }
         "variable_declarator"
         | "function_declaration"
         | "generator_function_declaration"
@@ -1876,6 +2111,11 @@ fn is_ts_value_identifier(n: Node<'_>) -> bool {
         "pair" => parent.child_by_field_name("key").map(|k| k.id()) != Some(n.id()),
         _ => true,
     }
+}
+
+fn is_jsx_component_ident(ident: &str) -> bool {
+    !ident.is_empty()
+        && !ident.starts_with(|c: char| c.is_ascii_lowercase())
 }
 
 fn is_inside_ts_type(n: Node<'_>) -> bool {
@@ -2425,6 +2665,29 @@ fn walk_ts_expr_refs(
             let func_id = n.child_by_field_name("function").map(|f| f.id());
             if let Some(func) = n.child_by_field_name("function") {
                 match func.kind() {
+                    "import" => {
+                        if let Some(path) = extract_dynamic_import_specifier(n, src)
+                            && let Some(resolved_file) = resolve_relative_path(&ctx.file, &path)
+                        {
+                            let target_name = if path.ends_with(".svelte") {
+                                Path::new(&path)
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("<default>")
+                                    .to_string()
+                            } else {
+                                "<default>".to_string()
+                            };
+                            refs.push(RawRef {
+                                from_symbol_id: from_id.to_string(),
+                                target_name,
+                                qualifier: Some(resolved_file),
+                                kind: EdgeKind::Calls,
+                                line,
+                                receiver_chain: None,
+                            });
+                        }
+                    }
                     "identifier" => {
                         let ident = node_text(func, src);
                         if !is_shadowed(scopes, ident) {
@@ -2502,6 +2765,66 @@ fn walk_ts_expr_refs(
             let mut c = n.walk();
             for ch in n.children(&mut c) {
                 if Some(ch.id()) == func_id {
+                    continue;
+                }
+                walk_ts_expr_refs(
+                    ch,
+                    src,
+                    line_offset,
+                    from_id,
+                    ctx,
+                    scopes,
+                    enclosing_class,
+                    refs,
+                    bridges,
+                );
+            }
+            return;
+        }
+        "jsx_closing_element" | "jsx_namespace_name" | "jsx_text" => {
+            return;
+        }
+        "jsx_opening_element" | "jsx_self_closing_element" => {
+            let name_id = n.child_by_field_name("name").map(|nm| nm.id());
+            if let Some(name_node) = n.child_by_field_name("name") {
+                match name_node.kind() {
+                    "identifier" => {
+                        let ident = node_text(name_node, src);
+                        if is_jsx_component_ident(ident) && !is_shadowed(scopes, ident) {
+                            let (target_name, qualifier) = ctx
+                                .imported_bindings
+                                .get(ident)
+                                .map(|b| (b.target_name.clone(), b.resolved_file.clone()))
+                                .unwrap_or_else(|| (ident.to_string(), None));
+                            refs.push(RawRef {
+                                from_symbol_id: from_id.to_string(),
+                                target_name,
+                                qualifier,
+                                kind: EdgeKind::Calls,
+                                line,
+                                receiver_chain: None,
+                            });
+                        }
+                    }
+                    "member_expression" => {
+                        walk_ts_expr_refs(
+                            name_node,
+                            src,
+                            line_offset,
+                            from_id,
+                            ctx,
+                            scopes,
+                            enclosing_class,
+                            refs,
+                            bridges,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            let mut c = n.walk();
+            for ch in n.children(&mut c) {
+                if Some(ch.id()) == name_id {
                     continue;
                 }
                 walk_ts_expr_refs(
@@ -3233,7 +3556,104 @@ pub fn lower_ts_node(node: Node<'_>, src: &str) -> IrNode {
         "number" | "string" | "template_string" | "true" | "false" | "null" | "undefined" => {
             literal_node(node_text(node, src))
         }
+        "jsx_element" => {
+            let open_tag = node.child_by_field_name("open_tag");
+            let close_id = node.child_by_field_name("close_tag").map(|c| c.id());
+            let open_id = open_tag.map(|o| o.id());
+            let tag = open_tag
+                .and_then(|o| o.child_by_field_name("name"))
+                .map(|nm| node_text(nm, src))
+                .unwrap_or("<fragment>");
+            let mut args = Vec::new();
+            if let Some(open) = open_tag {
+                lower_jsx_tag_attrs(open, src, &mut args);
+            }
+            let mut c = node.walk();
+            for ch in node.children(&mut c) {
+                if !ch.is_named()
+                    || Some(ch.id()) == open_id
+                    || Some(ch.id()) == close_id
+                    || ch.kind() == "comment"
+                {
+                    continue;
+                }
+                if ch.kind() == "jsx_text" {
+                    let trimmed = node_text(ch, src).trim();
+                    if !trimmed.is_empty() {
+                        args.push(literal_node(trimmed));
+                    }
+                } else if ch.kind() == "jsx_expression" {
+                    if let Some(inner) = first_named_non_comment_child(ch) {
+                        args.push(lower_ts_node(inner, src));
+                    }
+                } else {
+                    args.push(lower_ts_node(ch, src));
+                }
+            }
+            IrNode::Call {
+                callee: format!("<jsx:{}>", tag),
+                args,
+            }
+        }
+        "jsx_self_closing_element" => {
+            let tag = node
+                .child_by_field_name("name")
+                .map(|nm| node_text(nm, src))
+                .unwrap_or("<fragment>");
+            let mut args = Vec::new();
+            lower_jsx_tag_attrs(node, src, &mut args);
+            IrNode::Call {
+                callee: format!("<jsx:{}>", tag),
+                args,
+            }
+        }
+        "jsx_attribute" => {
+            let mut nc = node.walk();
+            let mut named = node
+                .children(&mut nc)
+                .filter(|ch| ch.is_named() && ch.kind() != "comment");
+            let attr_name = named
+                .next()
+                .map(|n| node_text(n, src).to_string())
+                .unwrap_or_default();
+            let val = named
+                .next()
+                .map(|v| lower_ts_node(v, src))
+                .unwrap_or(IrNode::Lit(LitClass::Bool(true)));
+            IrNode::Member {
+                obj: Box::new(val),
+                field: attr_name,
+            }
+        }
+        "jsx_expression" => {
+            first_named_non_comment_child(node)
+                .map(|inner| lower_ts_node(inner, src))
+                .unwrap_or_else(|| IrNode::Seq(vec![]))
+        }
+        "jsx_text" => {
+            let trimmed = node_text(node, src).trim();
+            if trimmed.is_empty() {
+                IrNode::Seq(vec![])
+            } else {
+                literal_node(trimmed)
+            }
+        }
         _ => IrNode::Opaque(node.kind().to_string()),
+    }
+}
+
+fn lower_jsx_tag_attrs(tag_node: Node<'_>, src: &str, args: &mut Vec<IrNode>) {
+    let name_id = tag_node.child_by_field_name("name").map(|nm| nm.id());
+    let mut c = tag_node.walk();
+    for ch in tag_node.children(&mut c) {
+        if !ch.is_named()
+            || Some(ch.id()) == name_id
+            || ch.kind() == "type_arguments"
+            || ch.kind() == "comment"
+        {
+            continue;
+        }
+        args.push(lower_ts_node(ch, src));
     }
 }
 

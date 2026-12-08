@@ -991,17 +991,30 @@ fn extract_fenced_code_block(
                     Language::Go,
                     go::extract_with_control(rel_path, body, String::new(), control),
                 ),
-                "ts" | "tsx" | "typescript" => (
-                    Language::TypeScript,
-                    ts_js::extract_with_control(
-                        rel_path,
-                        body,
-                        String::new(),
+                "ts" | "tsx" | "typescript" => {
+                    let is_tsx = lang_lower == "tsx";
+                    (
                         Language::TypeScript,
-                        0,
-                        control,
-                    ),
-                ),
+                        if is_tsx {
+                            ts_js::extract_tsx_with_control(
+                                rel_path,
+                                body,
+                                String::new(),
+                                0,
+                                control,
+                            )
+                        } else {
+                            ts_js::extract_with_control(
+                                rel_path,
+                                body,
+                                String::new(),
+                                Language::TypeScript,
+                                0,
+                                control,
+                            )
+                        },
+                    )
+                }
                 _ => (
                     Language::JavaScript,
                     ts_js::extract_with_control(
@@ -1140,6 +1153,7 @@ fn extract_fenced_code_block(
                     } else if let Some(top_ir) = lower_statement_only_code_fence(
                         rel_path,
                         fence_lang,
+                        lang_lower == "tsx",
                         body,
                         line_offset,
                         owner_id,
@@ -1167,6 +1181,7 @@ fn extract_fenced_code_block(
 fn lower_statement_only_code_fence(
     rel_path: &str,
     lang: Language,
+    is_tsx: bool,
     body: &str,
     line_offset: usize,
     owner_id: &str,
@@ -1185,14 +1200,26 @@ fn lower_statement_only_code_fence(
     let sub_res = match lang {
         Language::Rust => rust::extract_with_control(rel_path, &wrapped, String::new(), control),
         Language::Go => go::extract_with_control(rel_path, &wrapped, String::new(), control),
-        Language::TypeScript => ts_js::extract_with_control(
-            rel_path,
-            &wrapped,
-            String::new(),
-            Language::TypeScript,
-            0,
-            control,
-        ),
+        Language::TypeScript => {
+            if is_tsx {
+                ts_js::extract_tsx_with_control(
+                    rel_path,
+                    &wrapped,
+                    String::new(),
+                    0,
+                    control,
+                )
+            } else {
+                ts_js::extract_with_control(
+                    rel_path,
+                    &wrapped,
+                    String::new(),
+                    Language::TypeScript,
+                    0,
+                    control,
+                )
+            }
+        }
         Language::JavaScript => ts_js::extract_with_control(
             rel_path,
             &wrapped,
