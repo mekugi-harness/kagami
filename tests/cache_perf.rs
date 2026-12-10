@@ -102,7 +102,12 @@ fn binary_cache_round_trip_and_legacy_json_cleanup() {
     // Direct snapshot fast-path must match full CodeGraph analysis bit-for-bit
     let snap = CodeGraph::try_load_cached_snapshot(root, &files)
         .expect("cached snapshot should hit after cache population");
-    for kinds in [DeadKinds::Callables, DeadKinds::Types, DeadKinds::All] {
+    for kinds in [
+        DeadKinds::Callables,
+        DeadKinds::Types,
+        DeadKinds::Code,
+        DeadKinds::All,
+    ] {
         let expected = serde_json::to_string(&analyze_dead(&uncached, &dead_opts(kinds))).unwrap();
         let actual =
             serde_json::to_string(&analyze_dead_snapshot(&snap, &dead_opts(kinds))).unwrap();

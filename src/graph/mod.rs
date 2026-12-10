@@ -118,7 +118,14 @@ pub struct CodeGraph {
 
 impl CodeGraph {
     pub fn build(root: &Path, files: &[DiscoveredFile], use_cache: bool) -> Result<Self> {
-        Self::build_internal(root, files, use_cache, true, false, &MarkdownConfig::default())
+        Self::build_internal(
+            root,
+            files,
+            use_cache,
+            true,
+            false,
+            &MarkdownConfig::default(),
+        )
     }
 
     pub fn build_with_config(
@@ -134,7 +141,14 @@ impl CodeGraph {
     /// `blast-radius`), allowing a fast warm load directly from `.kagami/graph.bin` without
     /// deserializing raw per-file extracts or IR.
     pub fn build_for_graph(root: &Path, files: &[DiscoveredFile], use_cache: bool) -> Result<Self> {
-        Self::build_internal(root, files, use_cache, false, true, &MarkdownConfig::default())
+        Self::build_internal(
+            root,
+            files,
+            use_cache,
+            false,
+            true,
+            &MarkdownConfig::default(),
+        )
     }
 
     pub fn build_for_graph_with_config(
@@ -153,7 +167,14 @@ impl CodeGraph {
         files: &[DiscoveredFile],
         use_cache: bool,
     ) -> Result<Self> {
-        Self::build_internal(root, files, use_cache, false, false, &MarkdownConfig::default())
+        Self::build_internal(
+            root,
+            files,
+            use_cache,
+            false,
+            false,
+            &MarkdownConfig::default(),
+        )
     }
 
     pub fn build_for_scoped_graph_with_config(
@@ -167,7 +188,10 @@ impl CodeGraph {
 
     /// Attempt to load the compact cached `GraphSnapshot` directly without hydrating a full
     /// `CodeGraph` (zero per-edge String allocations). Returns `None` on cache miss.
-    pub fn try_load_cached_snapshot(root: &Path, files: &[DiscoveredFile]) -> Option<GraphSnapshot> {
+    pub fn try_load_cached_snapshot(
+        root: &Path,
+        files: &[DiscoveredFile],
+    ) -> Option<GraphSnapshot> {
         Self::try_load_cached_snapshot_with_config(root, files, &MarkdownConfig::default())
     }
 
@@ -200,7 +224,8 @@ impl CodeGraph {
         let md_fp = md_cfg.fingerprint_bytes();
 
         if use_cache
-            && let Some(sig) = try_load_validated_ir_sig(&store, files, &md_fp, strict_literals, prof, t0)
+            && let Some(sig) =
+                try_load_validated_ir_sig(&store, files, &md_fp, strict_literals, prof, t0)
         {
             return Ok(sig);
         }
@@ -217,8 +242,13 @@ impl CodeGraph {
         let t_load = t0.elapsed();
 
         enum IrCacheProbe {
-            HitUnchanged { idx: usize },
-            HitStatUpdated { idx: usize, stat: FileStat },
+            HitUnchanged {
+                idx: usize,
+            },
+            HitStatUpdated {
+                idx: usize,
+                stat: FileStat,
+            },
             Loaded {
                 idx: usize,
                 stat: FileStat,
@@ -305,10 +335,9 @@ impl CodeGraph {
                         active_indices.push(idx);
                     }
                     IrCacheProbe::Loaded { idx, stat, extract } => {
-                        prev_cache.files.insert(
-                            files[idx].rel_path.clone(),
-                            CachedFile { stat, extract },
-                        );
+                        prev_cache
+                            .files
+                            .insert(files[idx].rel_path.clone(), CachedFile { stat, extract });
                         has_new_or_changed = true;
                         active_indices.push(idx);
                     }
@@ -371,10 +400,23 @@ impl CodeGraph {
 
         if prof {
             eprintln!("[profile]   ir cache_load: {:.3}s", t_load.as_secs_f64());
-            eprintln!("[profile]   ir hash_and_parse: {:.3}s", (t_parse - t_load).as_secs_f64());
-            eprintln!("[profile]   ir cache_save: {:.3}s", (t_save - t_parse).as_secs_f64());
-            eprintln!("[profile]   ir build_sig_cache: {:.3}s ({} funcs)", (t_sig - t_save).as_secs_f64(), sig.funcs.len());
-            eprintln!("[profile]   ir sig_save: {:.3}s", (t0.elapsed() - t_sig).as_secs_f64());
+            eprintln!(
+                "[profile]   ir hash_and_parse: {:.3}s",
+                (t_parse - t_load).as_secs_f64()
+            );
+            eprintln!(
+                "[profile]   ir cache_save: {:.3}s",
+                (t_save - t_parse).as_secs_f64()
+            );
+            eprintln!(
+                "[profile]   ir build_sig_cache: {:.3}s ({} funcs)",
+                (t_sig - t_save).as_secs_f64(),
+                sig.funcs.len()
+            );
+            eprintln!(
+                "[profile]   ir sig_save: {:.3}s",
+                (t0.elapsed() - t_sig).as_secs_f64()
+            );
         }
         Ok(sig)
     }
@@ -464,11 +506,7 @@ impl CodeGraph {
                 if use_cache
                     && let Some(extract) = store.load_shared_blob(&df.rel_path, df.lang, &hash)
                 {
-                    return Some(CacheProbe::Loaded {
-                        idx,
-                        stat,
-                        extract,
-                    });
+                    return Some(CacheProbe::Loaded { idx, stat, extract });
                 }
                 let src = String::from_utf8_lossy(&bytes);
                 let extract =
@@ -477,11 +515,7 @@ impl CodeGraph {
                 if use_cache {
                     store.save_shared_blob(&extract);
                 }
-                Some(CacheProbe::Loaded {
-                    idx,
-                    stat,
-                    extract,
-                })
+                Some(CacheProbe::Loaded { idx, stat, extract })
             })
             .collect();
         let t_parse = t0.elapsed();
@@ -514,10 +548,9 @@ impl CodeGraph {
                         active_indices.push(idx);
                     }
                     CacheProbe::Loaded { idx, stat, extract } => {
-                        prev_cache.files.insert(
-                            files[idx].rel_path.clone(),
-                            CachedFile { stat, extract },
-                        );
+                        prev_cache
+                            .files
+                            .insert(files[idx].rel_path.clone(), CachedFile { stat, extract });
                         has_new_or_changed = true;
                         active_indices.push(idx);
                     }
@@ -607,11 +640,26 @@ impl CodeGraph {
 
         if prof {
             eprintln!("[profile]   cache_load: {:.3}s", t_load.as_secs_f64());
-            eprintln!("[profile]   hash_and_parse: {:.3}s", (t_parse - t_load).as_secs_f64());
-            eprintln!("[profile]   cache_save: {:.3}s", (t_save - t_parse).as_secs_f64());
-            eprintln!("[profile]   discover_cargo_crates: {:.3}s", (t_crates - t_save).as_secs_f64());
-            eprintln!("[profile]   from_extracts_with_crates: {:.3}s", (t_graph - t_crates).as_secs_f64());
-            eprintln!("[profile]   graph_cache_save: {:.3}s", (t0.elapsed() - t_graph).as_secs_f64());
+            eprintln!(
+                "[profile]   hash_and_parse: {:.3}s",
+                (t_parse - t_load).as_secs_f64()
+            );
+            eprintln!(
+                "[profile]   cache_save: {:.3}s",
+                (t_save - t_parse).as_secs_f64()
+            );
+            eprintln!(
+                "[profile]   discover_cargo_crates: {:.3}s",
+                (t_crates - t_save).as_secs_f64()
+            );
+            eprintln!(
+                "[profile]   from_extracts_with_crates: {:.3}s",
+                (t_graph - t_crates).as_secs_f64()
+            );
+            eprintln!(
+                "[profile]   graph_cache_save: {:.3}s",
+                (t0.elapsed() - t_graph).as_secs_f64()
+            );
         }
         Ok(g)
     }
@@ -661,14 +709,10 @@ impl CodeGraph {
         let mut virtual_go_mods: HashMap<String, String> = HashMap::new();
 
         let mut virtual_paths: HashSet<String> = HashSet::with_capacity(
-            sources.len()
-                + merged_manifests.len()
-                + opts.known_paths.map_or(0, HashSet::len),
+            sources.len() + merged_manifests.len() + opts.known_paths.map_or(0, HashSet::len),
         );
         let mut virtual_files: HashSet<String> = HashSet::with_capacity(
-            sources.len()
-                + merged_manifests.len()
-                + opts.known_paths.map_or(0, HashSet::len),
+            sources.len() + merged_manifests.len() + opts.known_paths.map_or(0, HashSet::len),
         );
         let mut insert_virtual_path = |raw: &str| {
             let norm = normalize_rel_path(raw);
@@ -846,7 +890,8 @@ impl CodeGraph {
         let total_syms: usize = extracts.iter().map(|e| e.symbols.len()).sum();
         let mut symbols: HashMap<String, Symbol> = HashMap::with_capacity(total_syms);
         let mut known_files: HashSet<&str> = HashSet::with_capacity(extracts.len());
-        let mut by_file_name: HashMap<(&str, &str), String> = HashMap::with_capacity(total_syms * 2);
+        let mut by_file_name: HashMap<(&str, &str), String> =
+            HashMap::with_capacity(total_syms * 2);
         let mut by_pkg_name: HashMap<(Language, &str, &str), Vec<String>> =
             HashMap::with_capacity(total_syms);
         let mut by_lang_name: HashMap<(Language, &str), Vec<String>> =
@@ -868,8 +913,12 @@ impl CodeGraph {
 
         for ext in &extracts {
             for sym in &ext.symbols {
-                by_file_name.entry((ext.file.as_str(), sym.name.as_str())).or_insert_with(|| sym.id.clone());
-                by_file_name.entry((ext.file.as_str(), sym.qualified_name.as_str())).or_insert_with(|| sym.id.clone());
+                by_file_name
+                    .entry((ext.file.as_str(), sym.name.as_str()))
+                    .or_insert_with(|| sym.id.clone());
+                by_file_name
+                    .entry((ext.file.as_str(), sym.qualified_name.as_str()))
+                    .or_insert_with(|| sym.id.clone());
                 if !sym.package_or_module.is_empty() {
                     by_pkg_name
                         .entry((sym.lang, sym.package_or_module.as_str(), sym.name.as_str()))
@@ -1120,15 +1169,45 @@ impl CodeGraph {
         let (outgoing, incoming) = build_adjacency_lists(&symbols, &edges);
         if prof {
             let total_refs: usize = extracts.iter().map(|e| e.refs.len()).sum();
-            eprintln!("[profile]     symmaps: {:.3}s ({} syms, {} refs)", t_symmaps.as_secs_f64(), symbols.len(), total_refs);
-            eprintln!("[profile]     GoTypeIndex::build: {:.3}s", (t_go - t_symmaps).as_secs_f64());
-            eprintln!("[profile]     RustTypeIndex::build: {:.3}s", (t_rust - t_go).as_secs_f64());
-            eprintln!("[profile]     TsClassIndex::build: {:.3}s", (t_ts - t_rust).as_secs_f64());
-            eprintln!("[profile]     resolve_ref loop: {:.3}s ({} edges)", (t_resolve - t_ts).as_secs_f64(), edges.len());
-            eprintln!("[profile]     materialize_bridges: {:.3}s", (t_bridges - t_resolve).as_secs_f64());
-            eprintln!("[profile]     go_interface_edges: {:.3}s", (t_go_iface - t_bridges).as_secs_f64());
-            eprintln!("[profile]     rust_trait_macro_edges: {:.3}s", (t_rust_trait - t_go_iface).as_secs_f64());
-            eprintln!("[profile]     adj_lists: {:.3}s", (t0.elapsed() - t_rust_trait).as_secs_f64());
+            eprintln!(
+                "[profile]     symmaps: {:.3}s ({} syms, {} refs)",
+                t_symmaps.as_secs_f64(),
+                symbols.len(),
+                total_refs
+            );
+            eprintln!(
+                "[profile]     GoTypeIndex::build: {:.3}s",
+                (t_go - t_symmaps).as_secs_f64()
+            );
+            eprintln!(
+                "[profile]     RustTypeIndex::build: {:.3}s",
+                (t_rust - t_go).as_secs_f64()
+            );
+            eprintln!(
+                "[profile]     TsClassIndex::build: {:.3}s",
+                (t_ts - t_rust).as_secs_f64()
+            );
+            eprintln!(
+                "[profile]     resolve_ref loop: {:.3}s ({} edges)",
+                (t_resolve - t_ts).as_secs_f64(),
+                edges.len()
+            );
+            eprintln!(
+                "[profile]     materialize_bridges: {:.3}s",
+                (t_bridges - t_resolve).as_secs_f64()
+            );
+            eprintln!(
+                "[profile]     go_interface_edges: {:.3}s",
+                (t_go_iface - t_bridges).as_secs_f64()
+            );
+            eprintln!(
+                "[profile]     rust_trait_macro_edges: {:.3}s",
+                (t_rust_trait - t_go_iface).as_secs_f64()
+            );
+            eprintln!(
+                "[profile]     adj_lists: {:.3}s",
+                (t0.elapsed() - t_rust_trait).as_secs_f64()
+            );
         }
 
         Ok(Self {
@@ -1440,11 +1519,7 @@ fn try_load_validated_snapshot(
             manifest_dirty = true;
         }
     }
-    for (entry, upd) in manifest
-        .cargo_manifests
-        .iter_mut()
-        .zip(cargo_stat_updates)
-    {
+    for (entry, upd) in manifest.cargo_manifests.iter_mut().zip(cargo_stat_updates) {
         if let Some(new_stat) = upd {
             entry.stat = new_stat;
             manifest_dirty = true;
@@ -1646,9 +1721,7 @@ fn resolve_go_local_type(
         }
         None
     } else {
-        go_types_by_pkg_name
-            .get(&(owner_pkg, type_name))
-            .cloned()
+        go_types_by_pkg_name.get(&(owner_pkg, type_name)).cloned()
     }
 }
 
@@ -1970,15 +2043,17 @@ impl<'a> GoTypeIndex<'a> {
                 .get(&curr_id)
                 .and_then(|fields| fields.get(field_name))
             {
-                let resolved = (!raw_field_ty.is_empty()).then(|| {
-                    self.resolve_type_with_slices(
-                        &owner.file,
-                        &owner.package_or_module,
-                        raw_field_ty,
-                        by_pkg_name,
-                        symbols,
-                    )
-                }).flatten();
+                let resolved = (!raw_field_ty.is_empty())
+                    .then(|| {
+                        self.resolve_type_with_slices(
+                            &owner.file,
+                            &owner.package_or_module,
+                            raw_field_ty,
+                            by_pkg_name,
+                            symbols,
+                        )
+                    })
+                    .flatten();
                 match best_depth {
                     None => {
                         best_depth = Some(depth);
@@ -2270,10 +2345,12 @@ fn materialize_go_interface_edges(
             .iter()
             .any(|m| m.chars().next().is_some_and(|c| !c.is_ascii_uppercase()));
         // Start from the rarest method in the interface for fast candidate pruning.
-        let Some(rarest_method) = iface_methods
-            .iter()
-            .min_by_key(|m| types_by_method.get(m.as_str()).map(|v| v.len()).unwrap_or(0))
-        else {
+        let Some(rarest_method) = iface_methods.iter().min_by_key(|m| {
+            types_by_method
+                .get(m.as_str())
+                .map(|v| v.len())
+                .unwrap_or(0)
+        }) else {
             continue;
         };
         let Some(candidates) = types_by_method.get(rarest_method.as_str()) else {
@@ -2477,8 +2554,7 @@ impl TsClassIndex {
                 {
                     Some((target_sym.file.clone(), target_sym.name.clone()))
                 } else if let Some(ref qual) = r.qualifier {
-                    resolve_ts_module_file(qual, known_files)
-                        .map(|tf| (tf, r.target_name.clone()))
+                    resolve_ts_module_file(qual, known_files).map(|tf| (tf, r.target_name.clone()))
                 } else {
                     Some((ext.file.clone(), r.target_name.clone()))
                 };
@@ -2795,8 +2871,22 @@ fn resolve_ref(
             qbuf.push_str(sep);
             qbuf.push_str(&r.target_name);
             if let Some(ids) = by_lang_qname.get(&(ext.lang, qbuf.as_str())) {
-                if ids.len() <= 3 {
-                    return ids.iter().map(|id| (id.clone(), Confidence::Resolved)).collect();
+                let visible_ids: Vec<&String> = if ext.lang == Language::Rust {
+                    ids.iter()
+                        .filter(|id| {
+                            symbols
+                                .get(*id)
+                                .is_some_and(|s| rust_index.is_visible_from_file(&ext.file, s))
+                        })
+                        .collect()
+                } else {
+                    ids.iter().collect()
+                };
+                if !visible_ids.is_empty() && visible_ids.len() <= 3 {
+                    return visible_ids
+                        .into_iter()
+                        .map(|id| (id.clone(), Confidence::Resolved))
+                        .collect();
                 }
             }
         }
@@ -2875,8 +2965,37 @@ fn resolve_ref(
                 symbols,
             );
             if !mod_matches.is_empty() {
-                return mod_matches;
+                let visible: Vec<(String, Confidence)> = mod_matches
+                    .into_iter()
+                    .filter(|(id, _)| {
+                        symbols
+                            .get(id)
+                            .is_some_and(|s| rust_index.is_visible_from_file(&ext.file, s))
+                    })
+                    .collect();
+                if !visible.is_empty() {
+                    return visible;
+                }
             }
+        }
+
+        // Bug A: If qualifier is a Rust type or module path (contains `::` or starts with an
+        // uppercase ASCII letter, excluding SCREAMING_SNAKE_CASE const/static receivers) and failed
+        // to resolve to a local workspace type/module above, it is an external/stdlib path (e.g.
+        // `BTreeMap::new()`, `anyhow::Error::new()`). Do NOT fall through to receiver-variable
+        // same-file/package/global method fallbacks.
+        let is_screaming_const = qual.len() >= 2
+            && !qual.contains("::")
+            && qual
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+        let is_rust_unresolved_type_path = is_rust_path_qual
+            && r.kind == EdgeKind::Calls
+            && r.receiver_chain.is_none()
+            && !is_screaming_const
+            && (qual.contains("::") || qual.chars().next().is_some_and(|c| c.is_ascii_uppercase()));
+        if is_rust_unresolved_type_path {
+            return Vec::new();
         }
 
         // Package-qualified lookup (e.g. launch.Run(), composition.NativeRenderer())
@@ -2919,7 +3038,10 @@ fn resolve_ref(
         push_const_qualifier_refs(ext, qual, symbols, by_file_name, by_pkg_name, &mut results);
         if let Some(id) = by_file_name.get(&(ext.file.as_str(), r.target_name.as_str())) {
             if id != &r.from_symbol_id
-                && symbols.get(id).map(|s| s.kind == SymbolKind::Method).unwrap_or(false)
+                && symbols
+                    .get(id)
+                    .map(|s| s.kind == SymbolKind::Method)
+                    .unwrap_or(false)
             {
                 results.push((id.clone(), Confidence::Resolved));
                 found_method = true;
@@ -2947,14 +3069,59 @@ fn resolve_ref(
         // Fall back to combined same-package + imported-package methods when same-file lookup finds
         // nothing, so an unrelated same-package method never shadows an imported receiver's method.
         if !found_method {
+            // Bug C: For Rust receiver method calls (e.g. `permission_profile.network_sandbox_policy()`,
+            // `access.cache_key()`), prefer workspace methods whose owner type matches the receiver
+            // name (e.g. `PermissionProfile`, `EnvironmentAccess`) before falling back to an
+            // unrelated same-directory method (e.g. `TurnContext::network_sandbox_policy`).
+            if ext.lang == Language::Rust
+                && r.kind == EdgeKind::Calls
+                && let Some(cands) = by_lang_name.get(&(Language::Rust, r.target_name.as_str()))
+            {
+                let visible_methods: Vec<&String> = cands
+                    .iter()
+                    .filter(|id| {
+                        *id != &r.from_symbol_id
+                            && symbols.get(*id).is_some_and(|s| {
+                                s.kind == SymbolKind::Method
+                                    && rust_index.is_visible_from_file(&ext.file, s)
+                            })
+                    })
+                    .collect();
+                let eff_qual = effective_rust_receiver_qual(qual, r.receiver_chain.as_deref());
+                let mut owner_matched =
+                    narrow_rust_methods_by_owner(eff_qual, &visible_methods, symbols);
+                if owner_matched.is_empty() && eff_qual != qual.as_str() {
+                    owner_matched = narrow_rust_methods_by_owner(qual, &visible_methods, symbols);
+                }
+                if !owner_matched.is_empty() && owner_matched.len() <= 4 {
+                    let conf = if owner_matched.len() == 1 {
+                        Confidence::Resolved
+                    } else {
+                        Confidence::Heuristic
+                    };
+                    for id in owner_matched {
+                        results.push((id.clone(), conf));
+                    }
+                    return results;
+                }
+            }
+
             let mut seen_methods: FxHashSet<&str> = FxHashSet::default();
             let mut candidate_methods: Vec<String> = Vec::new();
             let mut too_many = false;
             if !ext.package_or_module.is_empty() {
-                if let Some(ids) = by_pkg_name.get(&(ext.lang, ext.package_or_module.as_str(), r.target_name.as_str())) {
+                if let Some(ids) = by_pkg_name.get(&(
+                    ext.lang,
+                    ext.package_or_module.as_str(),
+                    r.target_name.as_str(),
+                )) {
                     for id in ids {
                         if id != &r.from_symbol_id
-                            && symbols.get(id).map(|s| s.kind == SymbolKind::Method).unwrap_or(false)
+                            && symbols.get(id).is_some_and(|s| {
+                                s.kind == SymbolKind::Method
+                                    && (ext.lang != Language::Rust
+                                        || rust_index.is_visible_from_file(&ext.file, s))
+                            })
                             && seen_methods.insert(id.as_str())
                         {
                             candidate_methods.push(id.clone());
@@ -2975,12 +3142,18 @@ fn resolve_ref(
                     continue;
                 }
                 for pkg_key in pkg_keys_for_import(imp_path, None) {
-                    if let Some(ids) = by_pkg_name.get(&(ext.lang, pkg_key, r.target_name.as_str())) {
+                    if let Some(ids) = by_pkg_name.get(&(ext.lang, pkg_key, r.target_name.as_str()))
+                    {
                         for id in ids {
                             let is_matching_method = symbols
                                 .get(id)
                                 .map(|s| {
                                     if s.kind != SymbolKind::Method {
+                                        return false;
+                                    }
+                                    if ext.lang == Language::Rust
+                                        && !rust_index.is_visible_from_file(&ext.file, s)
+                                    {
                                         return false;
                                     }
                                     let dir = s.file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
@@ -3016,39 +3189,53 @@ fn resolve_ref(
 
     // 3. O(1) same-package/module match
     if !ext.package_or_module.is_empty() {
-        if let Some(ids) = by_pkg_name.get(&(ext.lang, ext.package_or_module.as_str(), r.target_name.as_str())) {
-            let filtered: Vec<&String> = if ext.lang == Language::Rust
-                && r.qualifier.is_none()
-                && r.kind == EdgeKind::Calls
-            {
-                ids.iter()
-                    .filter(|id| {
-                        symbols
-                            .get(*id)
-                            .map(|s| s.kind != SymbolKind::Method)
-                            .unwrap_or(false)
-                    })
-                    .take(5)
-                    .collect()
-            } else if r.qualifier.is_some() {
-                let ts_family = matches!(
-                    ext.lang,
-                    Language::TypeScript | Language::JavaScript | Language::Svelte
-                ) && r.kind == EdgeKind::Calls;
-                ids.iter()
-                    .filter(|id| {
-                        *id != &r.from_symbol_id
-                            && (!ts_family
+        if let Some(ids) = by_pkg_name.get(&(
+            ext.lang,
+            ext.package_or_module.as_str(),
+            r.target_name.as_str(),
+        )) {
+            let filtered: Vec<&String> =
+                if ext.lang == Language::Rust && r.qualifier.is_none() && r.kind == EdgeKind::Calls
+                {
+                    ids.iter()
+                        .filter(|id| {
+                            symbols
+                                .get(*id)
+                                .map(|s| {
+                                    s.kind != SymbolKind::Method
+                                        && rust_index.is_visible_from_file(&ext.file, s)
+                                })
+                                .unwrap_or(false)
+                        })
+                        .take(5)
+                        .collect()
+                } else if r.qualifier.is_some() {
+                    let ts_family = matches!(
+                        ext.lang,
+                        Language::TypeScript | Language::JavaScript | Language::Svelte
+                    ) && r.kind == EdgeKind::Calls;
+                    ids.iter()
+                        .filter(|id| {
+                            *id != &r.from_symbol_id
+                                && symbols.get(*id).is_some_and(|s| {
+                                    (!ts_family || s.kind == SymbolKind::Method)
+                                        && (ext.lang != Language::Rust
+                                            || rust_index.is_visible_from_file(&ext.file, s))
+                                })
+                        })
+                        .take(5)
+                        .collect()
+                } else {
+                    ids.iter()
+                        .filter(|id| {
+                            ext.lang != Language::Rust
                                 || symbols
                                     .get(*id)
-                                    .map(|s| s.kind == SymbolKind::Method)
-                                    .unwrap_or(false))
-                    })
-                    .take(5)
-                    .collect()
-            } else {
-                ids.iter().take(5).collect()
-            };
+                                    .is_some_and(|s| rust_index.is_visible_from_file(&ext.file, s))
+                        })
+                        .take(5)
+                        .collect()
+                };
             if !filtered.is_empty() && filtered.len() <= 4 {
                 return filtered
                     .into_iter()
@@ -3072,7 +3259,24 @@ fn resolve_ref(
                 .filter(|id| {
                     symbols
                         .get(*id)
-                        .map(|s| s.kind != SymbolKind::Method)
+                        .map(|s| {
+                            s.kind != SymbolKind::Method
+                                && rust_index.is_visible_from_file(&ext.file, s)
+                        })
+                        .unwrap_or(false)
+                })
+                .take(17)
+                .collect()
+        } else if ext.lang == Language::Rust && r.qualifier.is_some() && r.kind == EdgeKind::Calls {
+            cands
+                .iter()
+                .filter(|id| {
+                    symbols
+                        .get(*id)
+                        .map(|s| {
+                            s.kind == SymbolKind::Method
+                                && rust_index.is_visible_from_file(&ext.file, s)
+                        })
                         .unwrap_or(false)
                 })
                 .take(17)
@@ -3094,7 +3298,16 @@ fn resolve_ref(
                 .take(17)
                 .collect()
         } else {
-            cands.iter().take(17).collect()
+            cands
+                .iter()
+                .filter(|id| {
+                    ext.lang != Language::Rust
+                        || symbols
+                            .get(*id)
+                            .is_some_and(|s| rust_index.is_visible_from_file(&ext.file, s))
+                })
+                .take(17)
+                .collect()
         };
         if cands.len() == 1 {
             return vec![(cands[0].clone(), Confidence::Heuristic)];
@@ -3110,8 +3323,11 @@ fn resolve_ref(
                                 rust_index.imports_match_symbol(&ext.imports, s)
                             } else {
                                 ext.imports.iter().any(|imp| {
-                                    let clean = imp.trim_start_matches("./").trim_start_matches("../");
-                                    !clean.is_empty() && (s.file.contains(clean) || s.package_or_module.contains(clean))
+                                    let clean =
+                                        imp.trim_start_matches("./").trim_start_matches("../");
+                                    !clean.is_empty()
+                                        && (s.file.contains(clean)
+                                            || s.package_or_module.contains(clean))
                                 })
                             }
                         })
@@ -3172,6 +3388,101 @@ fn resolve_ref(
     }
 
     Vec::new()
+}
+
+fn effective_rust_receiver_qual<'a>(qual: &'a str, chain: Option<&'a [ReceiverStep]>) -> &'a str {
+    if let Some(steps) = chain {
+        for step in steps.iter().rev() {
+            match step {
+                ReceiverStep::Field(name) => return name.as_str(),
+                ReceiverStep::MethodCall { name, .. }
+                    if !matches!(
+                        name.as_str(),
+                        "clone"
+                            | "as_ref"
+                            | "as_mut"
+                            | "deref"
+                            | "unwrap"
+                            | "expect"
+                            | "ok"
+                            | "borrow"
+                            | "lock"
+                            | "read"
+                            | "write"
+                            | "into"
+                            | "to_owned"
+                    ) =>
+                {
+                    return name.as_str();
+                }
+                ReceiverStep::Call { name, .. } => return name.as_str(),
+                ReceiverStep::Type(ty) if qual == "_expr" => return ty.as_str(),
+                _ => continue,
+            }
+        }
+    }
+    qual
+}
+
+fn rust_qualifier_matches_owner(qual: &str, qualified_name: &str) -> Option<u8> {
+    let owner = qualified_name.split("::").next()?;
+    let leaf = qual.rsplit(['.', ':']).next().unwrap_or(qual);
+    if leaf.len() < 3 || matches!(leaf, "_expr" | "self" | "Self" | "this" | "item" | "value") {
+        return None;
+    }
+    let leaf_norm: String = leaf
+        .bytes()
+        .filter(|&b| b != b'_')
+        .map(|b| b.to_ascii_lowercase() as char)
+        .collect();
+    if leaf_norm.len() < 3 {
+        return None;
+    }
+    let owner_norm: String = owner
+        .bytes()
+        .filter(|&b| b != b'_')
+        .map(|b| b.to_ascii_lowercase() as char)
+        .collect();
+    if owner_norm == leaf_norm {
+        return Some(0);
+    }
+    let bytes = owner.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if idx > 0 && b.is_ascii_uppercase() {
+            let suffix = &owner[idx..];
+            if suffix.eq_ignore_ascii_case(&leaf_norm) {
+                return Some(1);
+            }
+        }
+    }
+    None
+}
+
+fn narrow_rust_methods_by_owner<'a>(
+    qual: &str,
+    cands: &[&'a String],
+    symbols: &HashMap<String, Symbol>,
+) -> Vec<&'a String> {
+    let mut best_tier = u8::MAX;
+    let mut matched: Vec<&'a String> = Vec::new();
+    for &id in cands {
+        let Some(sym) = symbols.get(id) else {
+            continue;
+        };
+        if sym.kind != SymbolKind::Method {
+            continue;
+        }
+        if let Some(tier) = rust_qualifier_matches_owner(qual, &sym.qualified_name) {
+            if tier < best_tier {
+                best_tier = tier;
+                matched.clear();
+                matched.push(id);
+            } else if tier == best_tier {
+                matched.push(id);
+            }
+        }
+    }
+    matched
 }
 
 fn pkg_keys_for_import<'a>(imp_path: &'a str, extra: Option<&'a str>) -> Vec<&'a str> {

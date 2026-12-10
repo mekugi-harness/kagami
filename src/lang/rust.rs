@@ -9,7 +9,7 @@ use crate::model::{
     ReceiverStep, RustModPath, RustUseItem, Symbol, SymbolKind, TraitImplInfo, Visibility,
 };
 use anyhow::Result;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Parser};
 
 struct RustExtractCtx<'a> {
@@ -1071,7 +1071,7 @@ fn walk_rust_items(
         match child.kind() {
             "use_declaration" => {
                 ctx.imports.push(node_text(child, ctx.src).to_string());
-                let is_pub = rust_visibility(child, ctx.src) == Visibility::Public;
+                let is_pub = rust_visibility(child, ctx.src) != Visibility::Private;
                 let is_test = in_test_mod || has_test_attr;
                 if let Some(arg) = child.child_by_field_name("argument") {
                     extract_rust_use_items(
@@ -2172,9 +2172,18 @@ fn rust_visibility(node: Node<'_>, src: &str) -> Visibility {
     let mut c = node.walk();
     for ch in node.children(&mut c) {
         if ch.kind() == "visibility_modifier" {
-            let txt = node_text(ch, src);
-            if txt == "pub" || txt.starts_with("pub(") {
+            let txt = node_text(ch, src).trim();
+            if txt == "pub" {
                 return Visibility::Public;
+            }
+            if let Some(rest) = txt.strip_prefix("pub") {
+                let rest = rest.trim();
+                if let Some(inner) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+                    if inner.trim() == "self" {
+                        return Visibility::Private;
+                    }
+                    return Visibility::Internal;
+                }
             }
         }
     }
@@ -4740,6 +4749,30 @@ fn scan_rust_token_tree(
     refs: &mut Vec<RawRef>,
     bridges: &mut Vec<BridgeHint>,
 ) {
+    let empty_shadowed: HashSet<&str> = HashSet::new();
+    scan_rust_token_tree_scoped(
+        tree,
+        src,
+        from_id,
+        impl_type,
+        env,
+        &empty_shadowed,
+        refs,
+        bridges,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_rust_token_tree_scoped<'a>(
+    tree: Node<'a>,
+    src: &'a str,
+    from_id: &str,
+    impl_type: Option<&str>,
+    env: &RustLocalEnv<'_>,
+    outer_shadowed: &HashSet<&'a str>,
+    refs: &mut Vec<RawRef>,
+    bridges: &mut Vec<BridgeHint>,
+) {
     let mut children = Vec::new();
     let mut c = tree.walk();
     for ch in tree.children(&mut c) {
@@ -4748,7 +4781,72 @@ fn scan_rust_token_tree(
         }
         children.push(ch);
     }
-    scan_rust_token_slice(&children, src, from_id, impl_type, env, refs, bridges);
+    scan_rust_token_slice_scoped(
+        &children,
+        src,
+        from_id,
+        impl_type,
+        env,
+        outer_shadowed,
+        refs,
+        bridges,
+    );
+}
+
+fn collect_token_pattern_bindings<'a>(
+    nodes: &[Node<'a>],
+    src: &'a str,
+    out: &mut HashSet<&'a str>,
+) {
+    let len = nodes.len();
+    let mut idx = 0;
+    while idx < len {
+        let n = nodes[idx];
+        let k = n.kind();
+        if matches!(k, "=" | ":" | ";") {
+            break;
+        }
+        if k == "token_tree" {
+            let txt = node_text(n, src);
+            if txt.starts_with('(') || txt.starts_with('{') || txt.starts_with('[') {
+                let mut inner = Vec::new();
+                let mut c = n.walk();
+                for ch in n.children(&mut c) {
+                    if matches!(ch.kind(), "line_comment" | "block_comment") {
+                        continue;
+                    }
+                    inner.push(ch);
+                }
+                let inner_slice = if inner.len() >= 2 {
+                    &inner[1..inner.len() - 1]
+                } else {
+                    &inner[..]
+                };
+                collect_token_pattern_bindings(inner_slice, src, out);
+            }
+            idx += 1;
+            continue;
+        }
+        if k == "identifier" {
+            let name = node_text(n, src);
+            let prev_colon_colon = idx > 0 && nodes[idx - 1].kind() == "::";
+            let next_colon_colon = idx + 1 < len && nodes[idx + 1].kind() == "::";
+            let next_colon = idx + 1 < len && nodes[idx + 1].kind() == ":";
+            if !prev_colon_colon
+                && !next_colon_colon
+                && !next_colon
+                && name != "_"
+                && !is_rust_keyword_or_literal(name)
+                && name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+            {
+                out.insert(name);
+            }
+        }
+        idx += 1;
+    }
 }
 
 fn reconstruct_token_slice_chain(
@@ -4868,6 +4966,31 @@ fn scan_rust_token_slice(
     refs: &mut Vec<RawRef>,
     bridges: &mut Vec<BridgeHint>,
 ) {
+    let empty_shadowed: HashSet<&str> = HashSet::new();
+    scan_rust_token_slice_scoped(
+        children,
+        src,
+        from_id,
+        impl_type,
+        env,
+        &empty_shadowed,
+        refs,
+        bridges,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_rust_token_slice_scoped<'a>(
+    children: &[Node<'a>],
+    src: &'a str,
+    from_id: &str,
+    impl_type: Option<&str>,
+    env: &RustLocalEnv<'_>,
+    outer_shadowed: &HashSet<&'a str>,
+    refs: &mut Vec<RawRef>,
+    bridges: &mut Vec<BridgeHint>,
+) {
+    let mut local_shadowed: HashSet<&'a str> = outer_shadowed.clone();
     let len = children.len();
     let mut i = 0;
     while i < len {
@@ -4875,8 +4998,23 @@ fn scan_rust_token_slice(
         let kind = ch.kind();
         let line = ch.start_position().row + 1;
 
+        if kind == "let" || (kind == "identifier" && node_text(ch, src) == "let") {
+            collect_token_pattern_bindings(&children[i + 1..], src, &mut local_shadowed);
+            i += 1;
+            continue;
+        }
+
         if kind == "token_tree" || kind == "token_repetition" {
-            scan_rust_token_tree(ch, src, from_id, impl_type, env, refs, bridges);
+            scan_rust_token_tree_scoped(
+                ch,
+                src,
+                from_id,
+                impl_type,
+                env,
+                &local_shadowed,
+                refs,
+                bridges,
+            );
             i += 1;
             continue;
         }
@@ -4997,15 +5135,21 @@ fn scan_rust_token_slice(
                 let prev_is_dot = i > 0 && children[i - 1].kind() == ".";
 
                 if is_call && !prev_is_dot && !env.is_shadowed(first_txt) {
-                    refs.push(RawRef {
-                        from_symbol_id: from_id.to_string(),
-                        target_name: first_txt.to_string(),
-                        qualifier: None,
-                        kind: EdgeKind::Calls,
-                        line,
-                        receiver_chain: None,
-                    });
-                } else if !is_key_or_decl && !prev_is_dot && !env.is_shadowed(first_txt) {
+                    if !local_shadowed.contains(first_txt) {
+                        refs.push(RawRef {
+                            from_symbol_id: from_id.to_string(),
+                            target_name: first_txt.to_string(),
+                            qualifier: None,
+                            kind: EdgeKind::Calls,
+                            line,
+                            receiver_chain: None,
+                        });
+                    }
+                } else if !is_key_or_decl
+                    && !prev_is_dot
+                    && !env.is_shadowed(first_txt)
+                    && !local_shadowed.contains(first_txt)
+                {
                     if first_txt
                         .chars()
                         .next()

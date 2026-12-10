@@ -1,7 +1,7 @@
 use crate::graph::InterfaceImpl;
 use crate::model::{
     Confidence, Edge, EdgeKind, FileExtract, Language, ReceiverStep, RustUseItem, Symbol,
-    SymbolKind,
+    SymbolKind, Visibility,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{HashMap, HashSet};
@@ -22,7 +22,10 @@ impl RustSymFilter {
             SymbolKind::Struct | SymbolKind::Enum | SymbolKind::Type | SymbolKind::Trait
         );
         let is_const = matches!(kind, SymbolKind::Const | SymbolKind::Var);
-        let is_val = matches!(kind, SymbolKind::Function | SymbolKind::Const | SymbolKind::Var);
+        let is_val = matches!(
+            kind,
+            SymbolKind::Function | SymbolKind::Const | SymbolKind::Var
+        );
         match self {
             RustSymFilter::TypesOnly => is_type,
             RustSymFilter::ValuesOnly => is_val,
@@ -116,9 +119,7 @@ pub fn discover_cargo_crates_from_manifests(
         };
         by_dir.insert(dir, content.as_str());
     }
-    discover_cargo_crates_with_loader(extracts, |dir| {
-        by_dir.get(dir).map(|s| (*s).to_string())
-    })
+    discover_cargo_crates_with_loader(extracts, |dir| by_dir.get(dir).map(|s| (*s).to_string()))
 }
 
 fn discover_cargo_crates_with_loader<F>(
@@ -1714,6 +1715,22 @@ impl<'a> RustTypeIndex<'a> {
         false
     }
 
+    /// Enforce Rust crate-boundary visibility: Private and Internal (pub(crate)/pub(super)/pub(in ...))
+    /// symbols are never visible to callers in a different Cargo crate.
+    pub fn is_visible_from_file(&self, caller_file: &str, sym: &Symbol) -> bool {
+        if sym.visibility == Visibility::Public {
+            return true;
+        }
+        match (
+            self.file_to_crate_root.get(caller_file),
+            self.file_to_crate_root.get(sym.file.as_str()),
+        ) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     fn push_module_candidates(&self, base_dir: &str, rest: &[&str], out: &mut Vec<String>) {
         let join_dir = |a: &str, b: &str| -> String {
             match (a.is_empty(), b.is_empty()) {
@@ -2039,8 +2056,7 @@ impl<'a> RustTypeIndex<'a> {
             }
         }
         for mf in self.resolve_module_files(base_file, &mod_segs) {
-            for hit in
-                self.resolve_symbol_in_module(&mf, sym_name, filter, symbols, depth, visited)
+            for hit in self.resolve_symbol_in_module(&mf, sym_name, filter, symbols, depth, visited)
             {
                 push_unique(out, hit);
             }
@@ -2203,9 +2219,9 @@ impl<'a> RustTypeIndex<'a> {
         if let Some(ids) = self.file_non_method_syms.get(&(caller_file, target_name)) {
             for id in ids {
                 if sym_in_scope(id)
-                    && symbols.get(id).is_some_and(|s| {
-                        filter.matches(s.kind) && (!s.is_test || caller_is_test)
-                    })
+                    && symbols
+                        .get(id)
+                        .is_some_and(|s| filter.matches(s.kind) && (!s.is_test || caller_is_test))
                 {
                     push_unique(&mut out, id.clone());
                 }
@@ -2399,9 +2415,7 @@ impl<'a> RustTypeIndex<'a> {
         let mut alias_paths: Vec<Vec<&str>> = Vec::new();
         if let Some(uses) = self.file_uses_by_local.get(&(caller_file, raw_segs[0])) {
             for u in uses {
-                if u.mod_scope == caller_scope
-                    && (!u.is_test || caller_is_test)
-                {
+                if u.mod_scope == caller_scope && (!u.is_test || caller_is_test) {
                     let mut expanded: Vec<&str> = u
                         .target_path
                         .split("::")
@@ -3631,9 +3645,7 @@ pub fn resolve_rust_module_qualified(
             .filter(|id| {
                 symbols
                     .get(*id)
-                    .map(|s| {
-                        filter.matches(s.kind) && symbol_matches_rust_mod_qual(s, qual)
-                    })
+                    .map(|s| filter.matches(s.kind) && symbol_matches_rust_mod_qual(s, qual))
                     .unwrap_or(false)
             })
             .cloned()
@@ -3652,9 +3664,7 @@ pub fn resolve_rust_module_qualified(
             .filter(|id| {
                 symbols
                     .get(*id)
-                    .map(|s| {
-                        filter.matches(s.kind) && symbol_matches_rust_mod_qual(s, qual)
-                    })
+                    .map(|s| filter.matches(s.kind) && symbol_matches_rust_mod_qual(s, qual))
                     .unwrap_or(false)
             })
             .cloned()
@@ -3760,8 +3770,22 @@ pub(crate) fn materialize_rust_trait_and_macro_edges(
                             matches!(s.kind, SymbolKind::Method | SymbolKind::Const)
                         }) {
                             let line = symbols.get(mid).map(|s| s.span.start_line).unwrap_or(1);
-                            push_edge(mid, &tr_id, EdgeKind::TypeRef, Confidence::Resolved, &ext.file, line);
-                            push_edge(mid, &tid, EdgeKind::TypeRef, Confidence::Resolved, &ext.file, line);
+                            push_edge(
+                                mid,
+                                &tr_id,
+                                EdgeKind::TypeRef,
+                                Confidence::Resolved,
+                                &ext.file,
+                                line,
+                            );
+                            push_edge(
+                                mid,
+                                &tid,
+                                EdgeKind::TypeRef,
+                                Confidence::Resolved,
+                                &ext.file,
+                                line,
+                            );
                         }
                     }
                     interface_impls.push(InterfaceImpl {

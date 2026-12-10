@@ -4,17 +4,13 @@ use kagami::config::{
     KagamiConfig, MultiRootError, load_allowlist, resolve_path_filters, resolve_target_root,
     shell_quote_arg,
 };
-use kagami::graph::blast::{
-    analyze_blast_radius, analyze_blast_snapshot, BlastOptions, Direction,
-};
-use kagami::graph::dead::{
-    analyze_dead, analyze_dead_snapshot, DeadKinds, DeadOptions, DeadScope,
-};
-use kagami::graph::scip::{apply_scip_overlay, load_scip_file};
 use kagami::graph::CodeGraph;
-use kagami::ir::similar::{find_similar_from_sig_cache, SimilarOptions};
+use kagami::graph::blast::{BlastOptions, Direction, analyze_blast_radius, analyze_blast_snapshot};
+use kagami::graph::dead::{DeadKinds, DeadOptions, DeadScope, analyze_dead, analyze_dead_snapshot};
+use kagami::graph::scip::{apply_scip_overlay, load_scip_file};
+use kagami::ir::similar::{SimilarOptions, find_similar_from_sig_cache};
 use kagami::model::{Confidence, Language};
-use kagami::output::{render_blast, render_dead, render_similar, Format};
+use kagami::output::{Format, render_blast, render_dead, render_similar};
 use kagami::walker::{discover_files, discover_files_with_filter, discover_files_with_focus};
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -109,6 +105,7 @@ enum CliDeadKinds {
     Callables,
     Types,
     Docs,
+    Code,
     All,
 }
 
@@ -118,6 +115,7 @@ impl From<CliDeadKinds> for DeadKinds {
             CliDeadKinds::Callables => DeadKinds::Callables,
             CliDeadKinds::Types => DeadKinds::Types,
             CliDeadKinds::Docs => DeadKinds::Docs,
+            CliDeadKinds::Code => DeadKinds::Code,
             CliDeadKinds::All => DeadKinds::All,
         }
     }
@@ -187,7 +185,7 @@ enum Commands {
         /// Minimum confidence level to report (heuristic, resolved, exact)
         #[arg(long = "min-confidence", value_enum, default_value = "heuristic")]
         min_confidence: CliConfidence,
-        /// Symbol kinds to report (callables, types, docs, all; defaults to callables, or docs when --lang md is passed)
+        /// Symbol kinds to report (callables, types, docs, code, all; defaults to code, or docs when --lang md is passed)
         #[arg(long, value_enum)]
         kinds: Option<CliDeadKinds>,
         /// Max rows in markdown output (0 = unlimited)
@@ -391,7 +389,12 @@ fn build_multi_root_commands(
                         if tok.starts_with('-') {
                             if matches!(
                                 tok.as_str(),
-                                "--depth" | "--direction" | "--limit" | "--format" | "--cache-dir" | "--scip"
+                                "--depth"
+                                    | "--direction"
+                                    | "--limit"
+                                    | "--format"
+                                    | "--cache-dir"
+                                    | "--scip"
                             ) {
                                 j += 2;
                             } else {
@@ -577,7 +580,7 @@ fn main() -> Result<()> {
                         DeadKinds::Docs
                     }
                     Some(ls) if ls.contains(&Language::Markdown) => DeadKinds::All,
-                    _ => DeadKinds::Callables,
+                    _ => DeadKinds::Code,
                 },
             };
             let allow_path = allowlist
@@ -639,8 +642,15 @@ fn main() -> Result<()> {
             };
             if prof {
                 let t_dead = t0.elapsed() - t_pre_dead;
-                eprintln!("[profile] discover_files: {:.3}s ({} files)", t_walk.as_secs_f64(), files.len());
-                eprintln!("[profile] CodeGraph::build total: {:.3}s", (t_build - t_walk).as_secs_f64());
+                eprintln!(
+                    "[profile] discover_files: {:.3}s ({} files)",
+                    t_walk.as_secs_f64(),
+                    files.len()
+                );
+                eprintln!(
+                    "[profile] CodeGraph::build total: {:.3}s",
+                    (t_build - t_walk).as_secs_f64()
+                );
                 eprintln!("[profile] analyze_dead (RTA): {:.3}s", t_dead.as_secs_f64());
                 eprintln!("[profile] total wall: {:.3}s", t0.elapsed().as_secs_f64());
             }
@@ -702,7 +712,11 @@ fn main() -> Result<()> {
                     "[profile] load_ir_signatures: {:.3}s",
                     (t_load - t_walk).as_secs_f64()
                 );
-                eprintln!("[profile] find_similar: {:.3}s ({} pairs)", t_sim.as_secs_f64(), pairs.len());
+                eprintln!(
+                    "[profile] find_similar: {:.3}s ({} pairs)",
+                    t_sim.as_secs_f64(),
+                    pairs.len()
+                );
                 eprintln!("[profile] total wall: {:.3}s", t0.elapsed().as_secs_f64());
             }
             print!("{}", render_similar(&pairs, fmt)?);
