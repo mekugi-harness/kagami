@@ -7,11 +7,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
-pub const PARSER_VERSION: u32 = 19;
+pub const PARSER_VERSION: u32 = 20;
 
 const CACHE_MAGIC: &[u8; 8] = b"KAGAMI02";
 const MANIFEST_MAGIC: &[u8; 8] = b"KAGAMIM2";
@@ -72,10 +72,7 @@ pub fn checkout_cache_dir(root: &Path, base_dir: &Path) -> PathBuf {
     let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let canon_str = canon.to_string_lossy();
     let hash = blake3::hash(canon_str.as_bytes()).to_hex();
-    let raw_name = canon
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("repo");
+    let raw_name = canon.file_name().and_then(|s| s.to_str()).unwrap_or("repo");
     let sanitized: String = raw_name
         .chars()
         .map(|c| {
@@ -647,7 +644,12 @@ impl CacheStore {
         Self::write_atomic_in(&self.dir, target, bytes);
     }
 
-    fn shared_blob_path(&self, rel_path: &str, lang: Language, blake3_hash: &str) -> Option<PathBuf> {
+    fn shared_blob_path(
+        &self,
+        rel_path: &str,
+        lang: Language,
+        blake3_hash: &str,
+    ) -> Option<PathBuf> {
         let base = self.shared_blobs_dir.as_ref()?;
         let mut h = blake3::Hasher::new();
         h.update(&PARSER_VERSION.to_le_bytes());

@@ -1,6 +1,6 @@
-use std::collections::HashMap;
-use serde::{Deserialize, Serialize};
 use crate::ir::IrFunc;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -73,6 +73,7 @@ pub enum SymbolKind {
 #[serde(rename_all = "snake_case")]
 pub enum Visibility {
     Public,
+    Internal,
     Private,
 }
 
@@ -135,10 +136,7 @@ pub enum ReceiverStep {
     /// Struct field (or embedded field) access on the current type.
     Field(String),
     /// Method call on the current type returning result at result_index.
-    MethodCall {
-        name: String,
-        result_index: usize,
-    },
+    MethodCall { name: String, result_index: usize },
     /// Element access via indexing (x[i]) or range iteration on a slice/array/map.
     Elem,
     /// Tuple element projection (e.g. `let (a, b) = pair;` or `if let Some((_, setup)) = opt`).

@@ -1,9 +1,9 @@
 use crate::cache::GraphSnapshot;
 use crate::config::matches_path_scope;
-use crate::graph::bridges::is_virtual_kind;
 use crate::graph::CodeGraph;
+use crate::graph::bridges::is_virtual_kind;
 use crate::lang::markdown::is_test_markdown_path;
-use crate::model::{Confidence, EdgeKind, Language, Span, SymbolKind};
+use crate::model::{Confidence, EdgeKind, Language, Span, SymbolKind, Visibility};
 use globset::GlobSet;
 use rustc_hash::FxHashMap;
 use serde::Serialize;
@@ -17,10 +17,11 @@ pub enum DeadScope {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DeadKinds {
-    #[default]
     Callables,
     Types,
     Docs,
+    #[default]
+    Code,
     All,
 }
 
@@ -28,10 +29,7 @@ impl DeadKinds {
     pub fn matches(self, kind: SymbolKind) -> bool {
         let is_callable = matches!(
             kind,
-            SymbolKind::Function
-                | SymbolKind::Method
-                | SymbolKind::Recipe
-                | SymbolKind::Component
+            SymbolKind::Function | SymbolKind::Method | SymbolKind::Recipe | SymbolKind::Component
         );
         let is_type_or_val = matches!(
             kind,
@@ -48,6 +46,7 @@ impl DeadKinds {
             DeadKinds::Callables => is_callable,
             DeadKinds::Types => is_type_or_val,
             DeadKinds::Docs => is_doc,
+            DeadKinds::Code => is_callable || is_type_or_val,
             DeadKinds::All => is_callable || is_type_or_val || is_doc,
         }
     }
@@ -81,7 +80,7 @@ impl Default for DeadOptions {
             path_filter: None,
             exact_paths: None,
             min_confidence: Confidence::Heuristic,
-            kinds: DeadKinds::Callables,
+            kinds: DeadKinds::Code,
         }
     }
 }
@@ -133,7 +132,9 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
             && (opts.allowlist.contains(&sym.name)
                 || opts.allowlist.contains(&sym.qualified_name)
                 || opts.allowlist.contains(&sym.file)
-                || opts.allowlist.contains(&format!("{}:{}", sym.file, sym.name)));
+                || opts
+                    .allowlist
+                    .contains(&format!("{}:{}", sym.file, sym.name)));
         let is_root = sym.is_entrypoint
             || is_allowlisted
             || is_virtual_kind(sym.kind)
@@ -311,7 +312,10 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
                                 if !is_doc
                                     && (e.kind == EdgeKind::DocRef
                                         || (src.lang == Language::Markdown
-                                            && matches!(e.kind, EdgeKind::WireRpc | EdgeKind::CliExec)))
+                                            && matches!(
+                                                e.kind,
+                                                EdgeKind::WireRpc | EdgeKind::CliExec
+                                            )))
                                 {
                                     return false;
                                 }
@@ -364,15 +368,18 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
             "unreachable_cluster".to_string()
         };
 
-        dead_list.push(DeadSymbol {
-            symbol: sym.qualified_name.clone(),
-            kind: sym.kind,
-            lang: sym.lang,
-            file: sym.file.clone(),
-            span: sym.span,
-            reason,
-            confidence,
-        });
+        dead_list.push((
+            dead_visibility_tier(sym.visibility),
+            DeadSymbol {
+                symbol: sym.qualified_name.clone(),
+                kind: sym.kind,
+                lang: sym.lang,
+                file: sym.file.clone(),
+                span: sym.span,
+                reason,
+                confidence,
+            },
+        ));
     }
 
     // 4. Markdown broken links/anchors and stale code references (ADR-0004 §3.B)
@@ -406,18 +413,21 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
             {
                 continue;
             }
-            dead_list.push(DeadSymbol {
-                symbol: link.target.clone(),
-                kind: SymbolKind::Document,
-                lang: Language::Markdown,
-                file: link.file.clone(),
-                span: Span {
-                    start_line: link.line,
-                    end_line: link.line,
+            dead_list.push((
+                0,
+                DeadSymbol {
+                    symbol: link.target.clone(),
+                    kind: SymbolKind::Document,
+                    lang: Language::Markdown,
+                    file: link.file.clone(),
+                    span: Span {
+                        start_line: link.line,
+                        end_line: link.line,
+                    },
+                    reason: link.reason.clone(),
+                    confidence: link.confidence,
                 },
-                reason: link.reason.clone(),
-                confidence: link.confidence,
-            });
+            ));
         }
 
         // For stale_ref precision under --scope prod, compute code symbols reachable from
@@ -472,23 +482,26 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
                 continue;
             }
             if seen_stale.insert((src_sym.id.clone(), dst_sym.id.clone())) {
-                dead_list.push(DeadSymbol {
-                    symbol: format!("{} -> {}", src_sym.qualified_name, dst_sym.qualified_name),
-                    kind: src_sym.kind,
-                    lang: Language::Markdown,
-                    file: src_sym.file.clone(),
-                    span: Span {
-                        start_line: edge.line,
-                        end_line: edge.line,
+                dead_list.push((
+                    0,
+                    DeadSymbol {
+                        symbol: format!("{} -> {}", src_sym.qualified_name, dst_sym.qualified_name),
+                        kind: src_sym.kind,
+                        lang: Language::Markdown,
+                        file: src_sym.file.clone(),
+                        span: Span {
+                            start_line: edge.line,
+                            end_line: edge.line,
+                        },
+                        reason: "stale_ref".to_string(),
+                        confidence: conf,
                     },
-                    reason: "stale_ref".to_string(),
-                    confidence: conf,
-                });
+                ));
             }
         }
     }
 
-    sort_dead_symbols(&mut dead_list);
+    let dead_list = sort_dead_symbols(dead_list);
 
     DeadReport {
         total_symbols: graph.symbols.len(),
@@ -512,7 +525,9 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
             && (opts.allowlist.contains(&sym.name)
                 || opts.allowlist.contains(&sym.qualified_name)
                 || opts.allowlist.contains(&sym.file)
-                || opts.allowlist.contains(&format!("{}:{}", sym.file, sym.name)));
+                || opts
+                    .allowlist
+                    .contains(&format!("{}:{}", sym.file, sym.name)));
         let is_root = sym.is_entrypoint
             || is_allowlisted
             || is_virtual_kind(sym.kind)
@@ -700,15 +715,18 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
             "unreachable_cluster".to_string()
         };
 
-        dead_list.push(DeadSymbol {
-            symbol: sym.qualified_name.clone(),
-            kind: sym.kind,
-            lang: sym.lang,
-            file: sym.file.clone(),
-            span: sym.span,
-            reason,
-            confidence,
-        });
+        dead_list.push((
+            dead_visibility_tier(sym.visibility),
+            DeadSymbol {
+                symbol: sym.qualified_name.clone(),
+                kind: sym.kind,
+                lang: sym.lang,
+                file: sym.file.clone(),
+                span: sym.span,
+                reason,
+                confidence,
+            },
+        ));
     }
 
     if opts.kinds.includes_docs()
@@ -741,18 +759,21 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
             {
                 continue;
             }
-            dead_list.push(DeadSymbol {
-                symbol: link.target.clone(),
-                kind: SymbolKind::Document,
-                lang: Language::Markdown,
-                file: link.file.clone(),
-                span: Span {
-                    start_line: link.line,
-                    end_line: link.line,
+            dead_list.push((
+                0,
+                DeadSymbol {
+                    symbol: link.target.clone(),
+                    kind: SymbolKind::Document,
+                    lang: Language::Markdown,
+                    file: link.file.clone(),
+                    span: Span {
+                        start_line: link.line,
+                        end_line: link.line,
+                    },
+                    reason: link.reason.clone(),
+                    confidence: link.confidence,
                 },
-                reason: link.reason.clone(),
-                confidence: link.confidence,
-            });
+            ));
         }
 
         let live_from_tests = if opts.scope == DeadScope::Prod {
@@ -800,23 +821,26 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
                 continue;
             }
             if seen_stale.insert((src_idx, dst_idx)) {
-                dead_list.push(DeadSymbol {
-                    symbol: format!("{} -> {}", src_sym.qualified_name, dst_sym.qualified_name),
-                    kind: src_sym.kind,
-                    lang: Language::Markdown,
-                    file: src_sym.file.clone(),
-                    span: Span {
-                        start_line: ce.line as usize,
-                        end_line: ce.line as usize,
+                dead_list.push((
+                    0,
+                    DeadSymbol {
+                        symbol: format!("{} -> {}", src_sym.qualified_name, dst_sym.qualified_name),
+                        kind: src_sym.kind,
+                        lang: Language::Markdown,
+                        file: src_sym.file.clone(),
+                        span: Span {
+                            start_line: ce.line as usize,
+                            end_line: ce.line as usize,
+                        },
+                        reason: "stale_ref".to_string(),
+                        confidence: conf,
                     },
-                    reason: "stale_ref".to_string(),
-                    confidence: conf,
-                });
+                ));
             }
         }
     }
 
-    sort_dead_symbols(&mut dead_list);
+    let dead_list = sort_dead_symbols(dead_list);
 
     DeadReport {
         total_symbols: n,
@@ -919,15 +943,24 @@ fn dead_reason_rank(reason: &str) -> u8 {
     }
 }
 
-/// Sorts dead symbols by confidence descending, then unreferenced ahead of
-/// unreachable_cluster within each confidence tier, then file/line/symbol.
-fn sort_dead_symbols(dead_list: &mut [DeadSymbol]) {
-    dead_list.sort_by(|a, b| {
-        b.confidence
-            .cmp(&a.confidence)
+fn dead_visibility_tier(vis: Visibility) -> u8 {
+    match vis {
+        Visibility::Private | Visibility::Internal => 0,
+        Visibility::Public => 1,
+    }
+}
+
+/// Sorts dead symbols so crate-local items (Private/Internal) rank ahead of Public library
+/// exports, then by confidence descending, reason rank, file, start_line, and symbol.
+fn sort_dead_symbols(mut dead_list: Vec<(u8, DeadSymbol)>) -> Vec<DeadSymbol> {
+    dead_list.sort_by(|(vis_a, a), (vis_b, b)| {
+        vis_a
+            .cmp(vis_b)
+            .then_with(|| b.confidence.cmp(&a.confidence))
             .then_with(|| dead_reason_rank(&a.reason).cmp(&dead_reason_rank(&b.reason)))
             .then_with(|| a.file.cmp(&b.file))
             .then_with(|| a.span.start_line.cmp(&b.span.start_line))
             .then_with(|| a.symbol.cmp(&b.symbol))
     });
+    dead_list.into_iter().map(|(_, s)| s).collect()
 }

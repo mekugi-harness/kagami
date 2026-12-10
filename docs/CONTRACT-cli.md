@@ -31,7 +31,7 @@ Returns symbols with no reachable call site (and, for Markdown docs, orphaned do
 - `--allowlist <path>`: Allowlist file (auto-detects `.deadcode-allowlist` at the effective repo root if present; when re-rooted to a nested worktree or submodule, an explicit relative `--allowlist` that exists under the original `--root` takes precedence before falling back to the nested root).
 - `--include-clusters`: Also report unreachable call cycles (`unreachable_cluster`, default: `true`).
 - `--min-confidence <heuristic|resolved|exact>`: Minimum confidence level to report (default: `heuristic`; use `resolved` to filter out dynamic-dispatch / interface / trait `Heuristic` candidates; `dead` emits `Heuristic`, `Resolved`, and `Exact` findings such as broken Markdown links/anchors).
-- `--kinds <callables|types|docs|all>`: Symbol kinds to report (default: `callables`, reporting functions, methods, recipes, and components; `types` reports types, structs, interfaces, enums, traits, consts, and vars; `docs` reports orphaned Markdown `Document`s (`unreferenced`/`unreachable_cluster`), `broken_link`/`broken_anchor`, and `stale_ref` findings; `all` reports all categories).
+- `--kinds <callables|types|docs|code|all>`: Symbol kinds to report (default: `code`, reporting both `callables` and `types` while excluding Markdown docs; `callables` reports functions, methods, recipes, and components; `types` reports types, structs, interfaces, enums, traits, consts, and vars; `docs` reports orphaned Markdown `Document`s (`unreferenced`/`unreachable_cluster`), `broken_link`/`broken_anchor`, and `stale_ref` findings; `all` reports all categories).
 - `--format <md|json>`: Output format (default: `md`).
 
 ### 3. `kagami similar`
