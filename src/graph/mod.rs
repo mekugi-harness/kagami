@@ -913,6 +913,9 @@ impl CodeGraph {
 
         for ext in &extracts {
             for sym in &ext.symbols {
+                if matches!(sym.kind, SymbolKind::Field | SymbolKind::Variant) {
+                    continue;
+                }
                 by_file_name
                     .entry((ext.file.as_str(), sym.name.as_str()))
                     .or_insert_with(|| sym.id.clone());
@@ -2664,6 +2667,92 @@ fn resolve_ref(
     // 0. Direct symbol ID match (e.g. Svelte component -> <module> script block)
     if r.qualifier.is_none() && symbols.contains_key(&r.target_name) {
         return vec![(r.target_name.clone(), Confidence::Resolved)];
+    }
+
+    // 0a. Rust struct field reads and enum variant constructions (strictly typed or crate-scoped)
+    if ext.lang == Language::Rust && r.kind == EdgeKind::FieldRead {
+        let caller_is_test = symbols
+            .get(&r.from_symbol_id)
+            .map(|s| s.is_test)
+            .unwrap_or(false);
+        if let Some(ref chain) = r.receiver_chain {
+            let resolved_targets: Vec<String> = rust_index
+                .resolve_receiver_chains(
+                    ext,
+                    &r.from_symbol_id,
+                    chain,
+                    by_file_name,
+                    by_pkg_name,
+                    symbols,
+                )
+                .into_iter()
+                .filter_map(|(tid, depth)| if depth == 0 { Some(tid) } else { None })
+                .collect();
+            if !resolved_targets.is_empty() {
+                let mut hits: Vec<(String, Confidence)> = Vec::new();
+                let mut seen_ids: FxHashSet<String> = FxHashSet::default();
+                let mut has_concrete_struct = false;
+                for target_type_id in &resolved_targets {
+                    if symbols
+                        .get(target_type_id.as_str())
+                        .is_some_and(|s| s.kind == SymbolKind::Struct)
+                    {
+                        has_concrete_struct = true;
+                    }
+                    for fid in rust_index.lookup_fields_on_type(
+                        target_type_id,
+                        &r.target_name,
+                        caller_is_test,
+                        symbols,
+                    ) {
+                        if seen_ids.insert(fid.clone()) {
+                            hits.push((fid, Confidence::Resolved));
+                        }
+                    }
+                }
+                if !hits.is_empty() || has_concrete_struct {
+                    return hits;
+                }
+            }
+        }
+        let fallback = rust_index.lookup_fields_in_crate(
+            &ext.file,
+            &ext.package_or_module,
+            &r.target_name,
+            caller_is_test,
+            symbols,
+        );
+        return fallback
+            .into_iter()
+            .map(|id| (id, Confidence::Heuristic))
+            .collect();
+    }
+    if ext.lang == Language::Rust && r.kind == EdgeKind::VariantConstruct {
+        let caller_is_test = symbols
+            .get(&r.from_symbol_id)
+            .map(|s| s.is_test)
+            .unwrap_or(false);
+        if let Some(ref qual) = r.qualifier {
+            return rust_index.resolve_qualified_variant(
+                &ext.file,
+                &ext.package_or_module,
+                &ext.imports,
+                &r.from_symbol_id,
+                qual,
+                &r.target_name,
+                caller_is_test,
+                symbols,
+            );
+        }
+        return rust_index.resolve_bare_variant(
+            &ext.file,
+            &ext.package_or_module,
+            &ext.imports,
+            &r.from_symbol_id,
+            &r.target_name,
+            caller_is_test,
+            symbols,
+        );
     }
 
     // 0b. Precise Go receiver/field/method-return chain resolution

@@ -524,6 +524,9 @@ pub struct RustTypeIndex<'a> {
     inherent_methods_by_type: HashMap<String, HashMap<String, Vec<String>>>,
     trait_methods_by_type: HashMap<String, HashMap<String, Vec<String>>>,
     test_methods_by_type: HashMap<String, HashMap<String, Vec<String>>>,
+    fields_by_type: HashMap<String, HashMap<String, Vec<String>>>,
+    fields_by_crate_name: HashMap<(String, String), Vec<String>>,
+    variants_by_enum: HashMap<String, HashMap<String, Vec<String>>>,
     raw_struct_fields: HashMap<String, HashMap<String, String>>,
     /// Wrapper type ID -> already-resolved Deref target type IDs (resolved in impl Deref scope).
     deref_target_ids: HashMap<String, Vec<String>>,
@@ -761,7 +764,11 @@ impl<'a> RustTypeIndex<'a> {
             for sym in &ext.symbols {
                 let is_assoc_type =
                     sym.kind == SymbolKind::Type && sym.qualified_name.contains("::");
-                if sym.kind != SymbolKind::Method && !is_assoc_type {
+                if !matches!(
+                    sym.kind,
+                    SymbolKind::Method | SymbolKind::Field | SymbolKind::Variant
+                ) && !is_assoc_type
+                {
                     file_non_method_syms
                         .entry((ext.file.as_str(), sym.name.as_str()))
                         .or_default()
@@ -937,6 +944,9 @@ impl<'a> RustTypeIndex<'a> {
             inherent_methods_by_type: HashMap::new(),
             trait_methods_by_type: HashMap::new(),
             test_methods_by_type: HashMap::new(),
+            fields_by_type: HashMap::new(),
+            fields_by_crate_name: HashMap::new(),
+            variants_by_enum: HashMap::new(),
             raw_struct_fields,
             deref_target_ids: HashMap::new(),
             func_return_types,
@@ -1001,6 +1011,71 @@ impl<'a> RustTypeIndex<'a> {
                             .push(sym.id.clone());
                     }
                 }
+            }
+        }
+
+        // Index Rust struct fields and enum variants onto their owning struct/enum and crate.
+        for sym in symbols.values() {
+            if sym.lang != Language::Rust
+                || !matches!(sym.kind, SymbolKind::Field | SymbolKind::Variant)
+            {
+                continue;
+            }
+            let Some((owner_name, _)) = sym.qualified_name.split_once("::") else {
+                continue;
+            };
+            let expected_owner_kind = if sym.kind == SymbolKind::Field {
+                SymbolKind::Struct
+            } else {
+                SymbolKind::Enum
+            };
+            let owner_id = idx
+                .types_by_file_name
+                .get(&(sym.file.as_str(), owner_name))
+                .and_then(|cands| {
+                    cands
+                        .iter()
+                        .find(|id| {
+                            symbols.get(id.as_str()).is_some_and(|o| {
+                                o.kind == expected_owner_kind
+                                    && o.span.start_line <= sym.span.start_line
+                                    && sym.span.end_line <= o.span.end_line
+                            })
+                        })
+                        .or_else(|| {
+                            cands.iter().find(|id| {
+                                symbols
+                                    .get(id.as_str())
+                                    .is_some_and(|o| o.kind == expected_owner_kind)
+                            })
+                        })
+                })
+                .cloned();
+            if sym.kind == SymbolKind::Field {
+                if let Some(oid) = owner_id {
+                    idx.fields_by_type
+                        .entry(oid)
+                        .or_default()
+                        .entry(sym.name.clone())
+                        .or_default()
+                        .push(sym.id.clone());
+                }
+                let crate_key = idx
+                    .file_to_crate_root
+                    .get(sym.file.as_str())
+                    .map(String::as_str)
+                    .unwrap_or(sym.package_or_module.as_str());
+                idx.fields_by_crate_name
+                    .entry((crate_key.to_string(), sym.name.clone()))
+                    .or_default()
+                    .push(sym.id.clone());
+            } else if let Some(oid) = owner_id {
+                idx.variants_by_enum
+                    .entry(oid)
+                    .or_default()
+                    .entry(sym.name.clone())
+                    .or_default()
+                    .push(sym.id.clone());
             }
         }
 
@@ -2747,6 +2822,257 @@ impl<'a> RustTypeIndex<'a> {
         caller_is_test: bool,
     ) -> Vec<String> {
         self.lookup_methods_on_type_inner(type_id, method_name, caller_is_test, true)
+    }
+
+    /// Look up struct field symbols on a concrete type (following Deref targets).
+    pub fn lookup_fields_on_type(
+        &self,
+        type_id: &str,
+        field_name: &str,
+        caller_is_test: bool,
+        symbols: &HashMap<String, Symbol>,
+    ) -> Vec<String> {
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut queue: std::collections::VecDeque<(String, usize)> =
+            std::collections::VecDeque::from([(type_id.to_string(), 0usize)]);
+        while let Some((curr_id, depth)) = queue.pop_front() {
+            if depth > 4 || !visited.insert(curr_id.clone()) {
+                continue;
+            }
+            if let Some(ids) = self
+                .fields_by_type
+                .get(&curr_id)
+                .and_then(|m| m.get(field_name))
+            {
+                let matched: Vec<String> = ids
+                    .iter()
+                    .filter(|id| {
+                        symbols
+                            .get(id.as_str())
+                            .is_some_and(|s| !s.is_test || caller_is_test)
+                    })
+                    .cloned()
+                    .collect();
+                if !matched.is_empty() {
+                    return matched;
+                }
+            }
+            if let Some(targets) = self.deref_target_ids.get(&curr_id) {
+                for next_id in targets {
+                    queue.push_back((next_id.clone(), depth + 1));
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    /// Crate-scoped fallback for Rust field reads when receiver type cannot be resolved.
+    pub fn lookup_fields_in_crate(
+        &self,
+        caller_file: &str,
+        caller_pkg: &str,
+        field_name: &str,
+        caller_is_test: bool,
+        symbols: &HashMap<String, Symbol>,
+    ) -> Vec<String> {
+        let crate_key = self
+            .file_to_crate_root
+            .get(caller_file)
+            .map(String::as_str)
+            .unwrap_or(caller_pkg);
+        let Some(ids) = self
+            .fields_by_crate_name
+            .get(&(crate_key.to_string(), field_name.to_string()))
+        else {
+            return Vec::new();
+        };
+        ids.iter()
+            .filter(|id| {
+                symbols
+                    .get(id.as_str())
+                    .is_some_and(|s| !s.is_test || caller_is_test)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Look up enum variant symbols on an enum type ID.
+    pub fn lookup_variants_on_enum(
+        &self,
+        enum_id: &str,
+        variant_name: &str,
+        caller_is_test: bool,
+        symbols: &HashMap<String, Symbol>,
+    ) -> Vec<String> {
+        let Some(ids) = self
+            .variants_by_enum
+            .get(enum_id)
+            .and_then(|m| m.get(variant_name))
+        else {
+            return Vec::new();
+        };
+        ids.iter()
+            .filter(|id| {
+                symbols
+                    .get(id.as_str())
+                    .is_some_and(|s| !s.is_test || caller_is_test)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Resolve a qualified enum variant construction (e.g. Enum::V, super::Enum::V, mod::Enum::V).
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_qualified_variant(
+        &self,
+        caller_file: &str,
+        caller_pkg: &str,
+        caller_imports: &[String],
+        caller_id: &str,
+        qual: &str,
+        variant_name: &str,
+        caller_is_test: bool,
+        symbols: &HashMap<String, Symbol>,
+    ) -> Vec<(String, Confidence)> {
+        let tids = self.resolve_direct_types(
+            caller_file,
+            caller_pkg,
+            caller_imports,
+            caller_id,
+            qual,
+            caller_is_test,
+            symbols,
+        );
+        let mut out: Vec<(String, Confidence)> = Vec::new();
+        let mut seen_ids: FxHashSet<String> = FxHashSet::default();
+        for tid in tids {
+            for vid in self.lookup_variants_on_enum(&tid, variant_name, caller_is_test, symbols) {
+                if seen_ids.insert(vid.clone()) {
+                    out.push((vid, Confidence::Resolved));
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+        // Fallback for submodule-relative paths (e.g. super::ConnectionFailure::Disconnected)
+        // or when a same-named struct shadowed the enum in resolve_direct_types: search enums
+        // strictly within the caller's crate.
+        let enum_base = qual.rsplit("::").next().unwrap_or(qual);
+        let crate_key = self
+            .file_to_crate_root
+            .get(caller_file)
+            .map(String::as_str)
+            .unwrap_or(caller_pkg);
+        if let Some(cands) = self
+            .types_by_pkg_name
+            .get(&(crate_key.to_string(), enum_base))
+        {
+            for tid in cands {
+                if symbols
+                    .get(tid.as_str())
+                    .is_some_and(|s| s.kind == SymbolKind::Enum && (!s.is_test || caller_is_test))
+                {
+                    for vid in
+                        self.lookup_variants_on_enum(tid, variant_name, caller_is_test, symbols)
+                    {
+                        if seen_ids.insert(vid.clone()) {
+                            out.push((vid, Confidence::Resolved));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Resolve an unqualified enum variant construction via use Enum::Variant or use Enum::*.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_bare_variant(
+        &self,
+        caller_file: &str,
+        caller_pkg: &str,
+        caller_imports: &[String],
+        caller_id: &str,
+        variant_name: &str,
+        caller_is_test: bool,
+        symbols: &HashMap<String, Symbol>,
+    ) -> Vec<(String, Confidence)> {
+        let caller_scope = self
+            .symbol_mod_scopes
+            .get(caller_id)
+            .map(String::as_str)
+            .unwrap_or("");
+        let mut out: Vec<(String, Confidence)> = Vec::new();
+        let mut seen: FxHashSet<String> = FxHashSet::default();
+
+        if let Some(uses) = self.file_uses_by_local.get(&(caller_file, variant_name)) {
+            for u in uses {
+                if u.mod_scope != caller_scope || (u.is_test && !caller_is_test) {
+                    continue;
+                }
+                if let Some((enum_path, orig_variant)) = u.target_path.rsplit_once("::") {
+                    let tids = self.resolve_direct_types(
+                        caller_file,
+                        caller_pkg,
+                        caller_imports,
+                        caller_id,
+                        enum_path,
+                        caller_is_test,
+                        symbols,
+                    );
+                    for tid in tids {
+                        for vid in self.lookup_variants_on_enum(
+                            &tid,
+                            orig_variant,
+                            caller_is_test,
+                            symbols,
+                        ) {
+                            if seen.insert(vid.clone()) {
+                                out.push((vid, Confidence::Resolved));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+        if let Some(globs) = self.file_uses_by_local.get(&(caller_file, "*")) {
+            for u in globs {
+                if u.mod_scope != caller_scope || (u.is_test && !caller_is_test) {
+                    continue;
+                }
+                if !u
+                    .target_path
+                    .rsplit("::")
+                    .next()
+                    .is_some_and(|s| s.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+                {
+                    continue;
+                }
+                let tids = self.resolve_direct_types(
+                    caller_file,
+                    caller_pkg,
+                    caller_imports,
+                    caller_id,
+                    &u.target_path,
+                    caller_is_test,
+                    symbols,
+                );
+                for tid in tids {
+                    for vid in
+                        self.lookup_variants_on_enum(&tid, variant_name, caller_is_test, symbols)
+                    {
+                        if seen.insert(vid.clone()) {
+                            out.push((vid, Confidence::Resolved));
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Direct associated-function lookup on a concrete type (no Deref traversal).

@@ -38,6 +38,8 @@ impl DeadKinds {
                 | SymbolKind::Struct
                 | SymbolKind::Enum
                 | SymbolKind::Trait
+                | SymbolKind::Field
+                | SymbolKind::Variant
                 | SymbolKind::Const
                 | SymbolKind::Var
         );
