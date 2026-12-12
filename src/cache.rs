@@ -15,7 +15,7 @@ pub const PARSER_VERSION: u32 = 21;
 
 const CACHE_MAGIC: &[u8; 8] = b"KAGAMI02";
 const MANIFEST_MAGIC: &[u8; 8] = b"KAGAMIM2";
-const GRAPH_MAGIC: &[u8; 8] = b"KAGAMIG2";
+const GRAPH_MAGIC: &[u8; 8] = b"KAGAMIG3";
 const BLOB_MAGIC: &[u8; 8] = b"KAGAMIB1";
 const IR_MANIFEST_MAGIC: &[u8; 8] = b"KAGAMIN1";
 const IR_SIG_MAGIC: &[u8; 8] = b"KAGAMIS1";
@@ -299,6 +299,72 @@ pub struct GraphSnapshot {
     pub unresolved_doc_links: Vec<UnresolvedDocLink>,
     #[serde(default)]
     pub file_doc_refs: Vec<CompactFileDocRef>,
+}
+
+/// Compact query representation. Only this private edge stream can refer
+/// to target lists: the first list has index `graph.symbols.len()`.
+#[derive(Serialize, Deserialize)]
+pub struct QuerySnapshot {
+    pub(crate) graph: GraphSnapshot,
+    pub(crate) field_groups: Vec<Vec<u32>>,
+}
+
+impl QuerySnapshot {
+    pub(crate) fn new(
+        mut graph: GraphSnapshot,
+        targets: Vec<Vec<String>>,
+        reads: Vec<(usize, usize)>,
+    ) -> Self {
+        let field_groups = targets
+            .into_iter()
+            .map(|ids| {
+                ids.into_iter()
+                    .map(|id| {
+                        graph
+                            .symbols
+                            .binary_search_by(|s| s.id.cmp(&id))
+                            .expect("indexed Rust field") as u32
+                    })
+                    .collect()
+            })
+            .collect();
+        for (edge, group) in reads {
+            graph.edges[edge].to = (graph.symbols.len() + group) as u32;
+        }
+        Self {
+            graph,
+            field_groups,
+        }
+    }
+
+    // Public snapshots and SCIP expose individual edges. Merge typed and
+    // ambiguous reads in source order, keeping the first line and confidence.
+    pub(crate) fn expand(mut self) -> GraphSnapshot {
+        if self.field_groups.is_empty() {
+            return self.graph;
+        }
+        let n = self.graph.symbols.len();
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut edges = Vec::new();
+        for edge in self.graph.edges {
+            if edge.kind != EdgeKind::FieldRead {
+                edges.push(edge);
+                continue;
+            }
+            let targets = if (edge.to as usize) < n {
+                std::slice::from_ref(&edge.to)
+            } else {
+                &self.field_groups[edge.to as usize - n]
+            };
+            for &to in targets {
+                if edge.from != to && seen.insert((edge.from, to)) {
+                    edges.push(CompactEdge { to, ..edge.clone() });
+                }
+            }
+        }
+        self.graph.edges = edges;
+        self.graph
+    }
 }
 
 pub struct GraphParts {
@@ -745,13 +811,37 @@ impl CacheStore {
     }
 
     pub fn load_graph(&self) -> Option<GraphSnapshot> {
+        self.load_query_snapshot().map(QuerySnapshot::expand)
+    }
+
+    pub(crate) fn load_query_snapshot(&self) -> Option<QuerySnapshot> {
         let bytes = fs::read(&self.graph_path).ok()?;
-        let snap: GraphSnapshot = Self::decode_framed(&bytes, GRAPH_MAGIC)?;
-        (snap.version == PARSER_VERSION).then_some(snap)
+        let snap: QuerySnapshot = Self::decode_framed(&bytes, GRAPH_MAGIC)?;
+        let n = snap.graph.symbols.len();
+        if snap.graph.version != PARSER_VERSION
+            || snap.field_groups.iter().flatten().any(|&i| i as usize >= n)
+            || snap.graph.edges.iter().any(|e| {
+                e.from as usize >= n
+                    || (e.to as usize >= n
+                        && (e.kind != EdgeKind::FieldRead
+                            || e.to as usize - n >= snap.field_groups.len()))
+            })
+        {
+            return None;
+        }
+        Some(snap)
     }
 
     pub fn save_graph(&self, snapshot: &GraphSnapshot) {
-        if let Some(bytes) = Self::encode_framed(snapshot, GRAPH_MAGIC) {
+        self.save_graph_parts(snapshot, &[]);
+    }
+
+    pub(crate) fn save_query_snapshot(&self, snapshot: &QuerySnapshot) {
+        self.save_graph_parts(&snapshot.graph, &snapshot.field_groups);
+    }
+
+    fn save_graph_parts(&self, graph: &GraphSnapshot, groups: &[Vec<u32>]) {
+        if let Some(bytes) = Self::encode_framed(&(graph, groups), GRAPH_MAGIC) {
             self.write_atomic(&self.graph_path, &bytes);
             self.cleanup_legacy_json();
         }

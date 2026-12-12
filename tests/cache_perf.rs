@@ -146,7 +146,7 @@ fn corrupt_and_stale_version_cache_recovery() {
     fs::write(store.cache_path(), &stale_cache).unwrap();
 
     let mut stale_graph = Vec::new();
-    stale_graph.extend_from_slice(b"KAGAMIG2");
+    stale_graph.extend_from_slice(b"KAGAMIG3");
     stale_graph.extend_from_slice(&(PARSER_VERSION - 1).to_le_bytes());
     stale_graph.extend_from_slice(&[0u8; 16]);
     fs::write(store.graph_path(), &stale_graph).unwrap();
@@ -432,7 +432,7 @@ fn externalized_cache_override_and_zstd_compression() {
     assert_eq!(&raw_cache[..8], b"KAGAMI02");
     assert_eq!(&raw_cache[12..16], &[0x28, 0xB5, 0x2F, 0xFD]);
     let raw_graph = fs::read(store.graph_path()).unwrap();
-    assert_eq!(&raw_graph[..8], b"KAGAMIG2");
+    assert_eq!(&raw_graph[..8], b"KAGAMIG3");
     assert_eq!(&raw_graph[12..16], &[0x28, 0xB5, 0x2F, 0xFD]);
 }
 

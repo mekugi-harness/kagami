@@ -4,10 +4,10 @@ use kagami::config::{
     KagamiConfig, MultiRootError, load_allowlist, resolve_path_filters, resolve_target_root,
     shell_quote_arg,
 };
-use kagami::graph::CodeGraph;
-use kagami::graph::blast::{BlastOptions, Direction, analyze_blast_radius, analyze_blast_snapshot};
-use kagami::graph::dead::{DeadKinds, DeadOptions, DeadScope, analyze_dead, analyze_dead_snapshot};
+use kagami::graph::blast::{BlastOptions, Direction};
+use kagami::graph::dead::{DeadKinds, DeadOptions, DeadScope};
 use kagami::graph::scip::{apply_scip_overlay, load_scip_file};
+use kagami::graph::{CodeGraph, QueryGraph};
 use kagami::ir::similar::{SimilarOptions, find_similar_from_sig_cache};
 use kagami::model::{Confidence, Language};
 use kagami::output::{Format, render_blast, render_dead, render_similar};
@@ -452,6 +452,37 @@ fn main() -> Result<()> {
     let resolved_paths = resolve_path_filters(Some(&root), &target.paths)?;
     let fmt: Format = cli.format.into();
 
+    let build_query = |files: &[kagami::walker::DiscoveredFile],
+                       scoped: bool|
+     -> Result<QueryGraph> {
+        if cli.scip_files.is_empty() {
+            return CodeGraph::build_for_query(&root, files, !cli.no_cache, scoped, &cfg.markdown);
+        }
+        let build = if scoped {
+            CodeGraph::build_for_scoped_graph_with_config
+        } else {
+            CodeGraph::build_for_graph_with_config
+        };
+        Ok(QueryGraph::Full(build(
+            &root,
+            files,
+            !cli.no_cache,
+            &cfg.markdown,
+        )?))
+    };
+    let apply_overlays = |query: &mut QueryGraph| -> Result<()> {
+        if let Some(ref tp) = test_paths {
+            query.apply_test_paths(tp);
+        }
+        if let QueryGraph::Full(graph) = query {
+            for scip_path in &cli.scip_files {
+                let idx = load_scip_file(scip_path)?;
+                apply_scip_overlay(graph, &idx, &root);
+            }
+        }
+        Ok(())
+    };
+
     match cli.command {
         Commands::BlastRadius {
             file_path,
@@ -486,51 +517,11 @@ fn main() -> Result<()> {
                 include_tests: !no_tests,
                 include_docs: !no_docs,
             };
-            let (t_build, t_pre_blast, report_res) = if !cli.no_cache
-                && cli.scip_files.is_empty()
-                && blast_scope.is_none()
-                && let Some(mut snap) =
-                    CodeGraph::try_load_cached_snapshot_with_config(&root, &files, &cfg.markdown)
-            {
-                let tb = t0.elapsed();
-                if let Some(ref tp) = test_paths {
-                    for sym in &mut snap.symbols {
-                        if tp.is_match(&sym.file) {
-                            sym.is_test = true;
-                        }
-                    }
-                }
-                let tp_blast = t0.elapsed();
-                let rep = analyze_blast_snapshot(&snap, &file_path, &symbol_str, &blast_opts);
-                (tb, tp_blast, rep)
-            } else {
-                let mut graph = if blast_scope.is_some() {
-                    CodeGraph::build_for_scoped_graph_with_config(
-                        &root,
-                        &files,
-                        !cli.no_cache,
-                        &cfg.markdown,
-                    )?
-                } else {
-                    CodeGraph::build_for_graph_with_config(
-                        &root,
-                        &files,
-                        !cli.no_cache,
-                        &cfg.markdown,
-                    )?
-                };
-                let tb = t0.elapsed();
-                if let Some(ref tp) = test_paths {
-                    graph.apply_test_paths(tp);
-                }
-                for scip_path in &cli.scip_files {
-                    let idx = load_scip_file(scip_path)?;
-                    apply_scip_overlay(&mut graph, &idx, &root);
-                }
-                let tp_blast = t0.elapsed();
-                let rep = analyze_blast_radius(&graph, &file_path, &symbol_str, &blast_opts);
-                (tb, tp_blast, rep)
-            };
+            let mut query = build_query(&files, blast_scope.is_some())?;
+            let t_build = t0.elapsed();
+            apply_overlays(&mut query)?;
+            let t_pre_blast = t0.elapsed();
+            let report_res = query.blast_radius(&file_path, &symbol_str, &blast_opts);
             let report = match report_res {
                 Ok(r) => r,
                 Err(e) => {
@@ -605,41 +596,11 @@ fn main() -> Result<()> {
                 min_confidence: min_confidence.into(),
                 kinds: effective_kinds,
             };
-            let (t_build, t_pre_dead, report) = if !cli.no_cache
-                && cli.scip_files.is_empty()
-                && let Some(mut snap) =
-                    CodeGraph::try_load_cached_snapshot_with_config(&root, &files, &cfg.markdown)
-            {
-                let tb = t0.elapsed();
-                if let Some(ref tp) = test_paths {
-                    for sym in &mut snap.symbols {
-                        if tp.is_match(&sym.file) {
-                            sym.is_test = true;
-                        }
-                    }
-                }
-                let tp_dead = t0.elapsed();
-                let rep = analyze_dead_snapshot(&snap, &dead_opts);
-                (tb, tp_dead, rep)
-            } else {
-                let mut graph = CodeGraph::build_for_graph_with_config(
-                    &root,
-                    &files,
-                    !cli.no_cache,
-                    &cfg.markdown,
-                )?;
-                let tb = t0.elapsed();
-                if let Some(ref tp) = test_paths {
-                    graph.apply_test_paths(tp);
-                }
-                for scip_path in &cli.scip_files {
-                    let idx = load_scip_file(scip_path)?;
-                    apply_scip_overlay(&mut graph, &idx, &root);
-                }
-                let tp_dead = t0.elapsed();
-                let rep = analyze_dead(&graph, &dead_opts);
-                (tb, tp_dead, rep)
-            };
+            let mut query = build_query(&files, false)?;
+            let t_build = t0.elapsed();
+            apply_overlays(&mut query)?;
+            let t_pre_dead = t0.elapsed();
+            let report = query.dead(&dead_opts);
             if prof {
                 let t_dead = t0.elapsed() - t_pre_dead;
                 eprintln!(

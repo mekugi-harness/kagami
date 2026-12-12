@@ -525,7 +525,7 @@ pub struct RustTypeIndex<'a> {
     trait_methods_by_type: HashMap<String, HashMap<String, Vec<String>>>,
     test_methods_by_type: HashMap<String, HashMap<String, Vec<String>>>,
     fields_by_type: HashMap<String, HashMap<String, Vec<String>>>,
-    fields_by_crate_name: HashMap<(String, String), Vec<String>>,
+    fields_by_crate_name: HashMap<(String, String), FieldCandidates>,
     variants_by_enum: HashMap<String, HashMap<String, Vec<String>>>,
     raw_struct_fields: HashMap<String, HashMap<String, String>>,
     /// Wrapper type ID -> already-resolved Deref target type IDs (resolved in impl Deref scope).
@@ -537,6 +537,12 @@ pub struct RustTypeIndex<'a> {
     cfg_sibling_groups: HashMap<String, Vec<String>>,
     target_roots: FxHashSet<String>,
     target_root_dirs: FxHashSet<String>,
+}
+
+#[derive(Default)]
+struct FieldCandidates {
+    all: Vec<String>,
+    production: Vec<String>,
 }
 
 impl<'a> RustTypeIndex<'a> {
@@ -1065,10 +1071,14 @@ impl<'a> RustTypeIndex<'a> {
                     .get(sym.file.as_str())
                     .map(String::as_str)
                     .unwrap_or(sym.package_or_module.as_str());
-                idx.fields_by_crate_name
+                let fields = idx
+                    .fields_by_crate_name
                     .entry((crate_key.to_string(), sym.name.clone()))
-                    .or_default()
-                    .push(sym.id.clone());
+                    .or_default();
+                fields.all.push(sym.id.clone());
+                if !sym.is_test {
+                    fields.production.push(sym.id.clone());
+                }
             } else if let Some(oid) = owner_id {
                 idx.variants_by_enum
                     .entry(oid)
@@ -2873,27 +2883,23 @@ impl<'a> RustTypeIndex<'a> {
         caller_pkg: &str,
         field_name: &str,
         caller_is_test: bool,
-        symbols: &HashMap<String, Symbol>,
-    ) -> Vec<String> {
+    ) -> &[String] {
         let crate_key = self
             .file_to_crate_root
             .get(caller_file)
             .map(String::as_str)
             .unwrap_or(caller_pkg);
-        let Some(ids) = self
+        let Some(fields) = self
             .fields_by_crate_name
             .get(&(crate_key.to_string(), field_name.to_string()))
         else {
-            return Vec::new();
+            return &[];
         };
-        ids.iter()
-            .filter(|id| {
-                symbols
-                    .get(id.as_str())
-                    .is_some_and(|s| !s.is_test || caller_is_test)
-            })
-            .cloned()
-            .collect()
+        if caller_is_test {
+            &fields.all
+        } else {
+            &fields.production
+        }
     }
 
     /// Look up enum variant symbols on an enum type ID.

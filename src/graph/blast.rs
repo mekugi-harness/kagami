@@ -3,7 +3,7 @@ use crate::graph::CodeGraph;
 use crate::lang::markdown::github_slug;
 use crate::model::{Confidence, EdgeKind, Language, Span, Symbol, SymbolKind, Visibility};
 use anyhow::{Result, bail};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
@@ -528,6 +528,16 @@ pub fn analyze_blast_snapshot(
     symbol_query: &str,
     opts: &BlastOptions,
 ) -> Result<BlastRadiusReport> {
+    analyze_grouped_snapshot(snap, &[], file_path, symbol_query, opts)
+}
+
+pub(super) fn analyze_grouped_snapshot(
+    snap: &GraphSnapshot,
+    field_groups: &[Vec<u32>],
+    file_path: &str,
+    symbol_query: &str,
+    opts: &BlastOptions,
+) -> Result<BlastRadiusReport> {
     let norm_file = file_path.trim_start_matches("./").replace('\\', "/");
     let is_md_query = norm_file.to_ascii_lowercase().ends_with(".md")
         || norm_file.to_ascii_lowercase().ends_with(".markdown");
@@ -670,8 +680,17 @@ pub fn analyze_blast_snapshot(
     let n_syms = snap.symbols.len();
     let need_callers = matches!(opts.direction, Direction::Callers | Direction::Both);
     let need_callees = matches!(opts.direction, Direction::Callees | Direction::Both);
+    let mut groups_by_field = FxHashMap::<u32, Vec<u32>>::default();
     let mut incoming: Vec<Vec<usize>> = if need_callers {
-        vec![Vec::new(); n_syms]
+        for (i, fields) in field_groups.iter().enumerate() {
+            for &field in fields {
+                groups_by_field
+                    .entry(field)
+                    .or_default()
+                    .push((n_syms + i) as u32);
+            }
+        }
+        vec![Vec::new(); n_syms + field_groups.len()]
     } else {
         Vec::new()
     };
@@ -681,7 +700,7 @@ pub fn analyze_blast_snapshot(
         Vec::new()
     };
     for (eidx, ce) in snap.edges.iter().enumerate() {
-        if need_callers && (ce.to as usize) < n_syms {
+        if need_callers && (ce.to as usize) < incoming.len() {
             incoming[ce.to as usize].push(eidx);
         }
         if need_callees && (ce.from as usize) < n_syms {
@@ -844,8 +863,25 @@ pub fn analyze_blast_snapshot(
 
         let dir_str = if dir == DIR_CALLER { "caller" } else { "callee" };
         for &eid in &expanded_ids {
+            let mut merged = Vec::new();
             let edge_indices = if dir == DIR_CALLER {
-                &incoming[eid as usize]
+                let direct = &incoming[eid as usize];
+                if let Some(groups) = groups_by_field.get(&eid) {
+                    for &group in groups {
+                        if visited.insert((group, dir)) {
+                            merged.extend_from_slice(&incoming[group as usize]);
+                        }
+                    }
+                }
+                if merged.is_empty() {
+                    direct
+                } else {
+                    // A typed read and a fallback can reach the same field.
+                    // Keep the first edge in source order in either direction.
+                    merged.extend_from_slice(direct);
+                    merged.sort_unstable();
+                    &merged
+                }
             } else {
                 &outgoing[eid as usize]
             };
@@ -857,38 +893,48 @@ pub fn analyze_blast_snapshot(
                 if !opts.include_env && edge.kind == EdgeKind::EnvRef {
                     continue;
                 }
-                let next_idx = if dir == DIR_CALLER {
-                    edge.from
+                let targets = if dir == DIR_CALLER {
+                    std::slice::from_ref(&edge.from)
+                } else if let Some(group) = (edge.to as usize).checked_sub(n_syms) {
+                    if !visited.insert((edge.to, dir)) {
+                        continue;
+                    }
+                    let Some(fields) = field_groups.get(group) else {
+                        continue;
+                    };
+                    fields.as_slice()
                 } else {
-                    edge.to
+                    std::slice::from_ref(&edge.to)
                 };
-                let Some(next_sym) = snap.symbols.get(next_idx as usize) else {
-                    continue;
-                };
-                if !opts.include_docs && next_sym.lang == Language::Markdown {
-                    continue;
-                }
-                if !opts.include_tests && next_sym.is_test {
-                    continue;
-                }
-                if visited.insert((next_idx, dir)) {
-                    let via_bridge = edge
-                        .via_bridge
-                        .and_then(|bi| snap.bridges.get(bi as usize).cloned());
-                    impacts.push(ImpactItem {
-                        hop: dist + 1,
-                        direction: dir_str.to_string(),
-                        symbol: next_sym.qualified_name.clone(),
-                        file: next_sym.file.clone(),
-                        lang: next_sym.lang,
-                        span: next_sym.span,
-                        edge_kind: edge.kind,
-                        confidence: edge.confidence,
-                        cross_lang: edge.cross_lang || next_sym.lang != target.lang,
-                        via_bridge,
-                        is_test: next_sym.is_test,
-                    });
-                    queue.push_back((next_idx, dist + 1, dir));
+                for &next_idx in targets {
+                    let Some(next_sym) = snap.symbols.get(next_idx as usize) else {
+                        continue;
+                    };
+                    if !opts.include_docs && next_sym.lang == Language::Markdown {
+                        continue;
+                    }
+                    if !opts.include_tests && next_sym.is_test {
+                        continue;
+                    }
+                    if visited.insert((next_idx, dir)) {
+                        let via_bridge = edge
+                            .via_bridge
+                            .and_then(|bi| snap.bridges.get(bi as usize).cloned());
+                        impacts.push(ImpactItem {
+                            hop: dist + 1,
+                            direction: dir_str.to_string(),
+                            symbol: next_sym.qualified_name.clone(),
+                            file: next_sym.file.clone(),
+                            lang: next_sym.lang,
+                            span: next_sym.span,
+                            edge_kind: edge.kind,
+                            confidence: edge.confidence,
+                            cross_lang: edge.cross_lang || next_sym.lang != target.lang,
+                            via_bridge,
+                            is_test: next_sym.is_test,
+                        });
+                        queue.push_back((next_idx, dist + 1, dir));
+                    }
                 }
             }
         }

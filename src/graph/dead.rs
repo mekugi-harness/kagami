@@ -517,8 +517,16 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
 /// Run dead-code RTA analysis directly on a compact cached `GraphSnapshot` using dense `u32`
 /// indices without hydrating `HashMap<String, _>` or cloning per-edge symbol ID strings.
 pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadReport {
+    analyze_grouped_snapshot(snap, &[], opts)
+}
+
+pub(super) fn analyze_grouped_snapshot(
+    snap: &GraphSnapshot,
+    field_groups: &[Vec<u32>],
+    opts: &DeadOptions,
+) -> DeadReport {
     let n = snap.symbols.len();
-    let mut live: Vec<bool> = vec![false; n];
+    let mut live: Vec<bool> = vec![false; n + field_groups.len()];
     let mut queue: VecDeque<usize> = VecDeque::new();
     let has_allowlist = !opts.allowlist.is_empty();
 
@@ -560,12 +568,19 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
         }
     }
 
+    // A group is a traversal-only node. Marking it once fans out to
+    // all of its fields, even if many live functions read that name.
     let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut caller_counts: Vec<usize> = vec![0; n];
+    outgoing.extend(
+        field_groups
+            .iter()
+            .map(|ids| ids.iter().map(|&i| i as usize).collect()),
+    );
+    let mut caller_counts: Vec<usize> = vec![0; outgoing.len()];
     for ce in &snap.edges {
         let from = ce.from as usize;
         let to = ce.to as usize;
-        if from >= n || to >= n {
+        if from >= n || to >= outgoing.len() {
             continue;
         }
         let from_is_md = snap.symbols[from].lang == Language::Markdown;
@@ -579,11 +594,11 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
 
     loop {
         while let Some(curr_idx) = queue.pop_front() {
-            if opts.scope == DeadScope::Prod && snap.symbols[curr_idx].is_test {
+            let curr_sym = snap.symbols.get(curr_idx);
+            if opts.scope == DeadScope::Prod && curr_sym.is_some_and(|s| s.is_test) {
                 continue;
             }
-            let curr_sym = &snap.symbols[curr_idx];
-            if curr_sym.lang == Language::Markdown {
+            if let Some(curr_sym) = curr_sym.filter(|s| s.lang == Language::Markdown) {
                 if curr_sym.kind == SymbolKind::Document {
                     if let Some(secs) = section_idxs_by_file.get(curr_sym.file.as_str()) {
                         for &s_idx in secs {
@@ -631,11 +646,11 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
     for ce in &snap.edges {
         let from = ce.from as usize;
         let to = ce.to as usize;
-        if from >= n || to >= n || from == to {
+        if from >= n || to >= outgoing.len() || from == to {
             continue;
         }
         let from_is_md = snap.symbols[from].lang == Language::Markdown;
-        let to_is_md = snap.symbols[to].lang == Language::Markdown;
+        let to_is_md = to < n && snap.symbols[to].lang == Language::Markdown;
         let skip_for_liveness = ce.kind == EdgeKind::EnvRef
             || ce.kind == EdgeKind::DocRef
             || (from_is_md && matches!(ce.kind, EdgeKind::WireRpc | EdgeKind::CliExec));
@@ -658,6 +673,15 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
             && let Some(&d_idx) = doc_idx_by_file.get(snap.symbols[to].file.as_str())
         {
             caller_counts[d_idx] += 1;
+        }
+    }
+
+    for (i, fields) in field_groups.iter().enumerate() {
+        if caller_counts[n + i] != 0 {
+            for &field in fields {
+                // Only presence matters when distinguishing clusters.
+                caller_counts[field as usize] += 1;
+            }
         }
     }
 
@@ -911,8 +935,7 @@ fn compute_test_reachable_graph(
 }
 
 fn compute_test_reachable_snapshot(snap: &GraphSnapshot, outgoing: &[Vec<usize>]) -> Vec<bool> {
-    let n = snap.symbols.len();
-    let mut seen = vec![false; n];
+    let mut seen = vec![false; outgoing.len()];
     let mut queue = VecDeque::new();
     for (idx, sym) in snap.symbols.iter().enumerate() {
         if is_known_test_entrypoint(sym) {
@@ -921,7 +944,11 @@ fn compute_test_reachable_snapshot(snap: &GraphSnapshot, outgoing: &[Vec<usize>]
         }
     }
     while let Some(curr_idx) = queue.pop_front() {
-        if snap.symbols[curr_idx].lang == Language::Markdown {
+        if snap
+            .symbols
+            .get(curr_idx)
+            .is_some_and(|s| s.lang == Language::Markdown)
+        {
             continue;
         }
         for &to_idx in &outgoing[curr_idx] {

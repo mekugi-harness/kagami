@@ -7,7 +7,7 @@ pub mod scip;
 
 use crate::cache::{
     CacheData, CacheStore, CachedFile, CargoManifestEntry, FileStat, GraphManifest, GraphSnapshot,
-    IrManifest, IrSigCache, ManifestEntry, PARSER_VERSION,
+    IrManifest, IrSigCache, ManifestEntry, PARSER_VERSION, QuerySnapshot,
 };
 use crate::config::{MarkdownConfig, normalize_rel_path};
 use crate::graph::markdown::PathExistence;
@@ -104,6 +104,58 @@ impl<'a> EdgeDedup<'a> {
     }
 }
 
+/// A CLI query can traverse shared field targets directly. Consumers that need
+/// concrete edges, including SCIP, use the ordinary CodeGraph builders.
+pub enum QueryGraph {
+    Full(CodeGraph),
+    Snapshot(QuerySnapshot),
+}
+
+impl QueryGraph {
+    pub fn apply_test_paths(&mut self, test_paths: &globset::GlobSet) {
+        match self {
+            Self::Full(graph) => graph.apply_test_paths(test_paths),
+            Self::Snapshot(snap) => {
+                for sym in &mut snap.graph.symbols {
+                    if test_paths.is_match(&sym.file) {
+                        sym.is_test = true;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn blast_radius(
+        &self,
+        file: &str,
+        symbol: &str,
+        opts: &blast::BlastOptions,
+    ) -> Result<blast::BlastRadiusReport> {
+        match self {
+            Self::Full(graph) => blast::analyze_blast_radius(graph, file, symbol, opts),
+            Self::Snapshot(snap) => {
+                blast::analyze_grouped_snapshot(&snap.graph, &snap.field_groups, file, symbol, opts)
+            }
+        }
+    }
+
+    pub fn dead(&self, opts: &dead::DeadOptions) -> dead::DeadReport {
+        match self {
+            Self::Full(graph) => dead::analyze_dead(graph, opts),
+            Self::Snapshot(snap) => {
+                dead::analyze_grouped_snapshot(&snap.graph, &snap.field_groups, opts)
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct FieldGroups {
+    targets: Vec<Vec<String>>,
+    // Position in the ordered edge stream and index in targets.
+    reads: Vec<(usize, usize)>,
+}
+
 pub struct CodeGraph {
     pub extracts: Vec<FileExtract>,
     pub symbols: HashMap<String, Symbol>,
@@ -118,14 +170,7 @@ pub struct CodeGraph {
 
 impl CodeGraph {
     pub fn build(root: &Path, files: &[DiscoveredFile], use_cache: bool) -> Result<Self> {
-        Self::build_internal(
-            root,
-            files,
-            use_cache,
-            true,
-            false,
-            &MarkdownConfig::default(),
-        )
+        Self::build_internal(root, files, use_cache, false, &MarkdownConfig::default())
     }
 
     pub fn build_with_config(
@@ -134,21 +179,14 @@ impl CodeGraph {
         use_cache: bool,
         md_cfg: &MarkdownConfig,
     ) -> Result<Self> {
-        Self::build_internal(root, files, use_cache, true, false, md_cfg)
+        Self::build_internal(root, files, use_cache, false, md_cfg)
     }
 
     /// Build the graph for commands that only need symbols/edges/interface_impls (e.g. `dead`,
     /// `blast-radius`), allowing a fast warm load directly from `.kagami/graph.bin` without
     /// deserializing raw per-file extracts or IR.
     pub fn build_for_graph(root: &Path, files: &[DiscoveredFile], use_cache: bool) -> Result<Self> {
-        Self::build_internal(
-            root,
-            files,
-            use_cache,
-            false,
-            true,
-            &MarkdownConfig::default(),
-        )
+        Self::build_internal(root, files, use_cache, true, &MarkdownConfig::default())
     }
 
     pub fn build_for_graph_with_config(
@@ -157,7 +195,7 @@ impl CodeGraph {
         use_cache: bool,
         md_cfg: &MarkdownConfig,
     ) -> Result<Self> {
-        Self::build_internal(root, files, use_cache, false, true, md_cfg)
+        Self::build_internal(root, files, use_cache, true, md_cfg)
     }
 
     /// Build the graph for a path-scoped query without reading or overwriting the whole-repo
@@ -167,14 +205,7 @@ impl CodeGraph {
         files: &[DiscoveredFile],
         use_cache: bool,
     ) -> Result<Self> {
-        Self::build_internal(
-            root,
-            files,
-            use_cache,
-            false,
-            false,
-            &MarkdownConfig::default(),
-        )
+        Self::build_internal(root, files, use_cache, false, &MarkdownConfig::default())
     }
 
     pub fn build_for_scoped_graph_with_config(
@@ -183,7 +214,7 @@ impl CodeGraph {
         use_cache: bool,
         md_cfg: &MarkdownConfig,
     ) -> Result<Self> {
-        Self::build_internal(root, files, use_cache, false, false, md_cfg)
+        Self::build_internal(root, files, use_cache, false, md_cfg)
     }
 
     /// Attempt to load the compact cached `GraphSnapshot` directly without hydrating a full
@@ -206,6 +237,7 @@ impl CodeGraph {
         let cargo_paths = collect_repo_manifest_paths(root, files);
         let md_fp = md_cfg.fingerprint_bytes();
         try_load_validated_snapshot(&store, root, files, &cargo_paths, &md_fp, prof, t0)
+            .map(QuerySnapshot::expand)
     }
 
     /// Load precomputed IR signatures for `kagami similar` without building a `CodeGraph` or
@@ -425,10 +457,36 @@ impl CodeGraph {
         root: &Path,
         files: &[DiscoveredFile],
         use_cache: bool,
-        need_extracts: bool,
         allow_graph_cache: bool,
         md_cfg: &MarkdownConfig,
     ) -> Result<Self> {
+        match Self::build_query(root, files, use_cache, allow_graph_cache, false, md_cfg)? {
+            QueryGraph::Full(graph) => Ok(graph),
+            QueryGraph::Snapshot(snap) => hydrate_graph(snap.expand())
+                .ok_or_else(|| anyhow::anyhow!("invalid graph snapshot")),
+        }
+    }
+
+    /// Build a query without materializing every ambiguous field edge.
+    /// Scoped builds skip the whole-repository snapshot cache.
+    pub fn build_for_query(
+        root: &Path,
+        files: &[DiscoveredFile],
+        use_cache: bool,
+        scoped: bool,
+        md_cfg: &MarkdownConfig,
+    ) -> Result<QueryGraph> {
+        Self::build_query(root, files, use_cache, !scoped, true, md_cfg)
+    }
+
+    fn build_query(
+        root: &Path,
+        files: &[DiscoveredFile],
+        use_cache: bool,
+        allow_graph_cache: bool,
+        compact: bool,
+        md_cfg: &MarkdownConfig,
+    ) -> Result<QueryGraph> {
         let prof = std::env::var_os("KAGAMI_PROFILE").is_some();
         let t0 = std::time::Instant::now();
         let store = CacheStore::new(root);
@@ -436,13 +494,12 @@ impl CodeGraph {
 
         let cargo_paths = collect_repo_manifest_paths(root, files);
 
-        // Fast-path: if caller does not need raw extracts/IR, try loading the cached graph snapshot.
-        if use_cache && !need_extracts && allow_graph_cache {
-            if let Some(graph) =
-                try_load_cached_graph(&store, root, files, &cargo_paths, &md_fp, prof, t0)
-            {
-                return Ok(graph);
-            }
+        if use_cache
+            && allow_graph_cache
+            && let Some(snapshot) =
+                try_load_validated_snapshot(&store, root, files, &cargo_paths, &md_fp, prof, t0)
+        {
+            return Ok(QueryGraph::Snapshot(snapshot));
         }
 
         let mut prev_cache = if use_cache {
@@ -611,32 +668,55 @@ impl CodeGraph {
         let crate_roots = discover_cargo_crates(root, &extracts);
         let t_crates = t0.elapsed();
         let md_roots = md_cfg.build_roots_globset().ok().flatten();
-        let g = Self::from_extracts_full(extracts, crate_roots, Some(root), md_roots.as_ref());
+        let mut groups = FieldGroups::default();
+        let g = Self::from_extracts_internal(
+            extracts,
+            crate_roots,
+            PathExistence::Fs(root),
+            md_roots.as_ref(),
+            ParseControl::default(),
+            compact.then_some(&mut groups),
+        )?;
         let t_graph = t0.elapsed();
 
-        if use_cache && allow_graph_cache {
+        let manifest = if use_cache && allow_graph_cache {
             let cargo_entries = build_cargo_manifest_entries(root, &cargo_paths);
             let fingerprint = compute_repo_fingerprint(&manifest_entries, &cargo_entries, &md_fp);
-            let manifest = GraphManifest {
+            Some(GraphManifest {
                 version: PARSER_VERSION,
                 fingerprint,
                 files: manifest_entries,
                 cargo_manifests: cargo_entries,
                 watched_paths: g.watched_paths.clone(),
-            };
-            // Only reached on graph cache miss/corrupt/stale; always persist fresh graph snapshot.
-            if let Some(snap) = GraphSnapshot::from_graph_parts(
-                fingerprint,
+            })
+        } else {
+            None
+        };
+        let grouped = !groups.reads.is_empty();
+        let result = if (manifest.is_some() || grouped)
+            && let Some(snap) = GraphSnapshot::from_graph_parts(
+                manifest.as_ref().map_or([0; 32], |m| m.fingerprint),
                 &g.symbols,
                 &g.edges,
                 &g.interface_impls,
                 &g.unresolved_doc_links,
                 &g.file_doc_refs,
             ) {
-                store.save_graph(&snap);
+            let snapshot = QuerySnapshot::new(snap, groups.targets, groups.reads);
+            if let Some(manifest) = manifest {
+                store.save_query_snapshot(&snapshot);
+                store.save_manifest(&manifest);
             }
-            store.save_manifest(&manifest);
-        }
+            if grouped {
+                QueryGraph::Snapshot(snapshot)
+            } else {
+                QueryGraph::Full(g)
+            }
+        } else if grouped {
+            anyhow::bail!("unindexed graph endpoint");
+        } else {
+            QueryGraph::Full(g)
+        };
 
         if prof {
             eprintln!("[profile]   cache_load: {:.3}s", t_load.as_secs_f64());
@@ -661,7 +741,7 @@ impl CodeGraph {
                 (t0.elapsed() - t_graph).as_secs_f64()
             );
         }
-        Ok(g)
+        Ok(result)
     }
 
     pub fn apply_test_paths(&mut self, test_paths: &globset::GlobSet) {
@@ -836,6 +916,7 @@ impl CodeGraph {
             },
             md_roots.as_ref(),
             control,
+            None,
         )?;
         if let Some(tp) = opts.test_paths {
             graph.apply_test_paths(tp);
@@ -870,6 +951,7 @@ impl CodeGraph {
             path_check,
             md_extra_roots,
             ParseControl::default(),
+            None,
         )
         .expect("from_extracts_internal is infallible without cancellation")
     }
@@ -880,6 +962,7 @@ impl CodeGraph {
         path_check: PathExistence<'_>,
         md_extra_roots: Option<&globset::GlobSet>,
         control: ParseControl<'_>,
+        mut field_groups: Option<&mut FieldGroups>,
     ) -> Result<Self> {
         if control.is_cancelled() {
             return Err(CancelledError.into());
@@ -994,7 +1077,8 @@ impl CodeGraph {
             sym_langs.push(sym.lang);
         }
 
-        struct RawResolvedEdge {
+        struct RawResolvedEdge<'a> {
+            group: Option<&'a [String]>,
             from_idx: u32,
             to_idx: u32,
             kind: EdgeKind,
@@ -1046,23 +1130,58 @@ impl CodeGraph {
                             None => continue,
                         }
                     };
-                    let resolved = resolve_ref(
-                        ext,
-                        r,
-                        &alias_map,
-                        &rel_import_paths,
-                        &known_files,
-                        &symbols,
-                        &by_file_name,
-                        &by_pkg_name,
-                        &by_lang_name,
-                        &by_lang_qname,
-                        &go_index,
-                        &rust_index,
-                        &ts_index,
-                        &ts_star_reexports,
-                        &mut qbuf,
-                    );
+                    let resolved = if ext.lang == Language::Rust && r.kind == EdgeKind::FieldRead {
+                        if let Some(hits) = resolve_typed_field(
+                            ext,
+                            r,
+                            &symbols,
+                            &by_file_name,
+                            &by_pkg_name,
+                            &rust_index,
+                        ) {
+                            hits
+                        } else {
+                            let fields = rust_index.lookup_fields_in_crate(
+                                &ext.file,
+                                &ext.package_or_module,
+                                &r.target_name,
+                                symbols[&r.from_symbol_id].is_test,
+                            );
+                            // Keep one reference to the bucket through parallel
+                            // resolution, even for consumers needing all pairs.
+                            if let Some(first) = fields.first() {
+                                local_edges.push(RawResolvedEdge {
+                                    group: (fields.len() > 1).then_some(fields),
+                                    from_idx,
+                                    to_idx: sym_to_idx[first.as_str()],
+                                    kind: r.kind,
+                                    confidence: Confidence::Heuristic,
+                                    file_idx: file_idx as u32,
+                                    line: r.line as u32,
+                                    cross_lang: false,
+                                });
+                            }
+                            continue;
+                        }
+                    } else {
+                        resolve_ref(
+                            ext,
+                            r,
+                            &alias_map,
+                            &rel_import_paths,
+                            &known_files,
+                            &symbols,
+                            &by_file_name,
+                            &by_pkg_name,
+                            &by_lang_name,
+                            &by_lang_qname,
+                            &go_index,
+                            &rust_index,
+                            &ts_index,
+                            &ts_star_reexports,
+                            &mut qbuf,
+                        )
+                    };
                     let resolved = if ext.lang == Language::Rust && r.kind == EdgeKind::Calls {
                         rust_index.expand_cfg_siblings(resolved)
                     } else {
@@ -1077,6 +1196,7 @@ impl CodeGraph {
                         }
                         let cross_lang = sym_langs[to_idx as usize] != ext.lang;
                         local_edges.push(RawResolvedEdge {
+                            group: None,
                             from_idx,
                             to_idx,
                             kind: r.kind,
@@ -1099,12 +1219,14 @@ impl CodeGraph {
         let total_raw_edges: usize = per_file_edges.iter().map(Vec::len).sum();
         let mut edges: Vec<Edge> = Vec::with_capacity(total_raw_edges);
         let mut seen = EdgeDedup::with_index(sym_to_idx, total_raw_edges);
+        let mut group_ids = FxHashMap::default();
+        let mut seen_reads = FxHashSet::default();
         for file_edges in per_file_edges {
             for re in file_edges {
-                if seen.insert_indices(re.from_idx, re.to_idx, re.kind) {
+                let mut emit = |to_idx: u32| {
                     edges.push(Edge {
                         from: sym_ids[re.from_idx as usize].to_string(),
-                        to: sym_ids[re.to_idx as usize].to_string(),
+                        to: sym_ids[to_idx as usize].to_string(),
                         kind: re.kind,
                         confidence: re.confidence,
                         file: extracts[re.file_idx as usize].file.clone(),
@@ -1112,6 +1234,36 @@ impl CodeGraph {
                         cross_lang: re.cross_lang,
                         via_bridge: None,
                     });
+                };
+                if let Some(fields) = re.group {
+                    // A field belongs to one crate/name bucket. Its production
+                    // list is a subset of its test-visible list.
+                    let key = (re.to_idx, fields.len());
+                    if !seen_reads.insert((re.from_idx, key)) {
+                        continue;
+                    }
+                    if let Some(groups) = field_groups.as_deref_mut() {
+                        let id = *group_ids.entry(key).or_insert_with(|| {
+                            groups.targets.push(fields.to_vec());
+                            groups.targets.len() - 1
+                        });
+                        // The representative only lives until snapshot conversion.
+                        emit(re.to_idx);
+                        groups.reads.push((edges.len() - 1, id));
+                    } else {
+                        for field in fields {
+                            let to_idx = seen.sym_to_idx[field.as_str()];
+                            if to_idx != re.from_idx
+                                && seen.insert_indices(re.from_idx, to_idx, re.kind)
+                            {
+                                emit(to_idx);
+                            }
+                        }
+                    }
+                } else if re.from_idx != re.to_idx
+                    && seen.insert_indices(re.from_idx, re.to_idx, re.kind)
+                {
+                    emit(re.to_idx);
                 }
             }
         }
@@ -1169,7 +1321,11 @@ impl CodeGraph {
         if control.is_cancelled() {
             return Err(CancelledError.into());
         }
-        let (outgoing, incoming) = build_adjacency_lists(&symbols, &edges);
+        let (outgoing, incoming) = if field_groups.as_ref().is_some_and(|g| !g.reads.is_empty()) {
+            Default::default()
+        } else {
+            build_adjacency_lists(&symbols, &edges)
+        };
         if prof {
             let total_refs: usize = extracts.iter().map(|e| e.refs.len()).sum();
             eprintln!(
@@ -1397,24 +1553,8 @@ fn try_load_validated_ir_sig(
     Some(sig)
 }
 
-fn try_load_cached_graph(
-    store: &CacheStore,
-    root: &Path,
-    files: &[DiscoveredFile],
-    cargo_paths: &[String],
-    md_fp: &[u8],
-    prof: bool,
-    t0: std::time::Instant,
-) -> Option<CodeGraph> {
-    let snap = try_load_validated_snapshot(store, root, files, cargo_paths, md_fp, prof, t0)?;
-    let t_loaded = t0.elapsed();
+fn hydrate_graph(snap: GraphSnapshot) -> Option<CodeGraph> {
     let parts = snap.into_graph_parts()?;
-    if prof {
-        eprintln!(
-            "[profile]   graph_cache hydrate: {:.3}s",
-            (t0.elapsed() - t_loaded).as_secs_f64()
-        );
-    }
     Some(CodeGraph {
         extracts: Vec::new(),
         symbols: parts.symbols,
@@ -1436,7 +1576,7 @@ fn try_load_validated_snapshot(
     md_fp: &[u8],
     prof: bool,
     t0: std::time::Instant,
-) -> Option<GraphSnapshot> {
+) -> Option<QuerySnapshot> {
     let mut manifest = store.load_manifest()?;
     if manifest.files.len() != files.len() || manifest.cargo_manifests.len() != cargo_paths.len() {
         return None;
@@ -1509,8 +1649,8 @@ fn try_load_validated_snapshot(
     let cargo_stat_updates = cargo_checks?;
     let t_stat = t0.elapsed();
 
-    let snap = store.load_graph()?;
-    if snap.fingerprint != manifest.fingerprint {
+    let snap = store.load_query_snapshot()?;
+    if snap.graph.fingerprint != manifest.fingerprint {
         return None;
     }
     let t_load_graph = t0.elapsed();
@@ -2646,6 +2786,61 @@ impl TsClassIndex {
     }
 }
 
+fn resolve_typed_field(
+    ext: &FileExtract,
+    r: &crate::model::RawRef,
+    symbols: &HashMap<String, Symbol>,
+    by_file_name: &HashMap<(&str, &str), String>,
+    by_pkg_name: &HashMap<(Language, &str, &str), Vec<String>>,
+    rust_index: &RustTypeIndex<'_>,
+) -> Option<Vec<(String, Confidence)>> {
+    let caller_is_test = symbols
+        .get(&r.from_symbol_id)
+        .map(|s| s.is_test)
+        .unwrap_or(false);
+    if let Some(ref chain) = r.receiver_chain {
+        let resolved_targets: Vec<String> = rust_index
+            .resolve_receiver_chains(
+                ext,
+                &r.from_symbol_id,
+                chain,
+                by_file_name,
+                by_pkg_name,
+                symbols,
+            )
+            .into_iter()
+            .filter_map(|(tid, depth)| if depth == 0 { Some(tid) } else { None })
+            .collect();
+        if !resolved_targets.is_empty() {
+            let mut hits: Vec<(String, Confidence)> = Vec::new();
+            let mut seen_ids: FxHashSet<String> = FxHashSet::default();
+            let mut has_concrete_struct = false;
+            for target_type_id in &resolved_targets {
+                if symbols
+                    .get(target_type_id.as_str())
+                    .is_some_and(|s| s.kind == SymbolKind::Struct)
+                {
+                    has_concrete_struct = true;
+                }
+                for fid in rust_index.lookup_fields_on_type(
+                    target_type_id,
+                    &r.target_name,
+                    caller_is_test,
+                    symbols,
+                ) {
+                    if seen_ids.insert(fid.clone()) {
+                        hits.push((fid, Confidence::Resolved));
+                    }
+                }
+            }
+            if !hits.is_empty() || has_concrete_struct {
+                return Some(hits);
+            }
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_ref(
     ext: &FileExtract,
@@ -2669,64 +2864,6 @@ fn resolve_ref(
         return vec![(r.target_name.clone(), Confidence::Resolved)];
     }
 
-    // 0a. Rust struct field reads and enum variant constructions (strictly typed or crate-scoped)
-    if ext.lang == Language::Rust && r.kind == EdgeKind::FieldRead {
-        let caller_is_test = symbols
-            .get(&r.from_symbol_id)
-            .map(|s| s.is_test)
-            .unwrap_or(false);
-        if let Some(ref chain) = r.receiver_chain {
-            let resolved_targets: Vec<String> = rust_index
-                .resolve_receiver_chains(
-                    ext,
-                    &r.from_symbol_id,
-                    chain,
-                    by_file_name,
-                    by_pkg_name,
-                    symbols,
-                )
-                .into_iter()
-                .filter_map(|(tid, depth)| if depth == 0 { Some(tid) } else { None })
-                .collect();
-            if !resolved_targets.is_empty() {
-                let mut hits: Vec<(String, Confidence)> = Vec::new();
-                let mut seen_ids: FxHashSet<String> = FxHashSet::default();
-                let mut has_concrete_struct = false;
-                for target_type_id in &resolved_targets {
-                    if symbols
-                        .get(target_type_id.as_str())
-                        .is_some_and(|s| s.kind == SymbolKind::Struct)
-                    {
-                        has_concrete_struct = true;
-                    }
-                    for fid in rust_index.lookup_fields_on_type(
-                        target_type_id,
-                        &r.target_name,
-                        caller_is_test,
-                        symbols,
-                    ) {
-                        if seen_ids.insert(fid.clone()) {
-                            hits.push((fid, Confidence::Resolved));
-                        }
-                    }
-                }
-                if !hits.is_empty() || has_concrete_struct {
-                    return hits;
-                }
-            }
-        }
-        let fallback = rust_index.lookup_fields_in_crate(
-            &ext.file,
-            &ext.package_or_module,
-            &r.target_name,
-            caller_is_test,
-            symbols,
-        );
-        return fallback
-            .into_iter()
-            .map(|id| (id, Confidence::Heuristic))
-            .collect();
-    }
     if ext.lang == Language::Rust && r.kind == EdgeKind::VariantConstruct {
         let caller_is_test = symbols
             .get(&r.from_symbol_id)
