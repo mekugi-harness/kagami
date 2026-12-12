@@ -14,7 +14,6 @@ use crate::graph::markdown::PathExistence;
 use crate::graph::rust_index::{
     CargoCrateInfo, RustTypeIndex, collect_cargo_manifest_paths, discover_cargo_crates,
     discover_cargo_crates_from_manifests, materialize_rust_trait_and_macro_edges,
-    resolve_rust_module_qualified,
 };
 use crate::lang::{self, CancelledError, ParseControl};
 use crate::model::{
@@ -3181,12 +3180,11 @@ fn resolve_ref(
             if !path_matches.is_empty() {
                 return path_matches;
             }
-            let mod_matches = resolve_rust_module_qualified(
+            let mod_matches = rust_index.resolve_rust_module_qualified(
                 ext,
                 qual,
                 &r.target_name,
                 by_pkg_name,
-                by_lang_name,
                 include_types,
                 symbols,
             );
@@ -3295,29 +3293,21 @@ fn resolve_ref(
         // Fall back to combined same-package + imported-package methods when same-file lookup finds
         // nothing, so an unrelated same-package method never shadows an imported receiver's method.
         if !found_method {
-            // Bug C: For Rust receiver method calls (e.g. `permission_profile.network_sandbox_policy()`,
-            // `access.cache_key()`), prefer workspace methods whose owner type matches the receiver
-            // name (e.g. `PermissionProfile`, `EnvironmentAccess`) before falling back to an
-            // unrelated same-directory method (e.g. `TurnContext::network_sandbox_policy`).
-            if ext.lang == Language::Rust
-                && r.kind == EdgeKind::Calls
-                && let Some(cands) = by_lang_name.get(&(Language::Rust, r.target_name.as_str()))
-            {
-                let visible_methods: Vec<&String> = cands
-                    .iter()
-                    .filter(|id| {
-                        *id != &r.from_symbol_id
-                            && symbols.get(*id).is_some_and(|s| {
-                                s.kind == SymbolKind::Method
-                                    && rust_index.is_visible_from_file(&ext.file, s)
-                            })
-                    })
-                    .collect();
+            // Prefer a visible owner named by the receiver over unrelated
+            // same-package methods, including for chained receivers.
+            if ext.lang == Language::Rust && r.kind == EdgeKind::Calls {
+                let by_owner = |receiver: &str| {
+                    rust_index.methods_for_receiver(
+                        &ext.file,
+                        &r.from_symbol_id,
+                        &r.target_name,
+                        receiver,
+                    )
+                };
                 let eff_qual = effective_rust_receiver_qual(qual, r.receiver_chain.as_deref());
-                let mut owner_matched =
-                    narrow_rust_methods_by_owner(eff_qual, &visible_methods, symbols);
+                let mut owner_matched = by_owner(eff_qual);
                 if owner_matched.is_empty() && eff_qual != qual.as_str() {
-                    owner_matched = narrow_rust_methods_by_owner(qual, &visible_methods, symbols);
+                    owner_matched = by_owner(qual);
                 }
                 if !owner_matched.is_empty() && owner_matched.len() <= 4 {
                     let conf = if owner_matched.len() == 1 {
@@ -3648,67 +3638,6 @@ fn effective_rust_receiver_qual<'a>(qual: &'a str, chain: Option<&'a [ReceiverSt
         }
     }
     qual
-}
-
-fn rust_qualifier_matches_owner(qual: &str, qualified_name: &str) -> Option<u8> {
-    let owner = qualified_name.split("::").next()?;
-    let leaf = qual.rsplit(['.', ':']).next().unwrap_or(qual);
-    if leaf.len() < 3 || matches!(leaf, "_expr" | "self" | "Self" | "this" | "item" | "value") {
-        return None;
-    }
-    let leaf_norm: String = leaf
-        .bytes()
-        .filter(|&b| b != b'_')
-        .map(|b| b.to_ascii_lowercase() as char)
-        .collect();
-    if leaf_norm.len() < 3 {
-        return None;
-    }
-    let owner_norm: String = owner
-        .bytes()
-        .filter(|&b| b != b'_')
-        .map(|b| b.to_ascii_lowercase() as char)
-        .collect();
-    if owner_norm == leaf_norm {
-        return Some(0);
-    }
-    let bytes = owner.as_bytes();
-    for (idx, &b) in bytes.iter().enumerate() {
-        if idx > 0 && b.is_ascii_uppercase() {
-            let suffix = &owner[idx..];
-            if suffix.eq_ignore_ascii_case(&leaf_norm) {
-                return Some(1);
-            }
-        }
-    }
-    None
-}
-
-fn narrow_rust_methods_by_owner<'a>(
-    qual: &str,
-    cands: &[&'a String],
-    symbols: &HashMap<String, Symbol>,
-) -> Vec<&'a String> {
-    let mut best_tier = u8::MAX;
-    let mut matched: Vec<&'a String> = Vec::new();
-    for &id in cands {
-        let Some(sym) = symbols.get(id) else {
-            continue;
-        };
-        if sym.kind != SymbolKind::Method {
-            continue;
-        }
-        if let Some(tier) = rust_qualifier_matches_owner(qual, &sym.qualified_name) {
-            if tier < best_tier {
-                best_tier = tier;
-                matched.clear();
-                matched.push(id);
-            } else if tier == best_tier {
-                matched.push(id);
-            }
-        }
-    }
-    matched
 }
 
 fn pkg_keys_for_import<'a>(imp_path: &'a str, extra: Option<&'a str>) -> Vec<&'a str> {

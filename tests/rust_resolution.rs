@@ -140,3 +140,85 @@ fn main() { typed_first(A { start: 0, end: 1 }, 0..1); }
         }
     }
 }
+
+#[test]
+fn receiver_matching_ranks_visible_owners_before_applying_the_limit() {
+    let sources = [
+        ("Cargo.toml", "[workspace]\nmembers=['app', 'other']"),
+        ("app/Cargo.toml", "[package]\nname='app'\nversion='0.1.0'"),
+        (
+            "other/Cargo.toml",
+            "[package]\nname='other'\nversion='0.1.0'",
+        ),
+        (
+            "app/src/lib.rs",
+            r#"
+mod types;
+fn exact(http_client: Unknown) { http_client.dispatch(); }
+fn suffix(client: Unknown) { client.dispatch(); }
+fn visible(access: Unknown) { access.config(); }
+fn ambiguous(client: Unknown) { client.submit(); }
+fn common(data: &[&str]) { let _ = data[0].len(); }
+fn module_call() { types::len(); }
+"#,
+        ),
+        (
+            "other/src/lib.rs",
+            r#"
+pub struct Access;
+impl Access { pub(crate) fn config(&self) {} }
+"#,
+        ),
+        (
+            "app/src/types.rs",
+            r#"
+pub struct HttpClient;
+pub struct CustomHttpClient;
+pub struct UserAccess;
+impl HttpClient { pub fn dispatch(&self) {} }
+impl CustomHttpClient { pub fn dispatch(&self) {} }
+impl UserAccess { pub fn config(&self) {} }
+pub struct AClient;
+pub struct BClient;
+pub struct CClient;
+pub struct DClient;
+pub struct EClient;
+impl AClient { pub fn submit(&self) {} pub fn len(&self) {} }
+impl BClient { pub fn submit(&self) {} pub fn len(&self) {} }
+impl CClient { pub fn submit(&self) {} pub fn len(&self) {} }
+impl DClient { pub fn submit(&self) {} pub fn len(&self) {} }
+impl EClient { pub fn submit(&self) {} pub fn len(&self) {} }
+pub fn len() {}
+"#,
+        ),
+    ];
+    let graph = CodeGraph::build_from_sources(&sources, &Default::default()).unwrap();
+    let targets = |caller: &str| {
+        let mut hits: Vec<_> = graph
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Calls && graph.symbols[&e.from].name == caller)
+            .map(|e| (graph.symbols[&e.to].qualified_name.as_str(), e.confidence))
+            .collect();
+        hits.sort_unstable();
+        hits
+    };
+    assert_eq!(
+        targets("exact"),
+        [("HttpClient::dispatch", Confidence::Resolved)]
+    );
+    assert_eq!(
+        targets("suffix"),
+        [
+            ("CustomHttpClient::dispatch", Confidence::Heuristic),
+            ("HttpClient::dispatch", Confidence::Heuristic),
+        ]
+    );
+    assert_eq!(
+        targets("visible"),
+        [("UserAccess::config", Confidence::Resolved)]
+    );
+    assert!(targets("ambiguous").is_empty());
+    assert!(targets("common").is_empty());
+    assert_eq!(targets("module_call"), [("len", Confidence::Resolved)]);
+}

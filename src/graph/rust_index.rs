@@ -521,6 +521,8 @@ pub struct RustTypeIndex<'a> {
     traits_by_file_name: HashMap<(&'a str, &'a str), String>,
     traits_by_pkg_name: HashMap<(String, &'a str), Vec<String>>,
     traits_by_name: HashMap<&'a str, Vec<String>>,
+    methods_by_owner: FxHashMap<(&'a str, String), OwnerMethods<'a>>,
+    module_symbols: FxHashMap<&'a str, Vec<&'a Symbol>>,
     inherent_methods_by_type: HashMap<String, HashMap<String, Vec<String>>>,
     trait_methods_by_type: HashMap<String, HashMap<String, Vec<String>>>,
     test_methods_by_type: HashMap<String, HashMap<String, Vec<String>>>,
@@ -537,6 +539,19 @@ pub struct RustTypeIndex<'a> {
     cfg_sibling_groups: HashMap<String, Vec<String>>,
     target_roots: FxHashSet<String>,
     target_root_dirs: FxHashSet<String>,
+}
+
+#[derive(Default)]
+struct OwnerMethods<'a> {
+    exact: Vec<&'a Symbol>,
+    suffix: Vec<&'a Symbol>,
+}
+
+fn normalized_owner(name: &str) -> String {
+    name.bytes()
+        .filter(|&b| b != b'_')
+        .map(|b| b.to_ascii_lowercase() as char)
+        .collect()
 }
 
 #[derive(Default)]
@@ -672,6 +687,8 @@ impl<'a> RustTypeIndex<'a> {
         let mut trait_methods: HashMap<String, HashSet<String>> = HashMap::new();
         let mut traits_by_method_name: FxHashMap<&'a str, Vec<String>> = FxHashMap::default();
         let mut trait_method_ids: HashSet<&str> = HashSet::new();
+        let mut methods_by_owner: FxHashMap<(&str, String), OwnerMethods> = FxHashMap::default();
+        let mut module_symbols: FxHashMap<&str, Vec<&Symbol>> = FxHashMap::default();
         let mut cfg_gated_scopes: HashMap<&str, &str> = HashMap::new();
 
         for ext in extracts {
@@ -768,6 +785,29 @@ impl<'a> RustTypeIndex<'a> {
                 cfg_gated_ids.insert(id.clone());
             }
             for sym in &ext.symbols {
+                if sym.kind == SymbolKind::Method {
+                    let owner = sym.qualified_name.split("::").next().unwrap();
+                    methods_by_owner
+                        .entry((&sym.name, normalized_owner(owner)))
+                        .or_default()
+                        .exact
+                        .push(sym);
+                    // Suffix matching starts at an interior ASCII capital and
+                    // folds case only. Exact matching also removes underscores.
+                    for (i, b) in owner.bytes().enumerate().skip(1) {
+                        if b.is_ascii_uppercase() {
+                            methods_by_owner
+                                .entry((&sym.name, owner[i..].to_ascii_lowercase()))
+                                .or_default()
+                                .suffix
+                                .push(sym);
+                        }
+                    }
+                } else if RustSymFilter::ValuesOnly.matches(sym.kind)
+                    || RustSymFilter::TypesAndConsts.matches(sym.kind)
+                {
+                    module_symbols.entry(&sym.name).or_default().push(sym);
+                }
                 let is_assoc_type =
                     sym.kind == SymbolKind::Type && sym.qualified_name.contains("::");
                 if !matches!(
@@ -947,6 +987,8 @@ impl<'a> RustTypeIndex<'a> {
             traits_by_file_name,
             traits_by_pkg_name,
             traits_by_name,
+            methods_by_owner,
+            module_symbols,
             inherent_methods_by_type: HashMap::new(),
             trait_methods_by_type: HashMap::new(),
             test_methods_by_type: HashMap::new(),
@@ -1798,6 +1840,40 @@ impl<'a> RustTypeIndex<'a> {
                 .any(|ident| imports.iter().any(|imp| imp.contains(ident.as_str())));
         }
         false
+    }
+
+    pub fn methods_for_receiver(
+        &self,
+        file: &str,
+        caller_id: &str,
+        method: &str,
+        qual: &str,
+    ) -> Vec<&'a String> {
+        let leaf = qual.rsplit(['.', ':']).next().unwrap_or(qual);
+        if leaf.len() < 3 || matches!(leaf, "_expr" | "self" | "Self" | "this" | "item" | "value") {
+            return Vec::new();
+        }
+        let name = normalized_owner(leaf);
+        if name.len() < 3 {
+            return Vec::new();
+        }
+        let Some(owners) = self.methods_by_owner.get(&(method, name)) else {
+            return Vec::new();
+        };
+        for tier in [&owners.exact, &owners.suffix] {
+            // Five visible matches make this tier ambiguous. The caller
+            // then continues ordinary package/import resolution.
+            let matches: Vec<_> = tier
+                .iter()
+                .filter(|s| s.id != caller_id && self.is_visible_from_file(file, s))
+                .take(5)
+                .map(|s| &s.id)
+                .collect();
+            if !matches.is_empty() {
+                return matches;
+            }
+        }
+        Vec::new()
     }
 
     /// Enforce Rust crate-boundary visibility: Private and Internal (pub(crate)/pub(super)/pub(in ...))
@@ -3954,86 +4030,77 @@ pub fn rust_imports_match_symbol(imports: &[String], sym: &Symbol) -> bool {
     })
 }
 
-pub fn resolve_rust_module_qualified(
-    ext: &FileExtract,
-    qual: &str,
-    target_name: &str,
-    by_pkg_name: &HashMap<(Language, &str, &str), Vec<String>>,
-    by_lang_name: &HashMap<(Language, &str), Vec<String>>,
-    include_types: bool,
-    symbols: &HashMap<String, Symbol>,
-) -> Vec<(String, Confidence)> {
-    let filter = if include_types {
-        RustSymFilter::TypesAndConsts
-    } else {
-        RustSymFilter::ValuesOnly
-    };
-    if !ext.package_or_module.is_empty()
-        && let Some(ids) =
-            by_pkg_name.get(&(Language::Rust, ext.package_or_module.as_str(), target_name))
-    {
-        let narrowed: Vec<String> = ids
+impl RustTypeIndex<'_> {
+    pub fn resolve_rust_module_qualified(
+        &self,
+        ext: &FileExtract,
+        qual: &str,
+        target_name: &str,
+        by_pkg_name: &HashMap<(Language, &str, &str), Vec<String>>,
+        include_types: bool,
+        symbols: &HashMap<String, Symbol>,
+    ) -> Vec<(String, Confidence)> {
+        let filter = if include_types {
+            RustSymFilter::TypesAndConsts
+        } else {
+            RustSymFilter::ValuesOnly
+        };
+        // Lowercase receiver names also pass through module lookup. Methods
+        // can never match either filter, even when they share the target name.
+        let Some(candidates) = self.module_symbols.get(target_name) else {
+            return Vec::new();
+        };
+        let matches = |s: &&Symbol| filter.matches(s.kind) && symbol_matches_rust_mod_qual(s, qual);
+        if let Some(local) = by_pkg_name.get(&(Language::Rust, &ext.package_or_module, target_name))
+        {
+            let narrowed: Vec<_> = local
+                .iter()
+                .filter_map(|id| symbols.get(id))
+                .filter(matches)
+                .take(5)
+                .map(|s| (s.id.clone(), Confidence::Resolved))
+                .collect();
+            if !narrowed.is_empty() && narrowed.len() <= 4 {
+                return narrowed;
+            }
+        }
+        let narrowed: Vec<_> = candidates
             .iter()
-            .filter(|id| {
-                symbols
-                    .get(*id)
-                    .map(|s| filter.matches(s.kind) && symbol_matches_rust_mod_qual(s, qual))
-                    .unwrap_or(false)
-            })
-            .cloned()
+            .copied()
+            .filter(matches)
+            .take(5)
+            .map(|s| (s.id.clone(), Confidence::Resolved))
             .collect();
         if !narrowed.is_empty() && narrowed.len() <= 4 {
-            return narrowed
-                .into_iter()
-                .map(|id| (id, Confidence::Resolved))
-                .collect();
+            return narrowed;
         }
-    }
 
-    if let Some(ids) = by_lang_name.get(&(Language::Rust, target_name)) {
-        let narrowed: Vec<String> = ids
-            .iter()
-            .filter(|id| {
-                symbols
-                    .get(*id)
-                    .map(|s| filter.matches(s.kind) && symbol_matches_rust_mod_qual(s, qual))
-                    .unwrap_or(false)
-            })
-            .cloned()
-            .collect();
-        if !narrowed.is_empty() && narrowed.len() <= 4 {
-            return narrowed
-                .into_iter()
-                .map(|id| (id, Confidence::Resolved))
+        // Same-file exact inline module match (e.g. mod_a::scoped_cfg), checked after file modules
+        // so nested inline modules cannot intercept top-level file modules like worker.rs.
+        if !ext.cfg_gated_symbols.is_empty() {
+            let inline_hits: Vec<String> = ext
+                .symbols
+                .iter()
+                .filter(|s| {
+                    s.name == target_name
+                        && filter.matches(s.kind)
+                        && ext
+                            .cfg_gated_symbols
+                            .get(&s.id)
+                            .is_some_and(|scope| scope == qual)
+                })
+                .map(|s| s.id.clone())
                 .collect();
+            if !inline_hits.is_empty() {
+                return inline_hits
+                    .into_iter()
+                    .map(|id| (id, Confidence::Resolved))
+                    .collect();
+            }
         }
-    }
 
-    // Same-file exact inline module match (e.g. mod_a::scoped_cfg), checked after file modules
-    // so nested inline modules cannot intercept top-level file modules like worker.rs.
-    if !ext.cfg_gated_symbols.is_empty() {
-        let inline_hits: Vec<String> = ext
-            .symbols
-            .iter()
-            .filter(|s| {
-                s.name == target_name
-                    && filter.matches(s.kind)
-                    && ext
-                        .cfg_gated_symbols
-                        .get(&s.id)
-                        .is_some_and(|scope| scope == qual)
-            })
-            .map(|s| s.id.clone())
-            .collect();
-        if !inline_hits.is_empty() {
-            return inline_hits
-                .into_iter()
-                .map(|id| (id, Confidence::Resolved))
-                .collect();
-        }
+        Vec::new()
     }
-
-    Vec::new()
 }
 
 #[allow(clippy::too_many_arguments)]
