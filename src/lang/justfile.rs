@@ -76,6 +76,7 @@ pub fn extract_with_control(
                     is_test: false,
                     is_entrypoint: true,
                     is_dynamic_candidate: false,
+                    is_generated: false,
                     package_or_module: "justfile".to_string(),
                 });
                 bridges.push(BridgeHint {
@@ -117,6 +118,7 @@ pub fn extract_with_control(
                     is_test: false,
                     is_entrypoint: true,
                     is_dynamic_candidate: false,
+                    is_generated: false,
                     package_or_module: "justfile".to_string(),
                 });
                 refs.push(RawRef {
@@ -175,6 +177,7 @@ pub fn extract_with_control(
                             is_test: name.contains("test"),
                             is_entrypoint: !is_private || is_default_recipe,
                             is_dynamic_candidate: false,
+                            is_generated: false,
                             package_or_module: "justfile".to_string(),
                         });
                         bridges.push(BridgeHint {
@@ -268,6 +271,7 @@ pub fn extract_with_control(
         blake3: blake3_hex,
         package_or_module: "justfile".to_string(),
         is_test_file: false,
+        is_generated: false,
         imports: Vec::new(),
         symbols,
         refs,

@@ -54,6 +54,7 @@ pub fn extract_with_control(
         is_test: false,
         is_entrypoint: is_route,
         is_dynamic_candidate: false,
+        is_generated: false,
         package_or_module: rel_path.to_string(),
     }];
     let mut imports = Vec::new();
@@ -202,6 +203,7 @@ pub fn extract_with_control(
         blake3: blake3_hex,
         package_or_module: rel_path.to_string(),
         is_test_file: false,
+        is_generated: false,
         imports,
         symbols,
         refs,

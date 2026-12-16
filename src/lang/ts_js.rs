@@ -809,6 +809,7 @@ fn extract_with_context_inner(
             is_test: is_test_file,
             is_entrypoint: lang != Language::Svelte,
             is_dynamic_candidate: false,
+            is_generated: false,
             package_or_module: rel_path.to_string(),
         });
     }
@@ -852,6 +853,7 @@ fn extract_with_context_inner(
                 is_test: is_test_file,
                 is_entrypoint: !is_test_file,
                 is_dynamic_candidate: false,
+                is_generated: false,
                 package_or_module: rel_path.to_string(),
             });
         }
@@ -867,6 +869,7 @@ fn extract_with_context_inner(
         blake3: blake3_hex,
         package_or_module: rel_path.to_string(),
         is_test_file,
+        is_generated: false,
         imports,
         symbols,
         refs,
@@ -1399,6 +1402,7 @@ fn walk_ts_nodes(
                         is_test: is_test_file,
                         is_entrypoint: false,
                         is_dynamic_candidate: false,
+                        is_generated: false,
                         package_or_module: rel_path.to_string(),
                     });
                     if has_decl {
@@ -1510,6 +1514,7 @@ fn walk_ts_nodes(
                                 is_test: is_test_file,
                                 is_entrypoint: false,
                                 is_dynamic_candidate: false,
+                                is_generated: false,
                                 package_or_module: rel_path.to_string(),
                             });
                             if let Some(ref spath) = reexport_source {
@@ -1575,6 +1580,7 @@ fn walk_ts_nodes(
                         is_test: is_test_file,
                         is_entrypoint: is_entry,
                         is_dynamic_candidate: false,
+                        is_generated: false,
                         package_or_module: rel_path.to_string(),
                     });
                     for field in ["type_parameters", "return_type"] {
@@ -1635,6 +1641,7 @@ fn walk_ts_nodes(
                                     is_test: is_test_file,
                                     is_entrypoint: is_entry,
                                     is_dynamic_candidate: false,
+                                    is_generated: false,
                                     package_or_module: rel_path.to_string(),
                                 });
                                 if let Some(ty) = decl.child_by_field_name("type") {
@@ -1716,6 +1723,7 @@ fn walk_ts_nodes(
                                     is_test: is_test_file,
                                     is_entrypoint: is_entry || is_module_init_call,
                                     is_dynamic_candidate: false,
+                                    is_generated: false,
                                     package_or_module: rel_path.to_string(),
                                 });
                                 if let Some(ty) = decl.child_by_field_name("type") {
@@ -1762,6 +1770,7 @@ fn walk_ts_nodes(
                         is_test: is_test_file,
                         is_entrypoint: false,
                         is_dynamic_candidate: false,
+                        is_generated: false,
                         package_or_module: rel_path.to_string(),
                     });
                     {
@@ -1857,6 +1866,7 @@ fn walk_ts_nodes(
                                         is_test: is_test_file,
                                         is_entrypoint: m == "constructor",
                                         is_dynamic_candidate: true,
+                                        is_generated: false,
                                         package_or_module: rel_path.to_string(),
                                     });
                                     for field in ["type_parameters", "return_type"] {
@@ -1938,6 +1948,7 @@ fn walk_ts_nodes(
                         is_test: is_test_file,
                         is_entrypoint: false,
                         is_dynamic_candidate: false,
+                        is_generated: false,
                         package_or_module: rel_path.to_string(),
                     });
                     if let Some(body) = child.child_by_field_name("body") {
@@ -1966,6 +1977,7 @@ fn walk_ts_nodes(
                         is_test: is_test_file,
                         is_entrypoint: false,
                         is_dynamic_candidate: false,
+                        is_generated: false,
                         package_or_module: rel_path.to_string(),
                     });
                     if rel_path.contains("protocol") || rel_path.contains("schema") {
