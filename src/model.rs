@@ -274,6 +274,9 @@ pub struct FileExtract {
     /// Non-test #[cfg(...)]-gated symbol ID -> inline module scope path for sibling propagation.
     #[serde(default)]
     pub cfg_gated_symbols: HashMap<String, String>,
+    /// Go file-level build constraint expressions from `//go:build` or `// +build` headers.
+    #[serde(default)]
+    pub go_build_tags: Vec<String>,
     /// Type alias symbol ID -> normalized target type name (e.g. Rust `type Alias = Arc<Target>`).
     #[serde(default)]
     pub type_aliases: HashMap<String, String>,
