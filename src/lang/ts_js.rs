@@ -640,6 +640,11 @@ fn extract_with_context_inner(
             || rel_path.ends_with("+server.js")
             || rel_path.ends_with("+page.server.js")
             || rel_path.ends_with("+layout.server.js"));
+    let entry_flags = TsFileEntryFlags {
+        is_sveltekit_route,
+        is_nextjs_app: lang != Language::Svelte && is_nextjs_app_file(rel_path),
+        is_js_config: lang != Language::Svelte && is_js_config_file(rel_path),
+    };
     let is_test_file = rel_path.contains(".test.")
         || rel_path.contains(".spec.")
         || rel_path.contains("/__tests__/")
@@ -722,7 +727,9 @@ fn extract_with_context_inner(
                         if let Some(s) = ch.child_by_field_name("source") {
                             let path = strip_quotes(node_text(s, src));
                             if path.ends_with(".svelte") {
-                                if let Some(resolved_file) = resolve_relative_path(rel_path, &path) {
+                                if let Some(resolved_file) =
+                                    resolve_ts_import_qualifier(rel_path, &path)
+                                {
                                     has_top_level_exec = true;
                                     refs.push(RawRef {
                                         from_symbol_id: mod_id.clone(),
@@ -822,7 +829,7 @@ fn extract_with_context_inner(
         line_offset,
         false,
         is_test_file,
-        is_sveltekit_route,
+        entry_flags,
         &ctx,
         &mut imports,
         &mut symbols,
@@ -891,10 +898,121 @@ fn extract_with_context_inner(
         symbol_mod_scopes: std::collections::HashMap::new(),
         func_callback_params: std::collections::HashMap::new(),
         ts_star_reexports,
+        wails_binds: Vec::new(),
         total_lines: src.lines().count().max(1),
         doc_refs: Vec::new(),
         doc_units: Vec::new(),
         md_imports,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct TsFileEntryFlags {
+    is_sveltekit_route: bool,
+    is_nextjs_app: bool,
+    is_js_config: bool,
+}
+
+fn is_nextjs_app_file(rel_path: &str) -> bool {
+    let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    let Some((stem, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    if !matches!(ext, "ts" | "tsx" | "js" | "jsx") {
+        return false;
+    }
+    if stem == "mdx-components" {
+        return true;
+    }
+    let under_app = rel_path.starts_with("app/") || rel_path.contains("/app/");
+    under_app
+        && matches!(
+            stem,
+            "page"
+                | "layout"
+                | "loading"
+                | "error"
+                | "not-found"
+                | "template"
+                | "default"
+                | "route"
+                | "global-error"
+                | "opengraph-image"
+                | "twitter-image"
+                | "icon"
+                | "apple-icon"
+                | "sitemap"
+                | "robots"
+        )
+}
+
+fn is_nextjs_named_export(name: &str) -> bool {
+    matches!(
+        name,
+        "GET"
+            | "POST"
+            | "PUT"
+            | "PATCH"
+            | "DELETE"
+            | "HEAD"
+            | "OPTIONS"
+            | "generateStaticParams"
+            | "generateMetadata"
+            | "generateViewport"
+            | "metadata"
+            | "viewport"
+            | "revalidate"
+            | "dynamic"
+            | "dynamicParams"
+            | "fetchCache"
+            | "runtime"
+            | "preferredRegion"
+            | "maxDuration"
+            | "getMDXComponents"
+    )
+}
+
+fn is_js_config_file(rel_path: &str) -> bool {
+    let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    let Some((stem, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(ext, "js" | "mjs" | "cjs" | "ts" | "mts" | "cts")
+        && stem.ends_with(".config")
+        && stem.len() > ".config".len()
+}
+
+pub(crate) fn extract_wails_go_target(specifier: &str) -> Option<(String, String)> {
+    let spec = specifier.strip_prefix("mod:").unwrap_or(specifier);
+    let rest = spec
+        .strip_prefix("wailsjs/go/")
+        .or_else(|| spec.split_once("/wailsjs/go/").map(|(_, r)| r))?;
+    let mut parts = rest.split('/');
+    let pkg = parts.next()?;
+    let raw_ty = parts.next()?;
+    if parts.next().is_some() || pkg.is_empty() || raw_ty.is_empty() {
+        return None;
+    }
+    let ty = raw_ty
+        .strip_suffix(".d.ts")
+        .or_else(|| raw_ty.strip_suffix(".ts"))
+        .or_else(|| raw_ty.strip_suffix(".js"))
+        .or_else(|| raw_ty.strip_suffix(".mjs"))
+        .or_else(|| raw_ty.strip_suffix(".cjs"))
+        .unwrap_or(raw_ty);
+    if ty.is_empty() {
+        return None;
+    }
+    Some((pkg.to_string(), ty.to_string()))
+}
+
+fn resolve_ts_import_qualifier(current_file: &str, import_path: &str) -> Option<String> {
+    resolve_relative_path(current_file, import_path).or_else(|| {
+        if !import_path.is_empty() {
+            Some(format!("mod:{}", import_path))
+        } else {
+            None
+        }
     })
 }
 
@@ -963,7 +1081,7 @@ fn collect_ts_imports(root: Node<'_>, src: &str, rel_path: &str) -> TsImports {
             continue;
         };
         let path = strip_quotes(node_text(source_node, src));
-        let resolved_file = resolve_relative_path(rel_path, &path);
+        let resolved_file = resolve_ts_import_qualifier(rel_path, &path);
 
         let mut ic = ch.walk();
         for clause in ch.children(&mut ic) {
@@ -1341,7 +1459,7 @@ fn walk_ts_nodes(
     line_offset: usize,
     exported: bool,
     is_test_file: bool,
-    is_sveltekit_route: bool,
+    entry_flags: TsFileEntryFlags,
     ctx: &TsRefContext,
     imports: &mut Vec<String>,
     symbols: &mut Vec<Symbol>,
@@ -1373,7 +1491,7 @@ fn walk_ts_nodes(
                     line_offset,
                     true,
                     is_test_file,
-                    is_sveltekit_route,
+                    entry_flags,
                     ctx,
                     imports,
                     symbols,
@@ -1401,7 +1519,8 @@ fn walk_ts_nodes(
                         },
                         visibility: Visibility::Public,
                         is_test: is_test_file,
-                        is_entrypoint: false,
+                        is_entrypoint: !is_test_file
+                            && (entry_flags.is_nextjs_app || entry_flags.is_js_config),
                         is_dynamic_candidate: false,
                         is_generated: false,
                         package_or_module: rel_path.to_string(),
@@ -1467,7 +1586,8 @@ fn walk_ts_nodes(
                             child.children(&mut ec).any(|k| k.kind() == "*")
                         };
                         if is_star_export
-                            && let Some(resolved_file) = resolve_relative_path(rel_path, spath)
+                            && let Some(resolved_file) =
+                                resolve_ts_import_qualifier(rel_path, spath)
                         {
                             ts_star_reexports.push(resolved_file);
                         }
@@ -1499,10 +1619,26 @@ fn walk_ts_nodes(
                                 && !ctx.imported_bindings.contains_key(ident)
                                 && !ctx.type_imported_bindings.contains_key(ident)
                             {
+                                for sym in symbols.iter_mut() {
+                                    if sym.name == ident {
+                                        sym.visibility = Visibility::Public;
+                                        if !is_test_file
+                                            && entry_flags.is_nextjs_app
+                                            && is_nextjs_named_export(ident)
+                                        {
+                                            sym.is_entrypoint = true;
+                                        }
+                                    }
+                                }
                                 continue;
                             }
                             let span = node_span(spec, line_offset);
                             let re_id = make_symbol_id(rel_path, export_name, span.start_line);
+                            let is_reexport_entry = !is_test_file
+                                && ((export_name == "<default>"
+                                    && (entry_flags.is_nextjs_app || entry_flags.is_js_config))
+                                    || (entry_flags.is_nextjs_app
+                                        && is_nextjs_named_export(export_name)));
                             symbols.push(Symbol {
                                 id: re_id.clone(),
                                 name: export_name.to_string(),
@@ -1513,13 +1649,15 @@ fn walk_ts_nodes(
                                 span: crate::model::Span { start_line: 0, end_line: 0 },
                                 visibility: Visibility::Public,
                                 is_test: is_test_file,
-                                is_entrypoint: false,
+                                is_entrypoint: is_reexport_entry,
                                 is_dynamic_candidate: false,
                                 is_generated: false,
                                 package_or_module: rel_path.to_string(),
                             });
                             if let Some(ref spath) = reexport_source {
-                                if let Some(resolved_file) = resolve_relative_path(rel_path, spath) {
+                                if let Some(resolved_file) =
+                                    resolve_ts_import_qualifier(rel_path, spath)
+                                {
                                     let target_name = if ident == "default" {
                                         if spath.ends_with(".svelte") {
                                             Path::new(spath)
@@ -1567,8 +1705,15 @@ fn walk_ts_nodes(
                     let name = node_text(name_node, src).to_string();
                     let span = node_span(child, line_offset);
                     let id = make_symbol_id(rel_path, &name, span.start_line);
-                    let is_entry = is_sveltekit_route
-                        && matches!(name.as_str(), "load" | "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "actions");
+                    let is_entry = (entry_flags.is_sveltekit_route
+                        && matches!(
+                            name.as_str(),
+                            "load" | "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "actions"
+                        ))
+                        || (!is_test_file
+                            && entry_flags.is_nextjs_app
+                            && exported
+                            && is_nextjs_named_export(&name));
                     symbols.push(Symbol {
                         id: id.clone(),
                         name: name.clone(),
@@ -1628,8 +1773,15 @@ fn walk_ts_nodes(
                                 let name = node_text(name_node, src).to_string();
                                 let span = node_span(decl, line_offset);
                                 let id = make_symbol_id(rel_path, &name, span.start_line);
-                                let is_entry = is_sveltekit_route
-                                    && matches!(name.as_str(), "load" | "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "actions");
+                                let is_entry = (entry_flags.is_sveltekit_route
+                                    && matches!(
+                                        name.as_str(),
+                                        "load" | "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "actions"
+                                    ))
+                                    || (!is_test_file
+                                        && entry_flags.is_nextjs_app
+                                        && exported
+                                        && is_nextjs_named_export(&name));
                                 symbols.push(Symbol {
                                     id: id.clone(),
                                     name: name.clone(),
@@ -1681,7 +1833,7 @@ fn walk_ts_nodes(
                                 let name = node_text(name_node, src).to_string();
                                 let span = node_span(decl, line_offset);
                                 let id = make_symbol_id(rel_path, &name, span.start_line);
-                                let is_entry = is_sveltekit_route
+                                let is_entry = (entry_flags.is_sveltekit_route
                                     && exported
                                     && matches!(
                                         name.as_str(),
@@ -1697,7 +1849,11 @@ fn walk_ts_nodes(
                                             | "csr"
                                             | "trailingSlash"
                                             | "config"
-                                    );
+                                    ))
+                                    || (!is_test_file
+                                        && entry_flags.is_nextjs_app
+                                        && exported
+                                        && is_nextjs_named_export(&name));
                                 let pure_react_wrapper = val_opt
                                     .is_some_and(|v| is_pure_react_wrapper_call(v, src));
                                 let react_hoc_fn = val_opt
@@ -2680,7 +2836,8 @@ fn walk_ts_expr_refs(
                 match func.kind() {
                     "import" => {
                         if let Some(path) = extract_dynamic_import_specifier(n, src)
-                            && let Some(resolved_file) = resolve_relative_path(&ctx.file, &path)
+                            && let Some(resolved_file) =
+                                resolve_ts_import_qualifier(&ctx.file, &path)
                         {
                             let target_name = if path.ends_with(".svelte") {
                                 Path::new(&path)

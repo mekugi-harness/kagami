@@ -4,6 +4,7 @@ pub mod dead;
 pub mod markdown;
 mod rust_index;
 pub mod scip;
+mod tsconfig;
 
 use crate::cache::{
     CacheData, CacheStore, CachedFile, CargoManifestEntry, FileStat, GraphManifest, GraphSnapshot,
@@ -15,6 +16,7 @@ use crate::graph::rust_index::{
     CargoCrateInfo, RustTypeIndex, collect_cargo_manifest_paths, discover_cargo_crates,
     discover_cargo_crates_from_manifests, materialize_rust_trait_and_macro_edges,
 };
+use crate::graph::tsconfig::TsConfigIndex;
 use crate::lang::{self, CancelledError, ParseControl};
 use crate::model::{
     Confidence, Edge, EdgeKind, FileDocRef, FileExtract, Language, ReceiverStep, Symbol,
@@ -787,7 +789,7 @@ impl CodeGraph {
         for (rel, content) in &opts.cargo_manifests {
             merged_manifests.insert(normalize_rel_path(rel), content.clone());
         }
-        let mut virtual_go_mods: HashMap<String, String> = HashMap::new();
+        let mut virtual_text_files: HashMap<String, String> = HashMap::new();
 
         let mut virtual_paths: HashSet<String> = HashSet::with_capacity(
             sources.len() + merged_manifests.len() + opts.known_paths.map_or(0, HashSet::len),
@@ -849,10 +851,19 @@ impl CodeGraph {
                 merged_manifests.insert(trimmed.to_string(), text.to_string());
             }
             if (trimmed == "go.mod" || trimmed.ends_with("/go.mod"))
-                && !virtual_go_mods.contains_key(trimmed)
+                && !virtual_text_files.contains_key(trimmed)
                 && let Ok(text) = std::str::from_utf8(raw_bytes)
             {
-                virtual_go_mods.insert(trimmed.to_string(), text.to_string());
+                virtual_text_files.insert(trimmed.to_string(), text.to_string());
+            }
+            let fname = trimmed.rsplit('/').next().unwrap_or(trimmed);
+            if (fname == "tsconfig.json"
+                || fname == "jsconfig.json"
+                || (fname.starts_with("tsconfig.") && fname.ends_with(".json")))
+                && !virtual_text_files.contains_key(trimmed)
+                && let Ok(text) = std::str::from_utf8(raw_bytes)
+            {
+                virtual_text_files.insert(trimmed.to_string(), text.to_string());
             }
             if let Some(ignores) = opts.extra_ignores
                 && ignores.is_match(trimmed)
@@ -913,7 +924,7 @@ impl CodeGraph {
             PathExistence::Virtual {
                 paths: &virtual_paths,
                 files: &virtual_files,
-                text_files: &virtual_go_mods,
+                text_files: &virtual_text_files,
             },
             md_roots.as_ref(),
             control,
@@ -994,6 +1005,7 @@ impl CodeGraph {
         if control.is_cancelled() {
             return Err(CancelledError.into());
         }
+        let tsconfig_index = TsConfigIndex::build(&extracts, path_check, &mut watched_paths);
 
         for ext in &extracts {
             for sym in &ext.symbols {
@@ -1073,7 +1085,7 @@ impl CodeGraph {
         if control.is_cancelled() {
             return Err(CancelledError.into());
         }
-        let ts_index = TsClassIndex::build(&extracts, &known_files, &symbols);
+        let ts_index = TsClassIndex::build(&extracts, &known_files, &symbols, &tsconfig_index);
         let t_ts = t0.elapsed();
         if control.is_cancelled() {
             return Err(CancelledError.into());
@@ -1148,6 +1160,7 @@ impl CodeGraph {
                 }
 
                 let mut qbuf = String::with_capacity(64);
+                let mut mod_spec_cache: FxHashMap<String, Option<String>> = FxHashMap::default();
                 let mut local_edges: Vec<RawResolvedEdge> = Vec::new();
                 let mut last_from: (&str, Option<u32>) = ("", None);
                 for (ref_idx, r) in ext.refs.iter().enumerate() {
@@ -1217,6 +1230,8 @@ impl CodeGraph {
                             &ts_index,
                             &ts_star_reexports,
                             &go_linkname_peers,
+                            &tsconfig_index,
+                            &mut mod_spec_cache,
                             &mut qbuf,
                         )
                     };
@@ -1327,6 +1342,16 @@ impl CodeGraph {
             return Err(CancelledError.into());
         }
         bridges::materialize_bridges(&extracts, &symbols, &mut edges);
+        materialize_wails_bindings(
+            &extracts,
+            &go_index,
+            &symbols,
+            &by_pkg_name,
+            &known_files,
+            &tsconfig_index,
+            &mut edges,
+            &mut seen,
+        );
         let t_bridges = t0.elapsed();
         if control.is_cancelled() {
             return Err(CancelledError.into());
@@ -1473,6 +1498,48 @@ fn collect_repo_manifest_paths(root: &Path, files: &[DiscoveredFile]) -> Vec<Str
             };
             if root.join(&rel_mod).is_file() {
                 paths.push(rel_mod);
+            }
+            if dir.is_empty() {
+                break;
+            }
+            dir = dir
+                .rsplit_once('/')
+                .map(|(parent, _)| parent.to_string())
+                .unwrap_or_default();
+        }
+    }
+
+    let mut checked_ts_dirs: FxHashSet<String> = FxHashSet::default();
+    for f in files {
+        if !matches!(
+            f.lang,
+            Language::TypeScript | Language::JavaScript | Language::Svelte
+        ) {
+            continue;
+        }
+        let mut dir = f
+            .rel_path
+            .rsplit_once('/')
+            .map(|(d, _)| d.to_string())
+            .unwrap_or_default();
+        loop {
+            if !checked_ts_dirs.insert(dir.clone()) {
+                break;
+            }
+            for cfg_name in ["tsconfig.json", "jsconfig.json"] {
+                let rel_cfg = if dir.is_empty() {
+                    cfg_name.to_string()
+                } else {
+                    format!("{}/{}", dir, cfg_name)
+                };
+                if root.join(&rel_cfg).is_file() {
+                    crate::graph::tsconfig::collect_extended_tsconfig_paths(
+                        root,
+                        &rel_cfg,
+                        &mut paths,
+                    );
+                    paths.push(rel_cfg);
+                }
             }
             if dir.is_empty() {
                 break;
@@ -2636,6 +2703,7 @@ fn resolve_ts_exported_symbol(
     by_file_name: &HashMap<(&str, &str), String>,
     symbols: &HashMap<String, Symbol>,
     ts_star_reexports: &HashMap<&str, &[String]>,
+    tsconfig_index: &TsConfigIndex,
 ) -> Option<String> {
     let is_exported = |id: &String| -> bool {
         symbols
@@ -2657,7 +2725,12 @@ fn resolve_ts_exported_symbol(
         }
         if let Some(targets) = ts_star_reexports.get(curr.as_str()) {
             for raw_target in *targets {
-                let Some(tf) = resolve_ts_module_file(raw_target, known_files) else {
+                let Some(tf) = resolve_ts_module_file_for_file(
+                    &curr,
+                    raw_target,
+                    known_files,
+                    tsconfig_index,
+                ) else {
                     continue;
                 };
                 if !visited.insert(tf.clone()) {
@@ -2717,6 +2790,186 @@ fn resolve_ts_module_file(qual: &str, known_files: &HashSet<&str>) -> Option<Str
         .find(|cand| known_files.contains(cand.as_str()))
 }
 
+fn resolve_ts_module_file_for_file(
+    from_file: &str,
+    qual: &str,
+    known_files: &HashSet<&str>,
+    tsconfig_index: &TsConfigIndex,
+) -> Option<String> {
+    if let Some(raw_spec) = qual.strip_prefix("mod:") {
+        for cand in tsconfig_index.resolve_candidates(from_file, raw_spec) {
+            if let Some(tf) = resolve_ts_module_file(&cand, known_files) {
+                return Some(tf);
+            }
+        }
+        return None;
+    }
+    if let Some(tf) = resolve_ts_module_file(qual, known_files) {
+        return Some(tf);
+    }
+    for cand in tsconfig_index.resolve_candidates(from_file, qual) {
+        if let Some(tf) = resolve_ts_module_file(&cand, known_files) {
+            return Some(tf);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn materialize_wails_bindings(
+    extracts: &[FileExtract],
+    go_index: &GoTypeIndex<'_>,
+    symbols: &HashMap<String, Symbol>,
+    by_pkg_name: &HashMap<(Language, &str, &str), Vec<String>>,
+    known_files: &HashSet<&str>,
+    tsconfig_index: &TsConfigIndex,
+    edges: &mut Vec<Edge>,
+    seen: &mut EdgeDedup<'_>,
+) {
+    let mut bound_by_pkg_type: HashMap<(String, String), Vec<String>> = HashMap::new();
+    for ext in extracts {
+        if ext.lang != Language::Go || ext.wails_binds.is_empty() {
+            continue;
+        }
+        for bind in &ext.wails_binds {
+            let Some((type_id, 0)) =
+                go_index.resolve_receiver_chain(ext, &bind.receiver_chain, by_pkg_name, symbols)
+            else {
+                continue;
+            };
+            if symbols.contains_key(&bind.from_symbol_id)
+                && bind.from_symbol_id != type_id
+                && seen.insert_str(&bind.from_symbol_id, &type_id, EdgeKind::Calls)
+            {
+                edges.push(Edge {
+                    from: bind.from_symbol_id.clone(),
+                    to: type_id.clone(),
+                    kind: EdgeKind::Calls,
+                    confidence: Confidence::Resolved,
+                    file: ext.file.clone(),
+                    line: bind.line,
+                    cross_lang: false,
+                    via_bridge: None,
+                });
+            }
+            if let Some(type_sym) = symbols.get(&type_id) {
+                let short_pkg = type_sym
+                    .package_or_module
+                    .rsplit_once("::")
+                    .map(|(_, p)| p)
+                    .unwrap_or(type_sym.package_or_module.as_str());
+                let entry = bound_by_pkg_type
+                    .entry((short_pkg.to_string(), type_sym.name.clone()))
+                    .or_default();
+                if !entry.contains(&type_id) {
+                    entry.push(type_id);
+                }
+            }
+        }
+    }
+
+    let mut all_go_types_by_pkg_type: HashMap<(String, String), Vec<String>> = HashMap::new();
+    for type_id in go_index.effective_methods_by_type.keys() {
+        if let Some(type_sym) = symbols.get(type_id) {
+            let short_pkg = type_sym
+                .package_or_module
+                .rsplit_once("::")
+                .map(|(_, p)| p)
+                .unwrap_or(type_sym.package_or_module.as_str());
+            all_go_types_by_pkg_type
+                .entry((short_pkg.to_string(), type_sym.name.clone()))
+                .or_default()
+                .push(type_id.clone());
+        }
+    }
+
+    let resolve_go_wails_methods = |pkg: &str, ty: &str, method: &str| -> Vec<String> {
+        let key = (pkg.to_string(), ty.to_string());
+        let type_ids = bound_by_pkg_type
+            .get(&key)
+            .or_else(|| all_go_types_by_pkg_type.get(&key));
+        let Some(type_ids) = type_ids else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for type_id in type_ids {
+            if let Some(Some(method_id)) = go_index
+                .effective_methods_by_type
+                .get(type_id)
+                .and_then(|m| m.get(method))
+                && let Some(msym) = symbols.get(method_id)
+                && msym.visibility == Visibility::Public
+                && !out.contains(method_id)
+            {
+                out.push(method_id.clone());
+            }
+        }
+        out
+    };
+
+    for ext in extracts {
+        if !matches!(
+            ext.lang,
+            Language::TypeScript | Language::JavaScript | Language::Svelte
+        ) {
+            continue;
+        }
+        // Case 1: Generated `wailsjs/go/<pkg>/<Type>.{js,ts}` wrapper files committed to the repo.
+        if let Some((pkg, ty)) = crate::lang::ts_js::extract_wails_go_target(&ext.file) {
+            for sym in &ext.symbols {
+                if sym.kind == SymbolKind::Function && sym.visibility == Visibility::Public {
+                    for go_method_id in resolve_go_wails_methods(&pkg, &ty, &sym.name) {
+                        if seen.insert_str(&sym.id, &go_method_id, EdgeKind::WireRpc) {
+                            edges.push(Edge {
+                                from: sym.id.clone(),
+                                to: go_method_id,
+                                kind: EdgeKind::WireRpc,
+                                confidence: Confidence::Resolved,
+                                file: ext.file.clone(),
+                                line: sym.span.start_line,
+                                cross_lang: true,
+                                via_bridge: Some(format!("Wails:{}.{}.{}", pkg, ty, sym.name)),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Case 2: TS/JS/Svelte calls/refs importing from `wailsjs/go/<pkg>/<Type>` (especially when gitignored).
+        for r in &ext.refs {
+            let Some(ref qual) = r.qualifier else {
+                continue;
+            };
+            let Some((pkg, ty)) = crate::lang::ts_js::extract_wails_go_target(qual) else {
+                continue;
+            };
+            if !symbols.contains_key(&r.from_symbol_id) {
+                continue;
+            }
+            if resolve_ts_module_file_for_file(&ext.file, qual, known_files, tsconfig_index)
+                .is_some()
+            {
+                continue;
+            }
+            for go_method_id in resolve_go_wails_methods(&pkg, &ty, &r.target_name) {
+                if seen.insert_str(&r.from_symbol_id, &go_method_id, EdgeKind::WireRpc) {
+                    edges.push(Edge {
+                        from: r.from_symbol_id.clone(),
+                        to: go_method_id,
+                        kind: EdgeKind::WireRpc,
+                        confidence: Confidence::Resolved,
+                        file: ext.file.clone(),
+                        line: r.line,
+                        cross_lang: true,
+                        via_bridge: Some(format!("Wails:{}.{}.{}", pkg, ty, r.target_name)),
+                    });
+                }
+            }
+        }
+    }
+}
+
 struct TsClassIndex {
     /// Class symbol ID -> (resolved_base_file, base_class_name)
     class_bases: HashMap<String, (String, String)>,
@@ -2729,6 +2982,7 @@ impl TsClassIndex {
         extracts: &[FileExtract],
         known_files: &HashSet<&str>,
         symbols: &HashMap<String, Symbol>,
+        tsconfig_index: &TsConfigIndex,
     ) -> Self {
         let mut class_bases = HashMap::new();
         let mut reexports: HashMap<String, Option<(String, String)>> = HashMap::new();
@@ -2743,7 +2997,12 @@ impl TsClassIndex {
             for (cls_id, bases) in &ext.embedded_types {
                 if let Some(entry) = bases.first()
                     && let Some((raw_file, base_name)) = entry.rsplit_once('|')
-                    && let Some(tf) = resolve_ts_module_file(raw_file, known_files)
+                    && let Some(tf) = resolve_ts_module_file_for_file(
+                        &ext.file,
+                        raw_file,
+                        known_files,
+                        tsconfig_index,
+                    )
                 {
                     class_bases.insert(cls_id.clone(), (tf, base_name.to_string()));
                 }
@@ -2763,7 +3022,8 @@ impl TsClassIndex {
                 {
                     Some((target_sym.file.clone(), target_sym.name.clone()))
                 } else if let Some(ref qual) = r.qualifier {
-                    resolve_ts_module_file(qual, known_files).map(|tf| (tf, r.target_name.clone()))
+                    resolve_ts_module_file_for_file(&ext.file, qual, known_files, tsconfig_index)
+                        .map(|tf| (tf, r.target_name.clone()))
                 } else {
                     Some((ext.file.clone(), r.target_name.clone()))
                 };
@@ -2924,6 +3184,8 @@ fn resolve_ref(
     ts_index: &TsClassIndex,
     ts_star_reexports: &HashMap<&str, &[String]>,
     go_linkname_peers: &HashMap<(&str, &str), Vec<&str>>,
+    tsconfig_index: &TsConfigIndex,
+    mod_spec_cache: &mut FxHashMap<String, Option<String>>,
     qbuf: &mut String,
 ) -> Vec<(String, Confidence)> {
     // 0. Direct symbol ID match (e.g. Svelte component -> <module> script block)
@@ -3184,7 +3446,8 @@ fn resolve_ref(
         if rel_import_paths.contains(qual.as_str()) {
             // Select the first existing target module by path priority before looking up the binding
             // so we never fall through to a lower-priority file (e.g. worker/index.ts when worker.ts exists).
-            let target_file = resolve_ts_module_file(qual, known_files);
+            let target_file =
+                resolve_ts_module_file_for_file(&ext.file, qual, known_files, tsconfig_index);
             if let Some(tf) = target_file {
                 if let Some(id) = resolve_ts_exported_symbol(
                     &tf,
@@ -3193,6 +3456,7 @@ fn resolve_ref(
                     by_file_name,
                     symbols,
                     ts_star_reexports,
+                    tsconfig_index,
                 ) {
                     return vec![(id, Confidence::Resolved)];
                 }
@@ -3205,6 +3469,51 @@ fn resolve_ref(
                 {
                     return vec![(id, Confidence::Resolved)];
                 }
+            }
+            return Vec::new();
+        }
+        if let Some(raw_spec) = qual.strip_prefix("mod:") {
+            let resolved = if let Some(cached) = mod_spec_cache.get(qual.as_str()) {
+                cached.clone()
+            } else {
+                let res =
+                    resolve_ts_module_file_for_file(&ext.file, qual, known_files, tsconfig_index);
+                mod_spec_cache.insert(qual.clone(), res.clone());
+                res
+            };
+            if let Some(tf) = resolved {
+                if let Some(id) = resolve_ts_exported_symbol(
+                    &tf,
+                    &r.target_name,
+                    known_files,
+                    by_file_name,
+                    symbols,
+                    ts_star_reexports,
+                    tsconfig_index,
+                ) {
+                    return vec![(id, Confidence::Resolved)];
+                }
+                if matches!(
+                    ext.lang,
+                    Language::TypeScript | Language::JavaScript | Language::Svelte
+                ) && let Some((cls, method)) = r.target_name.split_once('.')
+                    && let Some(id) =
+                        ts_index.resolve_class_method(&tf, cls, method, by_file_name, symbols)
+                {
+                    return vec![(id, Confidence::Resolved)];
+                }
+                return Vec::new();
+            }
+            // Preserve fallback for unconfigured Svelte component aliases (e.g. `@ui/Btn.svelte`).
+            if raw_spec.ends_with(".svelte")
+                && r.kind == EdgeKind::TemplateRef
+                && let Some(ids) = by_lang_name.get(&(ext.lang, r.target_name.as_str()))
+                && ids.len() <= 3
+            {
+                return ids
+                    .iter()
+                    .map(|id| (id.clone(), Confidence::Heuristic))
+                    .collect();
             }
             return Vec::new();
         }

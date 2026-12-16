@@ -437,6 +437,7 @@ pub fn extract_with_control(
         rust_top_level_macros: Vec::new(),
         symbol_mod_scopes: HashMap::new(),
         ts_star_reexports: Vec::new(),
+        wails_binds: Vec::new(),
         total_lines,
         doc_refs,
         doc_units,

@@ -229,6 +229,7 @@ pub fn extract_with_control(
         rust_top_level_macros: ctx.rust_top_level_macros,
         symbol_mod_scopes: ctx.symbol_mod_scopes,
         ts_star_reexports: Vec::new(),
+        wails_binds: Vec::new(),
         package_or_module: pkg,
         total_lines: src.lines().count().max(1),
         doc_refs: Vec::new(),

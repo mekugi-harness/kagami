@@ -84,7 +84,7 @@ impl<'a> PathExistence<'a> {
         }
     }
 
-    fn read_file_and_watch(
+    pub(crate) fn read_file_and_watch(
         self,
         rel_path: &str,
         watched: &mut Vec<(String, bool)>,
