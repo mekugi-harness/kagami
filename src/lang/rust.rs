@@ -222,6 +222,7 @@ pub fn extract_with_control(
         impl_macros: ctx.impl_macros,
         cfg_gated_symbols: ctx.cfg_gated_symbols,
         go_build_tags: Vec::new(),
+        go_blank_var_assertions: Vec::new(),
         type_aliases: ctx.type_aliases,
         rust_uses: ctx.rust_uses,
         rust_mod_paths: ctx.rust_mod_paths,

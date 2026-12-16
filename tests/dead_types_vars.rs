@@ -887,3 +887,391 @@ mod tests {
         dead
     );
 }
+
+#[test]
+fn test_go_blank_var_type_assertions() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    fs::create_dir_all(root.join("pkg/db")).unwrap();
+    fs::create_dir_all(root.join("cmd/app")).unwrap();
+    fs::write(root.join("go.mod"), "module blankvardemo\n\ngo 1.24\n").unwrap();
+
+    fs::write(
+        root.join("pkg/db/db.go"),
+        r#"package db
+
+type Scanner interface {
+	Scan(any) error
+}
+
+type ColumnMapperModel interface {
+	Table() string
+}
+
+type RefArgModel interface {
+	Ref()
+}
+
+type ValArgModel interface {
+	Val()
+}
+
+type NewArgModel interface {
+	New()
+}
+
+type Maybe[T any] struct {
+	Val T
+}
+
+func (m *Maybe[T]) Scan(any) error { return nil }
+
+type DeadImpl struct{}
+
+func (d *DeadImpl) Scan(any) error { return nil }
+
+type DeadGenericArg interface {
+	Unused()
+}
+
+type DeadGeneric[T any] struct{}
+
+func (d *DeadGeneric[T]) Scan(any) error { return nil }
+
+type DeadNewArg interface {
+	UnusedNew()
+}
+
+type DeadNewGeneric[T any] struct{}
+
+func (d *DeadNewGeneric[T]) Scan(any) error { return nil }
+
+// Live concrete/generic type keeps its assertion type arguments reachable.
+var _ Scanner = (*Maybe[ColumnMapperModel])(nil)
+var _ Scanner = &Maybe[RefArgModel]{}
+var _ Scanner = Maybe[ValArgModel]{}
+var _ Scanner = new(Maybe[NewArgModel])
+
+// Dead concrete/generic types must NOT be revived by var _ assertions against a live interface.
+var _ Scanner = (*DeadImpl)(nil)
+var _ Scanner = (*DeadGeneric[DeadGenericArg])(nil)
+var _ Scanner = new(DeadNewGeneric[DeadNewArg])
+"#,
+    )
+    .unwrap();
+
+    fs::create_dir_all(root.join("pkg/shadownew")).unwrap();
+    fs::write(
+        root.join("pkg/shadownew/shadow.go"),
+        r#"package shadownew
+
+type ShadowTarget struct{}
+
+func new(x ShadowTarget) ShadowTarget { return x }
+
+// Shadowed package function named new must still be treated as a runtime init call.
+var _ = new(ShadowTarget{})
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("cmd/app/main.go"),
+        r#"package main
+
+import "blankvardemo/pkg/db"
+
+type CrossPkgArg interface {
+	Cross()
+}
+
+var _ db.Scanner = (*db.Maybe[CrossPkgArg])(nil)
+
+func main() {
+	var m db.Maybe[int]
+	_ = m.Scan(nil)
+}
+"#,
+    )
+    .unwrap();
+
+    let dead = run_dead(root, DeadKinds::All, DeadScope::Prod);
+    let has = |name: &str| dead.iter().any(|(_, s, _)| s == name);
+
+    assert!(
+        !has("ColumnMapperModel"),
+        "ColumnMapperModel referenced in live Maybe var _ assertion must stay live: {:?}",
+        dead
+    );
+    assert!(
+        !has("RefArgModel"),
+        "RefArgModel referenced in &Maybe[RefArgModel]{{}} var _ assertion must stay live: {:?}",
+        dead
+    );
+    assert!(
+        !has("ValArgModel"),
+        "ValArgModel referenced in Maybe[ValArgModel]{{}} var _ assertion must stay live: {:?}",
+        dead
+    );
+    assert!(
+        !has("NewArgModel"),
+        "NewArgModel referenced in new(Maybe[NewArgModel]) var _ assertion must stay live: {:?}",
+        dead
+    );
+    assert!(
+        !has("CrossPkgArg"),
+        "CrossPkgArg referenced in cross-package var _ assertion must stay live: {:?}",
+        dead
+    );
+    assert!(
+        !has("ShadowTarget"),
+        "ShadowTarget passed to shadowing package func new() must stay live: {:?}",
+        dead
+    );
+    assert!(
+        has("DeadImpl"),
+        "DeadImpl asserted against live Scanner must stay dead: {:?}",
+        dead
+    );
+    assert!(
+        has("DeadGeneric"),
+        "DeadGeneric asserted against live Scanner must stay dead: {:?}",
+        dead
+    );
+    assert!(
+        has("DeadGenericArg"),
+        "DeadGenericArg used only in dead DeadGeneric assertion must stay dead: {:?}",
+        dead
+    );
+    assert!(
+        has("DeadNewGeneric"),
+        "DeadNewGeneric asserted via builtin new() against live Scanner must stay dead: {:?}",
+        dead
+    );
+    assert!(
+        has("DeadNewArg"),
+        "DeadNewArg used only in dead new(DeadNewGeneric[DeadNewArg]) assertion must stay dead: {:?}",
+        dead
+    );
+
+    // Blast-radius callees of Maybe must NOT include the blank var _ assertion.
+    let files = discover_files(root, &GlobSet::empty(), None).unwrap();
+    let graph = CodeGraph::build_for_graph(root, &files, true).unwrap();
+    let blast_opts = kagami::graph::blast::BlastOptions {
+        depth: 2,
+        direction: kagami::graph::blast::Direction::Callees,
+        cross_lang: true,
+        include_tests: false,
+        include_env: false,
+        include_docs: false,
+    };
+    let blast =
+        kagami::graph::blast::analyze_blast_radius(&graph, "pkg/db/db.go", "Maybe", &blast_opts)
+            .unwrap();
+    assert!(
+        !blast.impacts.iter().any(|i| i.symbol == "_"),
+        "blast-radius callees of Maybe must not include reverse AssertionLink to _: {:?}",
+        blast.impacts
+    );
+    let snap = CodeGraph::try_load_cached_snapshot(root, &files)
+        .expect("expected warm GraphSnapshot after build_for_graph");
+    let blast_snap = kagami::graph::blast::analyze_blast_snapshot(
+        &snap,
+        "pkg/db/db.go",
+        "Maybe",
+        &blast_opts,
+    )
+    .unwrap();
+    assert!(
+        !blast_snap.impacts.iter().any(|i| i.symbol == "_"),
+        "snapshot blast-radius callees of Maybe must not include _: {:?}",
+        blast_snap.impacts
+    );
+}
+
+#[test]
+fn test_go_generic_method_type_parameter_constraints() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    fs::create_dir_all(root.join("pkg/constraints")).unwrap();
+    fs::create_dir_all(root.join("cmd/app")).unwrap();
+    fs::write(root.join("go.mod"), "module genmethoddemo\n\ngo 1.24\n").unwrap();
+
+    fs::write(
+        root.join("pkg/constraints/constraints.go"),
+        r#"package constraints
+
+type ExtQuery[Q any] interface {
+	Scan(out ...any) error
+}
+
+type DeadExtQuery[Q any] interface {
+	Scan(out ...any) error
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("cmd/app/main.go"),
+        r#"package main
+
+import "genmethoddemo/pkg/constraints"
+
+type hourQuery[Q any] interface {
+	Select() Q
+}
+
+type unionElem interface {
+	~string
+}
+
+type deadConstraint[Q any] interface {
+	Never() Q
+}
+
+type extraParam struct{}
+
+type hourGroups struct{}
+
+type otherReceiver struct{}
+
+func bodyHelper() error { return nil }
+func noResultHelper() {}
+func parenResultHelper() error { return nil }
+
+func (g hourGroups) count[Q hourQuery[Q]](q Q, p extraParam) error {
+	_ = q
+	_ = p
+	return bodyHelper()
+}
+
+func (g *hourGroups) countExt[Q constraints.ExtQuery[Q], R ~int | unionElem](q Q) error {
+	_ = q
+	return nil
+}
+
+func (g hourGroups) applyNoResult[Q hourQuery[Q]](q Q) {
+	_ = q
+	noResultHelper()
+}
+
+func (g hourGroups) applyParenResult[Q hourQuery[Q]](q Q) (int, error) {
+	_ = q
+	return 1, parenResultHelper()
+}
+
+func (g hourGroups) apply[T any](x T) error {
+	_ = x
+	return nil
+}
+
+func (o otherReceiver) apply(x int) error {
+	_ = x
+	return nil
+}
+
+func (g hourGroups) deadMethod[Q deadConstraint[Q], E constraints.DeadExtQuery[E]](q Q) error {
+	_ = q
+	return nil
+}
+
+func main() {
+	var g hourGroups
+	_ = g.count(nil, extraParam{})
+	_ = g.countExt(nil)
+	g.applyNoResult(nil)
+	_, _ = g.applyParenResult(nil)
+	_ = g.apply[int](1)
+}
+"#,
+    )
+    .unwrap();
+
+    let dead = run_dead(root, DeadKinds::All, DeadScope::Prod);
+    let has = |name: &str| dead.iter().any(|(_, s, _)| s == name);
+
+    assert!(
+        !has("hourQuery"),
+        "hourQuery constraint on live generic method must stay live: {:?}",
+        dead
+    );
+    assert!(
+        !has("ExtQuery"),
+        "qualified ExtQuery constraint on live generic method must stay live: {:?}",
+        dead
+    );
+    assert!(
+        !has("unionElem"),
+        "unionElem constraint on live generic method must stay live: {:?}",
+        dead
+    );
+    assert!(
+        !has("extraParam"),
+        "extraParam on live generic method must stay live: {:?}",
+        dead
+    );
+    assert!(
+        !has("bodyHelper"),
+        "bodyHelper called inside live generic method must stay live: {:?}",
+        dead
+    );
+    assert!(
+        !has("noResultHelper"),
+        "noResultHelper called inside result-free generic method must stay live: {:?}",
+        dead
+    );
+    assert!(
+        !has("parenResultHelper"),
+        "parenResultHelper called inside parenthesized-result generic method must stay live: {:?}",
+        dead
+    );
+    assert!(
+        !has("hourGroups.count"),
+        "live generic method must not be dead: {:?}",
+        dead
+    );
+    assert!(
+        !has("hourGroups.countExt"),
+        "live pointer generic method must not be dead: {:?}",
+        dead
+    );
+    assert!(
+        !has("hourGroups.applyNoResult"),
+        "live result-free generic method must not be dead: {:?}",
+        dead
+    );
+    assert!(
+        !has("hourGroups.applyParenResult"),
+        "live parenthesized-result generic method must not be dead: {:?}",
+        dead
+    );
+    assert!(
+        !has("hourGroups.apply"),
+        "explicitly instantiated generic method must not be dead: {:?}",
+        dead
+    );
+
+    assert!(
+        has("otherReceiver.apply"),
+        "unrelated receiver method sharing name with explicit generic call must stay dead: {:?}",
+        dead
+    );
+    assert!(
+        has("hourGroups.deadMethod"),
+        "unused generic method must be dead: {:?}",
+        dead
+    );
+    assert!(
+        has("deadConstraint"),
+        "constraint only used on dead generic method must be dead: {:?}",
+        dead
+    );
+    assert!(
+        has("DeadExtQuery"),
+        "qualified constraint only used on dead generic method must be dead: {:?}",
+        dead
+    );
+}

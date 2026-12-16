@@ -922,6 +922,7 @@ fn extract_with_context_inner(
         impl_macros: Vec::new(),
         cfg_gated_symbols: std::collections::HashMap::new(),
         go_build_tags: Vec::new(),
+        go_blank_var_assertions: Vec::new(),
         type_aliases: std::collections::HashMap::new(),
         rust_uses: Vec::new(),
         rust_mod_paths: Vec::new(),

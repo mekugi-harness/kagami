@@ -43,6 +43,7 @@ pub fn extract_with_control(
     let mut embedded_types: HashMap<String, Vec<String>> = HashMap::new();
     let mut struct_fields: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut func_return_types: HashMap<String, Vec<String>> = HashMap::new();
+    let mut go_blank_var_assertions: Vec<(String, String, usize)> = Vec::new();
     let mut linknames: Vec<GoLinknameDirective> = Vec::new();
 
     let root = tree.root_node();
@@ -59,6 +60,7 @@ pub fn extract_with_control(
     let pkg_aliases = build_pkg_alias_set(&imports);
     let has_wails_import = imports.iter().any(|i| i.contains("wails"));
     let mut pkg_var_types: HashMap<String, Vec<ReceiverStep>> = HashMap::new();
+    let mut has_local_new = false;
     {
         let empty_vars = HashMap::new();
         let empty_env = GoLocalEnv::new(&pkg_aliases, &empty_vars);
@@ -66,14 +68,33 @@ pub fn extract_with_control(
         for child in root.children(&mut pre_cursor) {
             if child.kind() == "var_declaration" {
                 for spec in collect_var_const_specs(child) {
+                    if collect_spec_names(spec, src).iter().any(|n| n == "new") {
+                        has_local_new = true;
+                    }
                     bind_var_spec_to_map(spec, src, &empty_env, &mut pkg_var_types);
                 }
+            } else if child.kind() == "const_declaration" {
+                for spec in collect_var_const_specs(child) {
+                    if collect_spec_names(spec, src).iter().any(|n| n == "new") {
+                        has_local_new = true;
+                    }
+                }
+            } else if child.kind() == "function_declaration"
+                && child
+                    .child_by_field_name("name")
+                    .is_some_and(|n| node_text(n, src).trim() == "new")
+            {
+                has_local_new = true;
             }
         }
     }
 
     let mut cursor = root.walk();
-    for child in root.children(&mut cursor) {
+    let top_children: Vec<Node<'_>> = root.children(&mut cursor).collect();
+    let mut top_idx = 0usize;
+    while top_idx < top_children.len() {
+        let child = top_children[top_idx];
+        top_idx += 1;
         match child.kind() {
             "comment" => {
                 let line = child.start_position().row + 1;
@@ -358,7 +379,14 @@ pub fn extract_with_control(
                     let is_pkg_init_var = is_var
                         && spec
                             .child_by_field_name("value")
-                            .map(|val| contains_call_outside_func_literal(val, src, imports.iter().any(|i| i == "C")))
+                            .map(|val| {
+                                contains_call_outside_func_literal(
+                                    val,
+                                    src,
+                                    imports.iter().any(|i| i == "C"),
+                                    !has_local_new,
+                                )
+                            })
                             .unwrap_or(false);
                     for name in names {
                         let span = node_span(spec, 0);
@@ -435,6 +463,153 @@ pub fn extract_with_control(
                             &mut wails_binds,
                             has_wails_import,
                         );
+                        if is_var
+                            && !is_pkg_init_var
+                            && name == "_"
+                            && let Some(val) = spec.child_by_field_name("value")
+                            && let Some(asserted_ty) =
+                                extract_go_blank_var_asserted_type(val, src, !has_local_new)
+                        {
+                            go_blank_var_assertions.push((
+                                id.clone(),
+                                asserted_ty,
+                                span.start_line,
+                            ));
+                        }
+                    }
+                }
+            }
+            "ERROR" | "expression_statement" if child.has_error() => {
+                // tree-sitter-go does not allow type parameters on method_declaration
+                // (e.g. `func (g hourGroups) count[Q hourQuery[Q]](q Q) error { ... }`),
+                // emitting a top-level ERROR or errored expression_statement header
+                // followed by a sibling `block`.
+                if let Some((recv_text, after_recv)) =
+                    try_split_generic_method_header(node_text(child, src))
+                {
+                    let mut body_node: Option<Node<'_>> = None;
+                    let mut lookahead = top_idx;
+                    while lookahead < top_children.len() {
+                        let sib = top_children[lookahead];
+                        if sib.kind() == "comment" {
+                            let line = sib.start_position().row + 1;
+                            if let Some(dir) = parse_go_linkname(node_text(sib, src), line) {
+                                linknames.push(dir);
+                            }
+                            lookahead += 1;
+                            continue;
+                        }
+                        if sib.kind() == "block" {
+                            body_node = Some(sib);
+                            top_idx = lookahead + 1;
+                        }
+                        break;
+                    }
+                    let recv_src = format!("package _\nfunc {} _() {{}}", recv_text);
+                    let sig_src = if after_recv.trim_end().ends_with('}') {
+                        format!("package _\nfunc {}", after_recv)
+                    } else {
+                        format!("package _\nfunc {} {{}}", after_recv)
+                    };
+                    let mut synth_parser = Parser::new();
+                    if synth_parser
+                        .set_language(&tree_sitter_go::LANGUAGE.into())
+                        .is_ok()
+                        && let Some(recv_tree) = synth_parser.parse(&recv_src, None)
+                        && let Some(sig_tree) = synth_parser.parse(&sig_src, None)
+                        && !recv_tree.root_node().has_error()
+                        && !sig_tree.root_node().has_error()
+                        && let Some(recv_method) =
+                            find_child_by_kind(recv_tree.root_node(), "method_declaration")
+                        && let Some(sig_fn) =
+                            find_child_by_kind(sig_tree.root_node(), "function_declaration")
+                        && let Some(name_node) = sig_fn.child_by_field_name("name")
+                    {
+                        let name = node_text(name_node, &sig_src).to_string();
+                        let recv = extract_receiver_type(recv_method, &recv_src);
+                        let qname = if recv.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{}.{}", recv, name)
+                        };
+                        let mut span = node_span(child, 0);
+                        if let Some(b) = body_node {
+                            let bspan = node_span(b, 0);
+                            span.end_line = bspan.end_line;
+                        }
+                        let id = make_symbol_id(rel_path, &qname, span.start_line);
+                        let vis = go_visibility(&name);
+                        symbols.push(Symbol {
+                            id: id.clone(),
+                            name: name.clone(),
+                            qualified_name: qname.clone(),
+                            kind: SymbolKind::Method,
+                            lang: Language::Go,
+                            file: rel_path.to_string(),
+                            span,
+                            visibility: vis,
+                            is_test: is_test_file,
+                            is_entrypoint: false,
+                            is_dynamic_candidate: vis == Visibility::Public,
+                            is_generated: false,
+                            package_or_module: pkg.clone(),
+                        });
+                        let ret_types = extract_go_return_types(sig_fn, &sig_src);
+                        if ret_types.iter().any(|t| !t.is_empty()) {
+                            func_return_types.insert(id.clone(), ret_types);
+                        }
+                        let mut env = GoLocalEnv::new(&pkg_aliases, &pkg_var_types);
+                        let refs_before = refs.len();
+                        collect_signature_type_refs(recv_method, &recv_src, &id, &env, &mut refs);
+                        collect_signature_type_refs(sig_fn, &sig_src, &id, &env, &mut refs);
+                        let base_line = child.start_position().row + 1;
+                        for r in &mut refs[refs_before..] {
+                            r.line = base_line + r.line.saturating_sub(2);
+                        }
+                        if let Some(body) = body_node {
+                            let params = extract_go_params(sig_fn, &sig_src);
+                            let mut seed_locals = params.clone();
+                            seed_locals.extend(extract_go_named_results(sig_fn, &sig_src));
+                            if let Some(recv_name) = extract_receiver_var_name(recv_method, &recv_src)
+                            {
+                                if !recv.is_empty() {
+                                    env.bind(
+                                        recv_name.clone(),
+                                        0,
+                                        body.end_byte(),
+                                        vec![ReceiverStep::Type(recv.clone())],
+                                    );
+                                }
+                                seed_locals.push(recv_name);
+                            }
+                            let locals = collect_go_locals(body, src, &seed_locals);
+                            env.seed_typed_params(sig_fn, &sig_src, body.end_byte());
+                            env.seed_typed_named_results(sig_fn, &sig_src, body.end_byte());
+                            env.collect_body(body, src, body.end_byte());
+                            collect_refs_and_bridges(
+                                body,
+                                src,
+                                &id,
+                                &locals,
+                                &env,
+                                &mut refs,
+                                &mut bridges,
+                                &mut wails_binds,
+                                has_wails_import,
+                            );
+                            let ir_body = lower_go_node(body, src);
+                            ir_funcs.push(IrFunc {
+                                symbol_id: id,
+                                name: qname,
+                                file: rel_path.to_string(),
+                                lang: Language::Go,
+                                span,
+                                params,
+                                body: ir_body,
+                                is_doc_fence: false,
+                                is_test: is_test_file,
+                            });
+                        }
                     }
                 }
             }
@@ -488,6 +663,7 @@ pub fn extract_with_control(
         impl_macros: Vec::new(),
         cfg_gated_symbols: HashMap::new(),
         go_build_tags,
+        go_blank_var_assertions,
         type_aliases: HashMap::new(),
         rust_uses: Vec::new(),
         rust_mod_paths: Vec::new(),
@@ -754,7 +930,12 @@ fn is_pure_cgo_literal_conversion(node: Node<'_>, src: &str) -> bool {
     is_cgo_conv && is_go_literal_expr(arg)
 }
 
-fn contains_call_outside_func_literal(node: Node<'_>, src: &str, has_cgo_import: bool) -> bool {
+fn contains_call_outside_func_literal(
+    node: Node<'_>,
+    src: &str,
+    has_cgo_import: bool,
+    allow_builtin_new: bool,
+) -> bool {
     let mut stack = vec![node];
     while let Some(n) = stack.pop() {
         match n.kind() {
@@ -771,9 +952,19 @@ fn contains_call_outside_func_literal(node: Node<'_>, src: &str, has_cgo_import:
                     })
                     && n.child_by_field_name("arguments")
                         .is_some_and(|args| args.named_child_count() == 1);
+                // Also ignore builtin `new(T)` zero-value allocations (unless `new` is
+                // shadowed in this file), while still inspecting the argument for nested calls.
+                let is_builtin_new = allow_builtin_new
+                    && n.child_by_field_name("function")
+                        .is_some_and(|f| f.kind() == "identifier" && node_text(f, src).trim() == "new")
+                    && n.child_by_field_name("arguments")
+                        .is_some_and(|args| args.named_child_count() == 1);
                 // Also ignore pure CGo literal conversions like `C.CString("blowfish")`
                 // or `C.int(0)` so cgo/!cgo package vars stay symmetric.
-                if !is_ptr_conversion && !(has_cgo_import && is_pure_cgo_literal_conversion(n, src)) {
+                if !is_ptr_conversion
+                    && !is_builtin_new
+                    && !(has_cgo_import && is_pure_cgo_literal_conversion(n, src))
+                {
                     return true;
                 }
                 if let Some(args) = n.child_by_field_name("arguments") {
@@ -790,6 +981,156 @@ fn contains_call_outside_func_literal(node: Node<'_>, src: &str, has_cgo_import:
         }
     }
     false
+}
+
+/// Split a generic Go method header that tree-sitter-go parsed as an `ERROR` node
+/// (e.g. `func (g hourGroups) count[Q hourQuery[Q]](q Q) error`) into
+/// `(receiver_with_parens, method_name_and_signature)`.
+fn try_split_generic_method_header(text: &str) -> Option<(&str, &str)> {
+    let trimmed = text.trim_start();
+    let after_func = trimmed.strip_prefix("func")?;
+    let first = after_func.chars().next()?;
+    if !(first.is_whitespace() || first == '(') {
+        return None;
+    }
+    let rest = after_func.trim_start();
+    if !rest.starts_with('(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut close_idx = None;
+    for (idx, ch) in rest.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close_idx = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close_idx?;
+    let recv_text = &rest[..=close];
+    let after_recv = rest[close + 1..].trim_start();
+    let mut chars = after_recv.char_indices();
+    let (_, first_id) = chars.next()?;
+    if !(first_id.is_alphabetic() || first_id == '_') {
+        return None;
+    }
+    let mut after_ident_idx = after_recv.len();
+    for (idx, ch) in chars {
+        if !(ch.is_alphanumeric() || ch == '_') {
+            after_ident_idx = idx;
+            break;
+        }
+    }
+    if !after_recv[after_ident_idx..].trim_start().starts_with('[') {
+        return None;
+    }
+    Some((recv_text, after_recv))
+}
+
+/// Extract the primary concrete/generic type name from the RHS of a Go blank-var
+/// compile-time assertion:
+/// - `(*Maybe[Arg])(nil)`, `(*pkg.Maybe[Arg])(nil)`
+/// - `(*MyStruct)(nil)`, `(*pkg.MyStruct)(nil)`
+/// - `&Maybe[Arg]{}`, `Maybe[Arg]{}`
+/// - `new(MyStruct)`, `new(Maybe[Arg])`
+fn extract_go_blank_var_asserted_type(
+    val: Node<'_>,
+    src: &str,
+    allow_builtin_new: bool,
+) -> Option<String> {
+    let mut cur = val;
+    loop {
+        match cur.kind() {
+            "expression_list" => {
+                if cur.named_child_count() != 1 {
+                    return None;
+                }
+                cur = cur.named_child(0)?;
+            }
+            "parenthesized_expression" => {
+                cur = cur.named_child(0)?;
+            }
+            "type_conversion_expression" => {
+                let mut ty = cur.child_by_field_name("type")?;
+                while ty.kind() == "parenthesized_type" {
+                    ty = ty.named_child(0)?;
+                }
+                let name = extract_go_type_name(ty, src)?;
+                return (!name.starts_with("[]")).then_some(name);
+            }
+            "composite_literal" => {
+                let ty = cur.child_by_field_name("type")?;
+                let name = extract_go_type_name(ty, src)?;
+                return (!name.starts_with("[]")).then_some(name);
+            }
+            "unary_expression" => {
+                let op = cur.child_by_field_name("operator").map(|o| node_text(o, src).trim());
+                if op == Some("&") {
+                    cur = cur.child_by_field_name("operand")?;
+                } else {
+                    return None;
+                }
+            }
+            "call_expression" => {
+                let func = cur.child_by_field_name("function")?;
+                let args = cur.child_by_field_name("arguments")?;
+                if args.named_child_count() != 1 {
+                    return None;
+                }
+                if allow_builtin_new
+                    && func.kind() == "identifier"
+                    && node_text(func, src).trim() == "new"
+                {
+                    let arg = args.named_child(0)?;
+                    return extract_go_type_name_from_expr_or_type(arg, src);
+                }
+                if func.kind() == "parenthesized_expression"
+                    && let Some(inner) = func.named_child(0)
+                    && matches!(inner.kind(), "pointer_type" | "unary_expression")
+                {
+                    let target = if inner.kind() == "unary_expression" {
+                        inner.child_by_field_name("operand")?
+                    } else {
+                        inner.named_child(0)?
+                    };
+                    return extract_go_type_name_from_expr_or_type(target, src);
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn extract_go_type_name_from_expr_or_type(node: Node<'_>, src: &str) -> Option<String> {
+    if let Some(ty) = extract_go_type_name(node, src) {
+        return (!ty.starts_with("[]")).then_some(ty);
+    }
+    match node.kind() {
+        "identifier" => {
+            let t = node_text(node, src).trim();
+            (!t.is_empty() && !is_go_builtin_type(t)).then(|| t.to_string())
+        }
+        "selector_expression" => {
+            let pkg = node.child_by_field_name("operand").map(|p| node_text(p, src).trim())?;
+            let name = node.child_by_field_name("field").map(|n| node_text(n, src).trim())?;
+            (!pkg.is_empty() && !name.is_empty()).then(|| format!("{}.{}", pkg, name))
+        }
+        "index_expression" | "index_list_expression" | "type_instantiation_expression" => {
+            let base = node
+                .child_by_field_name("operand")
+                .or_else(|| node.child_by_field_name("function"))
+                .or_else(|| node.named_child(0))?;
+            extract_go_type_name_from_expr_or_type(base, src)
+        }
+        _ => None,
+    }
 }
 
 fn go_visibility(name: &str) -> Visibility {
@@ -2101,6 +2442,41 @@ fn collect_refs_and_bridges_inner(
             "type_conversion_expression" => {
                 if let Some(op) = n.child_by_field_name("operand") {
                     emit_value_ref(op, src, from_id, locals, env, refs);
+                }
+                // tree-sitter-go parses `r.apply[T](x)` (one type arg + one value arg) as a
+                // type_conversion_expression whose `type` is a generic_type wrapping a
+                // qualified_type. When the qualifier is a value receiver (not an imported
+                // package alias), emit a receiver-chained call instead of a chain-less TypeRef.
+                if let Some(ty) = n.child_by_field_name("type")
+                    && ty.kind() == "generic_type"
+                    && let Some(base) = ty.child_by_field_name("type")
+                    && base.kind() == "qualified_type"
+                    && let Some(pkg_node) = base.child_by_field_name("package")
+                    && let Some(name_node) = base.child_by_field_name("name")
+                {
+                    let recv_var = node_text(pkg_node, src).trim();
+                    let method_name = node_text(name_node, src).trim();
+                    if !recv_var.is_empty()
+                        && !method_name.is_empty()
+                        && !env.is_pkg_alias(recv_var, n.start_byte())
+                        && let Some(chain) = env.lookup(recv_var, n.start_byte())
+                    {
+                        refs.push(RawRef {
+                            from_symbol_id: from_id.to_string(),
+                            target_name: method_name.to_string(),
+                            qualifier: Some(recv_var.to_string()),
+                            kind: EdgeKind::Calls,
+                            line: n.start_position().row + 1,
+                            receiver_chain: Some(chain.to_vec()),
+                        });
+                        if let Some(type_args) = ty.child_by_field_name("type_arguments") {
+                            stack.push(type_args);
+                        }
+                        if let Some(op) = n.child_by_field_name("operand") {
+                            stack.push(op);
+                        }
+                        continue;
+                    }
                 }
             }
             "array_type" => {
