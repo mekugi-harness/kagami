@@ -423,6 +423,9 @@ pub fn analyze_blast_radius(
                 if !opts.include_env && edge.kind == EdgeKind::EnvRef {
                     continue;
                 }
+                if edge.kind == EdgeKind::AssertionLink {
+                    continue;
+                }
                 let next_id = if dir == "caller" {
                     &edge.from
                 } else {
@@ -893,6 +896,9 @@ pub(super) fn analyze_grouped_snapshot(
                     continue;
                 }
                 if !opts.include_env && edge.kind == EdgeKind::EnvRef {
+                    continue;
+                }
+                if edge.kind == EdgeKind::AssertionLink {
                     continue;
                 }
                 let targets = if dir == DIR_CALLER {

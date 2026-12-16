@@ -119,6 +119,9 @@ pub enum EdgeKind {
     RecipeDep,
     DocLink,
     DocRef,
+    /// Reverse liveness edge from an asserted concrete/generic type to a Go `var _`
+    /// compile-time assertion. Traversed by dead-code reachability, ignored by blast-radius.
+    AssertionLink,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

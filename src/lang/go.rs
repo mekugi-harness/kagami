@@ -60,6 +60,7 @@ pub fn extract_with_control(
     let pkg_aliases = build_pkg_alias_set(&imports);
     let has_wails_import = imports.iter().any(|i| i.contains("wails"));
     let mut pkg_var_types: HashMap<String, Vec<ReceiverStep>> = HashMap::new();
+    let mut has_local_new = false;
     {
         let empty_vars = HashMap::new();
         let empty_env = GoLocalEnv::new(&pkg_aliases, &empty_vars);
@@ -67,8 +68,23 @@ pub fn extract_with_control(
         for child in root.children(&mut pre_cursor) {
             if child.kind() == "var_declaration" {
                 for spec in collect_var_const_specs(child) {
+                    if collect_spec_names(spec, src).iter().any(|n| n == "new") {
+                        has_local_new = true;
+                    }
                     bind_var_spec_to_map(spec, src, &empty_env, &mut pkg_var_types);
                 }
+            } else if child.kind() == "const_declaration" {
+                for spec in collect_var_const_specs(child) {
+                    if collect_spec_names(spec, src).iter().any(|n| n == "new") {
+                        has_local_new = true;
+                    }
+                }
+            } else if child.kind() == "function_declaration"
+                && child
+                    .child_by_field_name("name")
+                    .is_some_and(|n| node_text(n, src).trim() == "new")
+            {
+                has_local_new = true;
             }
         }
     }
@@ -363,7 +379,14 @@ pub fn extract_with_control(
                     let is_pkg_init_var = is_var
                         && spec
                             .child_by_field_name("value")
-                            .map(|val| contains_call_outside_func_literal(val, src, imports.iter().any(|i| i == "C")))
+                            .map(|val| {
+                                contains_call_outside_func_literal(
+                                    val,
+                                    src,
+                                    imports.iter().any(|i| i == "C"),
+                                    !has_local_new,
+                                )
+                            })
                             .unwrap_or(false);
                     for name in names {
                         let span = node_span(spec, 0);
@@ -444,7 +467,8 @@ pub fn extract_with_control(
                             && !is_pkg_init_var
                             && name == "_"
                             && let Some(val) = spec.child_by_field_name("value")
-                            && let Some(asserted_ty) = extract_go_blank_var_asserted_type(val, src)
+                            && let Some(asserted_ty) =
+                                extract_go_blank_var_asserted_type(val, src, !has_local_new)
                         {
                             go_blank_var_assertions.push((
                                 id.clone(),
@@ -455,10 +479,11 @@ pub fn extract_with_control(
                     }
                 }
             }
-            "ERROR" => {
+            "ERROR" | "expression_statement" if child.has_error() => {
                 // tree-sitter-go does not allow type parameters on method_declaration
                 // (e.g. `func (g hourGroups) count[Q hourQuery[Q]](q Q) error { ... }`),
-                // emitting a top-level ERROR header followed by a sibling `block`.
+                // emitting a top-level ERROR or errored expression_statement header
+                // followed by a sibling `block`.
                 if let Some((recv_text, after_recv)) =
                     try_split_generic_method_header(node_text(child, src))
                 {
@@ -905,7 +930,12 @@ fn is_pure_cgo_literal_conversion(node: Node<'_>, src: &str) -> bool {
     is_cgo_conv && is_go_literal_expr(arg)
 }
 
-fn contains_call_outside_func_literal(node: Node<'_>, src: &str, has_cgo_import: bool) -> bool {
+fn contains_call_outside_func_literal(
+    node: Node<'_>,
+    src: &str,
+    has_cgo_import: bool,
+    allow_builtin_new: bool,
+) -> bool {
     let mut stack = vec![node];
     while let Some(n) = stack.pop() {
         match n.kind() {
@@ -922,9 +952,19 @@ fn contains_call_outside_func_literal(node: Node<'_>, src: &str, has_cgo_import:
                     })
                     && n.child_by_field_name("arguments")
                         .is_some_and(|args| args.named_child_count() == 1);
+                // Also ignore builtin `new(T)` zero-value allocations (unless `new` is
+                // shadowed in this file), while still inspecting the argument for nested calls.
+                let is_builtin_new = allow_builtin_new
+                    && n.child_by_field_name("function")
+                        .is_some_and(|f| f.kind() == "identifier" && node_text(f, src).trim() == "new")
+                    && n.child_by_field_name("arguments")
+                        .is_some_and(|args| args.named_child_count() == 1);
                 // Also ignore pure CGo literal conversions like `C.CString("blowfish")`
                 // or `C.int(0)` so cgo/!cgo package vars stay symmetric.
-                if !is_ptr_conversion && !(has_cgo_import && is_pure_cgo_literal_conversion(n, src)) {
+                if !is_ptr_conversion
+                    && !is_builtin_new
+                    && !(has_cgo_import && is_pure_cgo_literal_conversion(n, src))
+                {
                     return true;
                 }
                 if let Some(args) = n.child_by_field_name("arguments") {
@@ -999,7 +1039,11 @@ fn try_split_generic_method_header(text: &str) -> Option<(&str, &str)> {
 /// - `(*MyStruct)(nil)`, `(*pkg.MyStruct)(nil)`
 /// - `&Maybe[Arg]{}`, `Maybe[Arg]{}`
 /// - `new(MyStruct)`, `new(Maybe[Arg])`
-fn extract_go_blank_var_asserted_type(val: Node<'_>, src: &str) -> Option<String> {
+fn extract_go_blank_var_asserted_type(
+    val: Node<'_>,
+    src: &str,
+    allow_builtin_new: bool,
+) -> Option<String> {
     let mut cur = val;
     loop {
         match cur.kind() {
@@ -1039,7 +1083,10 @@ fn extract_go_blank_var_asserted_type(val: Node<'_>, src: &str) -> Option<String
                 if args.named_child_count() != 1 {
                     return None;
                 }
-                if func.kind() == "identifier" && node_text(func, src).trim() == "new" {
+                if allow_builtin_new
+                    && func.kind() == "identifier"
+                    && node_text(func, src).trim() == "new"
+                {
                     let arg = args.named_child(0)?;
                     return extract_go_type_name_from_expr_or_type(arg, src);
                 }
@@ -2395,6 +2442,41 @@ fn collect_refs_and_bridges_inner(
             "type_conversion_expression" => {
                 if let Some(op) = n.child_by_field_name("operand") {
                     emit_value_ref(op, src, from_id, locals, env, refs);
+                }
+                // tree-sitter-go parses `r.apply[T](x)` (one type arg + one value arg) as a
+                // type_conversion_expression whose `type` is a generic_type wrapping a
+                // qualified_type. When the qualifier is a value receiver (not an imported
+                // package alias), emit a receiver-chained call instead of a chain-less TypeRef.
+                if let Some(ty) = n.child_by_field_name("type")
+                    && ty.kind() == "generic_type"
+                    && let Some(base) = ty.child_by_field_name("type")
+                    && base.kind() == "qualified_type"
+                    && let Some(pkg_node) = base.child_by_field_name("package")
+                    && let Some(name_node) = base.child_by_field_name("name")
+                {
+                    let recv_var = node_text(pkg_node, src).trim();
+                    let method_name = node_text(name_node, src).trim();
+                    if !recv_var.is_empty()
+                        && !method_name.is_empty()
+                        && !env.is_pkg_alias(recv_var, n.start_byte())
+                        && let Some(chain) = env.lookup(recv_var, n.start_byte())
+                    {
+                        refs.push(RawRef {
+                            from_symbol_id: from_id.to_string(),
+                            target_name: method_name.to_string(),
+                            qualifier: Some(recv_var.to_string()),
+                            kind: EdgeKind::Calls,
+                            line: n.start_position().row + 1,
+                            receiver_chain: Some(chain.to_vec()),
+                        });
+                        if let Some(type_args) = ty.child_by_field_name("type_arguments") {
+                            stack.push(type_args);
+                        }
+                        if let Some(op) = n.child_by_field_name("operand") {
+                            stack.push(op);
+                        }
+                        continue;
+                    }
                 }
             }
             "array_type" => {

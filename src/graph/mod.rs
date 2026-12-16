@@ -2758,12 +2758,12 @@ fn materialize_go_blank_var_assertion_edges(
                 by_pkg_name,
                 symbols,
             ) && type_id != *blank_id
-                && seen.insert_str(&type_id, blank_id, EdgeKind::TypeRef)
+                && seen.insert_str(&type_id, blank_id, EdgeKind::AssertionLink)
             {
                 edges.push(Edge {
                     from: type_id,
                     to: blank_id.clone(),
-                    kind: EdgeKind::TypeRef,
+                    kind: EdgeKind::AssertionLink,
                     confidence: Confidence::Exact,
                     file: ext.file.clone(),
                     line: *line,
