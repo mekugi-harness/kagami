@@ -1,8 +1,74 @@
 use crate::graph::markdown::PathExistence;
 use crate::model::{FileExtract, Language};
+use serde::de::{self, Deserializer, MapAccess, Visitor};
+use serde::Deserialize;
 use serde_json::Value;
+use std::fmt;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+
+#[derive(Debug, Default, Deserialize)]
+struct RawTsConfig {
+    #[serde(default)]
+    extends: Option<Value>,
+    #[serde(default, rename = "compilerOptions")]
+    compiler_options: Option<RawCompilerOptions>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawCompilerOptions {
+    #[serde(default, rename = "baseUrl")]
+    base_url: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_ordered_paths")]
+    paths: Option<Vec<(String, Vec<String>)>>,
+}
+
+fn deserialize_ordered_paths<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<(String, Vec<String>)>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct PathsVisitor;
+
+    impl<'de> Visitor<'de> for PathsVisitor {
+        type Value = Option<Vec<(String, Vec<String>)>>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a map of path patterns to target arrays")
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut entries: Vec<(String, Vec<String>)> = Vec::new();
+            while let Some((key, val)) = map.next_entry::<String, serde_json::Value>()? {
+                if let Some(arr) = val.as_array() {
+                    let targets: Vec<String> = arr
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect();
+                    if !targets.is_empty() {
+                        if let Some(existing) = entries.iter_mut().find(|(k, _)| k == &key) {
+                            existing.1 = targets;
+                        } else {
+                            entries.push((key, targets));
+                        }
+                    }
+                }
+            }
+            Ok(Some(entries))
+        }
+    }
+
+    deserializer.deserialize_any(PathsVisitor)
+}
 
 #[derive(Debug, Clone)]
 struct TsPathMapping {
@@ -191,12 +257,12 @@ fn parse_tsconfig_with_extends(
     depth: usize,
 ) -> Option<TsConfigEntry> {
     let cleaned = strip_jsonc(raw);
-    let val: Value = serde_json::from_str(&cleaned).ok()?;
+    let parsed: RawTsConfig = serde_json::from_str(&cleaned).ok()?;
     let cfg_dir = parent_dir(rel_cfg);
 
     let mut base_entry: Option<TsConfigEntry> = None;
     if depth < 4
-        && let Some(ext_str) = val.get("extends").and_then(|v| v.as_str())
+        && let Some(ext_str) = parsed.extends.as_ref().and_then(|v| v.as_str())
         && (ext_str.starts_with("./") || ext_str.starts_with("../"))
     {
         let mut candidates = Vec::new();
@@ -225,9 +291,9 @@ fn parse_tsconfig_with_extends(
         }
     }
 
-    let comp = val.get("compilerOptions");
+    let comp = parsed.compiler_options.as_ref();
     let own_base_url = comp
-        .and_then(|c| c.get("baseUrl"))
+        .and_then(|c| c.base_url.as_ref())
         .and_then(|v| v.as_str())
         .and_then(|b| join_rel_path(cfg_dir, b));
 
@@ -243,56 +309,36 @@ fn parse_tsconfig_with_extends(
         (cfg_dir.to_string(), false, false)
     };
 
-    let mut merged_paths: HashMap<String, TsPathMapping> = HashMap::new();
-    let child_paths_obj = comp
-        .and_then(|c| c.get("paths"))
-        .and_then(|v| v.as_object());
-    if child_paths_obj.is_none() {
-        if let Some(parent) = base_entry {
-            for mut mapping in parent.paths {
-                if child_overrides_base_url {
-                    mapping.base_dir = base_dir.clone();
-                }
-                merged_paths.insert(mapping.pattern.clone(), mapping);
-            }
+    let mut paths: Vec<TsPathMapping> = Vec::new();
+    if let Some(child_paths) = comp.and_then(|c| c.paths.as_ref()) {
+        for (pat, targets) in child_paths {
+            paths.push(TsPathMapping {
+                pattern: pat.clone(),
+                base_dir: base_dir.clone(),
+                targets: targets.clone(),
+            });
         }
-    }
-    if let Some(paths_obj) = child_paths_obj {
-        for (pat, targets_val) in paths_obj {
-            if let Some(arr) = targets_val.as_array() {
-                let targets: Vec<String> = arr
-                    .iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect();
-                if !targets.is_empty() {
-                    merged_paths.insert(
-                        pat.clone(),
-                        TsPathMapping {
-                            pattern: pat.clone(),
-                            base_dir: base_dir.clone(),
-                            targets,
-                        },
-                    );
-                }
+    } else if let Some(parent) = base_entry {
+        for mut mapping in parent.paths {
+            if child_overrides_base_url {
+                mapping.base_dir = base_dir.clone();
             }
+            paths.push(mapping);
         }
     }
 
-    let mut paths: Vec<TsPathMapping> = merged_paths.into_values().collect();
-    // Order exact matches before wildcards, and longer wildcard prefixes before shorter ones.
+    // Stable sort: exact matches before wildcards, longer wildcard prefixes first,
+    // preserving tsconfig declaration order for equal-length prefixes.
     paths.sort_by(|a, b| {
         let a = &a.pattern;
         let b = &b.pattern;
         let a_wild = a.contains('*');
         let b_wild = b.contains('*');
-        a_wild
-            .cmp(&b_wild)
-            .then_with(|| {
-                let a_pre = a.split_once('*').map(|(p, _)| p.len()).unwrap_or(a.len());
-                let b_pre = b.split_once('*').map(|(p, _)| p.len()).unwrap_or(b.len());
-                b_pre.cmp(&a_pre)
-            })
-            .then_with(|| a.cmp(b))
+        a_wild.cmp(&b_wild).then_with(|| {
+            let a_pre = a.split_once('*').map(|(p, _)| p.len()).unwrap_or(a.len());
+            let b_pre = b.split_once('*').map(|(p, _)| p.len()).unwrap_or(b.len());
+            b_pre.cmp(&a_pre)
+        })
     });
 
     Some(TsConfigEntry {
