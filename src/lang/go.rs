@@ -348,7 +348,7 @@ pub fn extract_with_control(
                     let is_pkg_init_var = is_var
                         && spec
                             .child_by_field_name("value")
-                            .map(|val| contains_call_outside_func_literal(val, src))
+                            .map(|val| contains_call_outside_func_literal(val, src, imports.iter().any(|i| i == "C")))
                             .unwrap_or(false);
                     for name in names {
                         let span = node_span(spec, 0);
@@ -624,7 +624,7 @@ pub(crate) fn extract_go_build_tags(src: &str) -> Vec<String> {
                 if !expr.is_empty() {
                     tags.push(expr.to_string());
                 }
-            } else if rest.starts_with([' ', '\t']) {
+            } else {
                 let trimmed = rest.trim_start_matches([' ', '\t']);
                 if let Some(expr) = trimmed.strip_prefix("+build")
                     && (expr.is_empty() || expr.starts_with([' ', '\t']))
@@ -734,7 +734,7 @@ fn is_pure_cgo_literal_conversion(node: Node<'_>, src: &str) -> bool {
     is_cgo_conv && is_go_literal_expr(arg)
 }
 
-fn contains_call_outside_func_literal(node: Node<'_>, src: &str) -> bool {
+fn contains_call_outside_func_literal(node: Node<'_>, src: &str, has_cgo_import: bool) -> bool {
     let mut stack = vec![node];
     while let Some(n) = stack.pop() {
         match n.kind() {
@@ -753,7 +753,7 @@ fn contains_call_outside_func_literal(node: Node<'_>, src: &str) -> bool {
                         .is_some_and(|args| args.named_child_count() == 1);
                 // Also ignore pure CGo literal conversions like `C.CString("blowfish")`
                 // or `C.int(0)` so cgo/!cgo package vars stay symmetric.
-                if !is_ptr_conversion && !is_pure_cgo_literal_conversion(n, src) {
+                if !is_ptr_conversion && !(has_cgo_import && is_pure_cgo_literal_conversion(n, src)) {
                     return true;
                 }
                 if let Some(args) = n.child_by_field_name("arguments") {
