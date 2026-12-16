@@ -1000,9 +1000,27 @@ impl CodeGraph {
                 }
                 by_file_name
                     .entry((ext.file.as_str(), sym.name.as_str()))
+                    .and_modify(|existing_id| {
+                        if sym.kind != SymbolKind::Method
+                            && symbols
+                                .get(existing_id.as_str())
+                                .is_some_and(|s| s.kind == SymbolKind::Method)
+                        {
+                            *existing_id = sym.id.clone();
+                        }
+                    })
                     .or_insert_with(|| sym.id.clone());
                 by_file_name
                     .entry((ext.file.as_str(), sym.qualified_name.as_str()))
+                    .and_modify(|existing_id| {
+                        if sym.kind != SymbolKind::Method
+                            && symbols
+                                .get(existing_id.as_str())
+                                .is_some_and(|s| s.kind == SymbolKind::Method)
+                        {
+                            *existing_id = sym.id.clone();
+                        }
+                    })
                     .or_insert_with(|| sym.id.clone());
                 if !sym.package_or_module.is_empty() {
                     by_pkg_name
@@ -1063,6 +1081,24 @@ impl CodeGraph {
             .filter(|e| !e.ts_star_reexports.is_empty())
             .map(|e| (e.file.as_str(), e.ts_star_reexports.as_slice()))
             .collect();
+        let mut go_linkname_peers: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
+        for ext in &extracts {
+            if ext.lang != Language::Go {
+                continue;
+            }
+            for r in &ext.refs {
+                if let Some(pkg) = r
+                    .qualifier
+                    .as_deref()
+                    .and_then(|q| q.strip_prefix("go:linkname:"))
+                {
+                    go_linkname_peers
+                        .entry((pkg, r.target_name.as_str()))
+                        .or_default()
+                        .push(r.from_symbol_id.as_str());
+                }
+            }
+        }
 
         // Intern all symbol IDs to dense u32 indices for zero-clone resolution & edge dedup.
         let mut sym_ids: Vec<&str> = Vec::with_capacity(symbols.len());
@@ -1178,6 +1214,7 @@ impl CodeGraph {
                             &rust_index,
                             &ts_index,
                             &ts_star_reexports,
+                            &go_linkname_peers,
                             &mut qbuf,
                         )
                     };
@@ -1186,6 +1223,10 @@ impl CodeGraph {
                     } else {
                         resolved
                     };
+                    let is_go_linkname = ext.lang == Language::Go
+                        && r.qualifier
+                            .as_deref()
+                            .is_some_and(|q| q.starts_with("go:linkname:"));
                     for (target_id, conf) in resolved {
                         let Some(&to_idx) = sym_to_idx.get(target_id.as_str()) else {
                             continue;
@@ -1204,6 +1245,18 @@ impl CodeGraph {
                             line: r.line as u32,
                             cross_lang,
                         });
+                        if is_go_linkname {
+                            local_edges.push(RawResolvedEdge {
+                                group: None,
+                                from_idx: to_idx,
+                                to_idx: from_idx,
+                                kind: r.kind,
+                                confidence: conf,
+                                file_idx: file_idx as u32,
+                                line: r.line as u32,
+                                cross_lang,
+                            });
+                        }
                     }
                 }
                 Ok(local_edges)
@@ -2856,6 +2909,7 @@ fn resolve_ref(
     rust_index: &RustTypeIndex<'_>,
     ts_index: &TsClassIndex,
     ts_star_reexports: &HashMap<&str, &[String]>,
+    go_linkname_peers: &HashMap<(&str, &str), Vec<&str>>,
     qbuf: &mut String,
 ) -> Vec<(String, Confidence)> {
     // 0. Direct symbol ID match (e.g. Svelte component -> <module> script block)
@@ -3029,13 +3083,13 @@ fn resolve_ref(
             }
         }
         if let Some(id) = by_file_name.get(&(ext.file.as_str(), r.target_name.as_str())) {
-            let is_rust_bare_method = ext.lang == Language::Rust
-                && r.kind == EdgeKind::Calls
+            let is_bare_method = ((ext.lang == Language::Rust && r.kind == EdgeKind::Calls)
+                || ext.lang == Language::Go)
                 && symbols
                     .get(id)
                     .map(|s| s.kind == SymbolKind::Method)
                     .unwrap_or(false);
-            if !is_rust_bare_method {
+            if !is_bare_method {
                 return vec![(id.clone(), Confidence::Resolved)];
             }
         }
@@ -3043,6 +3097,62 @@ fn resolve_ref(
 
     // 2. O(1) qualified match (Type.Method or Type::method)
     if let Some(ref qual) = r.qualifier {
+        if ext.lang == Language::Go
+            && let Some(imp_path) = qual.strip_prefix("go:linkname:")
+        {
+            let mut out: Vec<(String, Confidence)> = Vec::new();
+            let mut seen: FxHashSet<&str> = FxHashSet::default();
+            let matches_pkg = |s: &Symbol| -> bool {
+                let dir = s.file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                if imp_path.contains('/') {
+                    if dir.is_empty() {
+                        imp_path.split('/').count() <= 3
+                            && imp_path
+                                .rsplit('/')
+                                .next()
+                                .is_some_and(|last| last == s.package_or_module)
+                    } else {
+                        import_path_matches_dir(imp_path, dir)
+                    }
+                } else {
+                    dir == imp_path
+                        || dir.ends_with(&format!("/{}", imp_path))
+                        || s.package_or_module == imp_path
+                        || s.package_or_module.ends_with(&format!("::{}", imp_path))
+                }
+            };
+            if r.target_name.contains('.') {
+                if let Some(ids) = by_lang_qname.get(&(Language::Go, r.target_name.as_str())) {
+                    for id in ids {
+                        if id != &r.from_symbol_id
+                            && symbols.get(id).is_some_and(matches_pkg)
+                            && seen.insert(id.as_str())
+                        {
+                            out.push((id.clone(), Confidence::Resolved));
+                        }
+                    }
+                }
+            } else if let Some(ids) = by_lang_name.get(&(Language::Go, r.target_name.as_str())) {
+                for id in ids {
+                    if id != &r.from_symbol_id
+                        && symbols
+                            .get(id)
+                            .is_some_and(|s| s.kind != SymbolKind::Method && matches_pkg(s))
+                        && seen.insert(id.as_str())
+                    {
+                        out.push((id.clone(), Confidence::Resolved));
+                    }
+                }
+            }
+            if let Some(peers) = go_linkname_peers.get(&(imp_path, r.target_name.as_str())) {
+                for &peer_id in peers {
+                    if peer_id != r.from_symbol_id.as_str() && seen.insert(peer_id) {
+                        out.push((peer_id.to_string(), Confidence::Resolved));
+                    }
+                }
+            }
+            return out;
+        }
         // Exact file-path qualifier (relative Svelte component, <script module>, or TS/JS relative import)
         if let Some(id) = by_file_name.get(&(qual.as_str(), r.target_name.as_str())) {
             return vec![(id.clone(), Confidence::Resolved)];
@@ -3411,7 +3521,10 @@ fn resolve_ref(
             r.target_name.as_str(),
         )) {
             let filtered: Vec<&String> =
-                if ext.lang == Language::Rust && r.qualifier.is_none() && r.kind == EdgeKind::Calls
+                if (ext.lang == Language::Rust
+                    && r.qualifier.is_none()
+                    && r.kind == EdgeKind::Calls)
+                    || (ext.lang == Language::Go && r.qualifier.is_none())
                 {
                     ids.iter()
                         .filter(|id| {
@@ -3419,7 +3532,8 @@ fn resolve_ref(
                                 .get(*id)
                                 .map(|s| {
                                     s.kind != SymbolKind::Method
-                                        && rust_index.is_visible_from_file(&ext.file, s)
+                                        && (ext.lang != Language::Rust
+                                            || rust_index.is_visible_from_file(&ext.file, s))
                                 })
                                 .unwrap_or(false)
                         })

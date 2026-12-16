@@ -42,6 +42,7 @@ pub fn extract_with_control(
     let mut embedded_types: HashMap<String, Vec<String>> = HashMap::new();
     let mut struct_fields: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut func_return_types: HashMap<String, Vec<String>> = HashMap::new();
+    let mut linknames: Vec<GoLinknameDirective> = Vec::new();
 
     let root = tree.root_node();
     // Pre-pass: collect imports and top-level package var types so function/method bodies
@@ -72,6 +73,12 @@ pub fn extract_with_control(
     let mut cursor = root.walk();
     for child in root.children(&mut cursor) {
         match child.kind() {
+            "comment" => {
+                let line = child.start_position().row + 1;
+                if let Some(dir) = parse_go_linkname(node_text(child, src), line) {
+                    linknames.push(dir);
+                }
+            }
             "package_clause" => {
                 if let Some(id) = find_child_by_kind(child, "package_identifier") {
                     let pname = node_text(id, src);
@@ -415,6 +422,27 @@ pub fn extract_with_control(
         }
     }
 
+    for dir in linknames {
+        let from_sym = symbols
+            .iter()
+            .find(|s| s.kind != SymbolKind::Method && s.name == dir.local_name)
+            .or_else(|| {
+                symbols
+                    .iter()
+                    .find(|s| s.qualified_name == dir.local_name)
+            });
+        if let Some(sym) = from_sym {
+            refs.push(RawRef {
+                from_symbol_id: sym.id.clone(),
+                target_name: dir.target_name,
+                qualifier: Some(format!("go:linkname:{}", dir.target_pkg)),
+                kind: EdgeKind::Calls,
+                line: dir.line,
+                receiver_chain: None,
+            });
+        }
+    }
+
     let md_imports = crate::lang::extract_go_md_imports(src, &symbols);
     Ok(FileExtract {
         file: rel_path.to_string(),
@@ -446,6 +474,52 @@ pub fn extract_with_control(
         doc_refs: Vec::new(),
         doc_units: Vec::new(),
         md_imports,
+    })
+}
+
+struct GoLinknameDirective {
+    local_name: String,
+    target_pkg: String,
+    target_name: String,
+    line: usize,
+}
+
+fn normalize_go_linkname_symbol(raw: &str) -> String {
+    if let Some((recv, method)) = raw.split_once(").") {
+        let recv = recv.trim_start_matches('(').trim_start_matches('*');
+        if !recv.is_empty() && !method.is_empty() {
+            return format!("{}.{}", recv, method);
+        }
+    }
+    raw.to_string()
+}
+
+fn parse_go_linkname(comment_text: &str, line: usize) -> Option<GoLinknameDirective> {
+    let rest = comment_text.strip_prefix("//go:linkname")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let mut parts = rest.split_whitespace();
+    let local_raw = parts.next()?;
+    let target_raw = parts.next()?;
+    let local_name = normalize_go_linkname_symbol(local_raw);
+    let (prefix, last_seg) = match target_raw.rsplit_once('/') {
+        Some((p, seg)) => (Some(p), seg),
+        None => (None, target_raw),
+    };
+    let (pkg_tail, sym_raw) = last_seg.split_once('.')?;
+    if pkg_tail.is_empty() || sym_raw.is_empty() {
+        return None;
+    }
+    let target_pkg = match prefix {
+        Some(p) => format!("{}/{}", p, pkg_tail),
+        None => pkg_tail.to_string(),
+    };
+    Some(GoLinknameDirective {
+        local_name,
+        target_pkg,
+        target_name: normalize_go_linkname_symbol(sym_raw),
+        line,
     })
 }
 
@@ -1491,7 +1565,7 @@ fn emit_value_ref(
     env: &GoLocalEnv<'_>,
     refs: &mut Vec<RawRef>,
 ) {
-    while expr.kind() == "parenthesized_expression" {
+    while matches!(expr.kind(), "parenthesized_expression" | "variadic_argument") {
         let Some(inner) = expr.named_child(0) else {
             break;
         };
@@ -1796,6 +1870,11 @@ fn collect_refs_and_bridges_inner(
                     if ch.is_named() {
                         emit_value_ref(ch, src, from_id, locals, env, refs);
                     }
+                }
+            }
+            "type_conversion_expression" => {
+                if let Some(op) = n.child_by_field_name("operand") {
+                    emit_value_ref(op, src, from_id, locals, env, refs);
                 }
             }
             "array_type" => {
