@@ -5,7 +5,7 @@ use crate::lang::{
 };
 use crate::model::{
     BridgeHint, BridgeKind, BridgeRole, Confidence, EdgeKind, FileExtract, Language, RawRef,
-    ReceiverStep, Symbol, SymbolKind, Visibility,
+    ReceiverStep, Symbol, SymbolKind, Visibility, WailsBind,
 };
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
@@ -37,6 +37,7 @@ pub fn extract_with_control(
     let mut symbols = Vec::new();
     let mut refs = Vec::new();
     let mut bridges = Vec::new();
+    let mut wails_binds = Vec::new();
     let mut ir_funcs = Vec::new();
     let mut interface_methods: HashMap<String, Vec<String>> = HashMap::new();
     let mut embedded_types: HashMap<String, Vec<String>> = HashMap::new();
@@ -56,6 +57,7 @@ pub fn extract_with_control(
         }
     }
     let pkg_aliases = build_pkg_alias_set(&imports);
+    let has_wails_import = imports.iter().any(|i| i.contains("wails"));
     let mut pkg_var_types: HashMap<String, Vec<ReceiverStep>> = HashMap::new();
     {
         let empty_vars = HashMap::new();
@@ -141,6 +143,8 @@ pub fn extract_with_control(
                             &env,
                             &mut refs,
                             &mut bridges,
+                            &mut wails_binds,
+                            has_wails_import,
                         );
                         let ir_body = lower_go_node(body, src);
                         ir_funcs.push(IrFunc {
@@ -217,6 +221,8 @@ pub fn extract_with_control(
                             &env,
                             &mut refs,
                             &mut bridges,
+                            &mut wails_binds,
+                            has_wails_import,
                         );
                         let ir_body = lower_go_node(body, src);
                         ir_funcs.push(IrFunc {
@@ -311,6 +317,8 @@ pub fn extract_with_control(
                                     &empty_env,
                                     &mut refs,
                                     &mut bridges,
+                                    &mut wails_binds,
+                                    has_wails_import,
                                 );
                             }
                             if let Some(type_node) = spec.child_by_field_name("type") {
@@ -322,6 +330,8 @@ pub fn extract_with_control(
                                     &empty_env,
                                     &mut refs,
                                     &mut bridges,
+                                    &mut wails_binds,
+                                    has_wails_import,
                                 );
                             }
                         }
@@ -386,6 +396,8 @@ pub fn extract_with_control(
                                 &empty_env,
                                 &mut refs,
                                 &mut bridges,
+                                &mut wails_binds,
+                                has_wails_import,
                             );
                         }
                         if !is_var
@@ -408,6 +420,8 @@ pub fn extract_with_control(
                                 &empty_env,
                                 &mut refs,
                                 &mut bridges,
+                                &mut wails_binds,
+                                has_wails_import,
                             );
                         }
                         collect_refs_and_bridges(
@@ -418,6 +432,8 @@ pub fn extract_with_control(
                             &empty_env,
                             &mut refs,
                             &mut bridges,
+                            &mut wails_binds,
+                            has_wails_import,
                         );
                     }
                 }
@@ -477,6 +493,7 @@ pub fn extract_with_control(
         symbol_mod_scopes: HashMap::new(),
         func_callback_params: HashMap::new(),
         ts_star_reexports: Vec::new(),
+        wails_binds,
         total_lines: src.lines().count().max(1),
         doc_refs: Vec::new(),
         doc_units: Vec::new(),
@@ -1101,6 +1118,7 @@ fn collect_signature_type_refs(
 ) {
     let empty_locals = HashMap::new();
     let mut ignored_bridges = Vec::new();
+    let mut ignored_wails = Vec::new();
     for field in ["receiver", "type_parameters", "parameters", "result"] {
         if let Some(ch) = node.child_by_field_name(field) {
             collect_refs_and_bridges_inner(
@@ -1111,6 +1129,8 @@ fn collect_signature_type_refs(
                 env,
                 refs,
                 &mut ignored_bridges,
+                &mut ignored_wails,
+                false,
                 true,
             );
         }
@@ -1809,6 +1829,7 @@ fn emit_expr_list_refs(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_refs_and_bridges(
     node: Node<'_>,
     src: &str,
@@ -1817,8 +1838,21 @@ fn collect_refs_and_bridges(
     env: &GoLocalEnv<'_>,
     refs: &mut Vec<RawRef>,
     bridges: &mut Vec<BridgeHint>,
+    wails_binds: &mut Vec<WailsBind>,
+    has_wails_import: bool,
 ) {
-    collect_refs_and_bridges_inner(node, src, from_id, locals, env, refs, bridges, false);
+    collect_refs_and_bridges_inner(
+        node,
+        src,
+        from_id,
+        locals,
+        env,
+        refs,
+        bridges,
+        wails_binds,
+        has_wails_import,
+        false,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1830,6 +1864,8 @@ fn collect_refs_and_bridges_inner(
     env: &GoLocalEnv<'_>,
     refs: &mut Vec<RawRef>,
     bridges: &mut Vec<BridgeHint>,
+    wails_binds: &mut Vec<WailsBind>,
+    has_wails_import: bool,
     skip_builtin_calls: bool,
 ) {
     let mut stack = vec![node];
@@ -2003,6 +2039,18 @@ fn collect_refs_and_bridges_inner(
                     emit_value_ref(val, src, from_id, locals, env, refs);
                 }
             }
+            "composite_literal" => {
+                if let Some(ty) = n.child_by_field_name("type") {
+                    let ty_text = node_text(ty, src).trim();
+                    let is_wails_app_opts =
+                        ty_text == "options.App" || (has_wails_import && ty_text.ends_with(".App"));
+                    if is_wails_app_opts
+                        && let Some(body) = n.child_by_field_name("body")
+                    {
+                        collect_wails_app_binds(body, src, from_id, env, wails_binds);
+                    }
+                }
+            }
             "keyed_element" => {
                 if let Some(key_elem) = n.child_by_field_name("key") {
                     let key = if key_elem.kind() == "literal_element" {
@@ -2069,6 +2117,63 @@ fn collect_refs_and_bridges_inner(
         let mut c = n.walk();
         for ch in n.children(&mut c) {
             stack.push(ch);
+        }
+    }
+}
+fn collect_wails_app_binds(
+    app_lit_body: Node<'_>,
+    src: &str,
+    from_id: &str,
+    env: &GoLocalEnv<'_>,
+    wails_binds: &mut Vec<WailsBind>,
+) {
+    let mut bc = app_lit_body.walk();
+    for child in app_lit_body.children(&mut bc) {
+        if child.kind() != "keyed_element" {
+            continue;
+        }
+        let Some(key_elem) = child.child_by_field_name("key") else {
+            continue;
+        };
+        let key = if key_elem.kind() == "literal_element" {
+            key_elem.named_child(0).unwrap_or(key_elem)
+        } else {
+            key_elem
+        };
+        if node_text(key, src).trim() != "Bind" {
+            continue;
+        }
+        let Some(val_elem) = child.child_by_field_name("value") else {
+            continue;
+        };
+        let mut val = if val_elem.kind() == "literal_element" {
+            val_elem.named_child(0).unwrap_or(val_elem)
+        } else {
+            val_elem
+        };
+        while val.kind() == "parenthesized_expression" {
+            if let Some(inner) = val.named_child(0) {
+                val = inner;
+            } else {
+                break;
+            }
+        }
+        if val.kind() == "composite_literal"
+            && let Some(slice_body) = val.child_by_field_name("body")
+        {
+            let mut sc = slice_body.walk();
+            for elem in slice_body.children(&mut sc) {
+                if elem.kind() == "literal_element"
+                    && let Some(expr) = elem.named_child(0)
+                    && let Some(chain) = resolve_expr_chain(expr, 0, src, env)
+                {
+                    wails_binds.push(WailsBind {
+                        from_symbol_id: from_id.to_string(),
+                        line: expr.start_position().row + 1,
+                        receiver_chain: chain,
+                    });
+                }
+            }
         }
     }
 }

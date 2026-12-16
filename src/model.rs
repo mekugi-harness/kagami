@@ -234,6 +234,13 @@ pub struct RustModPath {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WailsBind {
+    pub from_symbol_id: String,
+    pub line: usize,
+    pub receiver_chain: Vec<ReceiverStep>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileExtract {
     pub file: String,
     pub lang: Language,
@@ -295,9 +302,12 @@ pub struct FileExtract {
     /// Symbol ID -> inline module path where the symbol was defined (non-empty only inside inline `mod`).
     #[serde(default)]
     pub symbol_mod_scopes: HashMap<String, String>,
-    /// Resolved relative file paths re-exported via TS/JS `export * from '...'` barrels.
+    /// Resolved relative file paths or `mod:`-prefixed non-relative module specifiers re-exported via TS/JS `export * from '...'` barrels.
     #[serde(default)]
     pub ts_star_reexports: Vec<String>,
+    /// Wails `options.App{ Bind: []any{...} }` receiver expressions extracted from Go files.
+    #[serde(default)]
+    pub wails_binds: Vec<WailsBind>,
     /// Total line count of the source file (used for validating #L<n> Markdown anchors).
     #[serde(default)]
     pub total_lines: usize,

@@ -293,6 +293,7 @@ pub fn extract_with_control(
         symbol_mod_scopes: std::collections::HashMap::new(),
         func_callback_params: std::collections::HashMap::new(),
         ts_star_reexports: Vec::new(),
+        wails_binds: Vec::new(),
         total_lines: src.lines().count().max(1),
         doc_refs: Vec::new(),
         doc_units: Vec::new(),
