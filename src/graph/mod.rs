@@ -2972,8 +2972,12 @@ fn materialize_wails_bindings(
                 && let Some(msym) = symbols.get(method_id)
                 && msym.visibility == Visibility::Public
             {
+                let type_file = symbols
+                    .get(type_id)
+                    .map(|ts| ts.file.as_str())
+                    .unwrap_or(msym.file.as_str());
                 let depth = shared_dir_depth(caller_file, owner_file)
-                    .max(shared_dir_depth(caller_file, &msym.file));
+                    .max(shared_dir_depth(caller_file, type_file));
                 if let Some(existing) = candidates.iter_mut().find(|(_, id)| id == method_id) {
                     if depth > existing.0 {
                         existing.0 = depth;

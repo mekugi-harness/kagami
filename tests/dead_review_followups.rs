@@ -380,6 +380,62 @@ func main() {
             .any(|e| e.kind == EdgeKind::WireRpc && e.to == split_admin_id),
         "viewer frontend must not wire to apps/admin/backend/app.go"
     );
+
+    // A neighboring app embedding a type declared beside the viewer frontend must not tie with
+    // the viewer's own bound type and drop the viewer's WireRpc edge.
+    let promoted_graph = build(&[
+        (
+            "apps/viewer/main.go",
+            r#"package main
+import (
+    "github.com/wailsapp/wails/v2/pkg/options"
+    "example.com/apps/viewer/backend"
+)
+func main() {
+    app := &backend.App{}
+    _ = &options.App{Bind: []any{app}}
+}
+"#,
+        ),
+        (
+            "apps/viewer/backend/app.go",
+            "package backend\ntype App struct{}\nfunc (a *App) Greet() string { return \"viewer\" }\ntype Helper struct{}\nfunc (h *Helper) Greet() string { return \"helper\" }\n",
+        ),
+        (
+            "apps/admin/main.go",
+            r#"package main
+import (
+    "github.com/wailsapp/wails/v2/pkg/options"
+    "example.com/apps/admin/backend"
+)
+func main() {
+    app := &backend.App{}
+    _ = &options.App{Bind: []any{app}}
+}
+"#,
+        ),
+        (
+            "apps/admin/backend/app.go",
+            "package backend\nimport viewer \"example.com/apps/viewer/backend\"\ntype App struct { viewer.Helper }\n",
+        ),
+        (
+            "apps/viewer/frontend/src/App.tsx",
+            "import { Greet } from '../wailsjs/go/backend/App';\nexport default function Viewer() { return Greet(); }\n",
+        ),
+    ]);
+    let promoted_viewer_greet = promoted_graph
+        .symbols
+        .values()
+        .find(|s| s.file == "apps/viewer/backend/app.go" && s.qualified_name == "App.Greet")
+        .map(|s| s.id.clone())
+        .expect("viewer App.Greet");
+    assert!(
+        promoted_graph
+            .edges
+            .iter()
+            .any(|e| e.kind == EdgeKind::WireRpc && e.to == promoted_viewer_greet),
+        "promoted method embedded by admin app must not tie and hide viewer App.Greet"
+    );
 }
 
 #[test]
