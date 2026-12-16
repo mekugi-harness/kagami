@@ -105,6 +105,7 @@ impl TsConfigIndex {
                             out.push(joined);
                         }
                     }
+                    break;
                 }
             } else if specifier == mapping.pattern {
                 for target in &mapping.targets {
@@ -112,6 +113,7 @@ impl TsConfigIndex {
                         out.push(joined);
                     }
                 }
+                break;
             }
         }
         if cfg.has_base_url
@@ -242,18 +244,20 @@ fn parse_tsconfig_with_extends(
     };
 
     let mut merged_paths: HashMap<String, TsPathMapping> = HashMap::new();
-    if let Some(parent) = base_entry {
-        for mut mapping in parent.paths {
-            if child_overrides_base_url {
-                mapping.base_dir = base_dir.clone();
+    let child_paths_obj = comp
+        .and_then(|c| c.get("paths"))
+        .and_then(|v| v.as_object());
+    if child_paths_obj.is_none() {
+        if let Some(parent) = base_entry {
+            for mut mapping in parent.paths {
+                if child_overrides_base_url {
+                    mapping.base_dir = base_dir.clone();
+                }
+                merged_paths.insert(mapping.pattern.clone(), mapping);
             }
-            merged_paths.insert(mapping.pattern.clone(), mapping);
         }
     }
-    if let Some(paths_obj) = comp
-        .and_then(|c| c.get("paths"))
-        .and_then(|v| v.as_object())
-    {
+    if let Some(paths_obj) = child_paths_obj {
         for (pat, targets_val) in paths_obj {
             if let Some(arr) = targets_val.as_array() {
                 let targets: Vec<String> = arr

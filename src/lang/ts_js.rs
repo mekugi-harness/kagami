@@ -839,6 +839,38 @@ fn extract_with_context_inner(
         &mut embedded_types,
         &mut ts_star_reexports,
     );
+    // Re-apply local export clauses (e.g. `export { GET }` written before `function GET()`).
+    {
+        let root = tree.root_node();
+        let mut wc = root.walk();
+        for child in root.children(&mut wc) {
+            if child.kind() == "export_statement" && child.child_by_field_name("source").is_none() {
+                let mut ec = child.walk();
+                for ech in child.children(&mut ec) {
+                    if ech.kind() == "export_clause" {
+                        let mut sc = ech.walk();
+                        for spec in ech.children(&mut sc) {
+                            if spec.kind() == "export_specifier" {
+                                let Some(name_node) = spec.child_by_field_name("name") else { continue; };
+                                let ident = node_text(name_node, src).trim();
+                                let export_name = spec.child_by_field_name("alias").map(|a| node_text(a, src).trim()).unwrap_or(ident);
+                                if export_name == ident && !ctx.imported_bindings.contains_key(ident) && !ctx.type_imported_bindings.contains_key(ident) {
+                                    for sym in symbols.iter_mut() {
+                                        if sym.name == ident {
+                                            sym.visibility = Visibility::Public;
+                                            if !is_test_file && entry_flags.is_nextjs_app && is_nextjs_named_export(ident) {
+                                                sym.is_entrypoint = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     collect_ts_dynamic_imports(tree.root_node(), src, &mut imports);
 
     let mut md_imports = crate::lang::extract_ts_md_imports(&imports, src, line_offset, None);
@@ -969,6 +1001,7 @@ fn is_nextjs_named_export(name: &str) -> bool {
             | "preferredRegion"
             | "maxDuration"
             | "getMDXComponents"
+            | "useMDXComponents"
     )
 }
 

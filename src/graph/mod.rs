@@ -856,10 +856,7 @@ impl CodeGraph {
             {
                 virtual_text_files.insert(trimmed.to_string(), text.to_string());
             }
-            let fname = trimmed.rsplit('/').next().unwrap_or(trimmed);
-            if (fname == "tsconfig.json"
-                || fname == "jsconfig.json"
-                || (fname.starts_with("tsconfig.") && fname.ends_with(".json")))
+            if (trimmed.ends_with(".json") || trimmed.ends_with(".jsonc"))
                 && !virtual_text_files.contains_key(trimmed)
                 && let Ok(text) = std::str::from_utf8(raw_bytes)
             {
@@ -2883,7 +2880,17 @@ fn materialize_wails_bindings(
         }
     }
 
-    let resolve_go_wails_methods = |pkg: &str, ty: &str, method: &str| -> Vec<String> {
+    let shared_dir_depth = |a: &str, b: &str| -> usize {
+        let a_dir = a.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        let b_dir = b.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        a_dir
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .zip(b_dir.split('/').filter(|s| !s.is_empty()))
+            .take_while(|(x, y)| x == y)
+            .count()
+    };
+    let resolve_go_wails_methods = |caller_file: &str, pkg: &str, ty: &str, method: &str| -> Vec<String> {
         let key = (pkg.to_string(), ty.to_string());
         let type_ids = bound_by_pkg_type
             .get(&key)
@@ -2891,7 +2898,7 @@ fn materialize_wails_bindings(
         let Some(type_ids) = type_ids else {
             return Vec::new();
         };
-        let mut out = Vec::new();
+        let mut candidates: Vec<(usize, String)> = Vec::new();
         for type_id in type_ids {
             if let Some(Some(method_id)) = go_index
                 .effective_methods_by_type
@@ -2899,12 +2906,19 @@ fn materialize_wails_bindings(
                 .and_then(|m| m.get(method))
                 && let Some(msym) = symbols.get(method_id)
                 && msym.visibility == Visibility::Public
-                && !out.contains(method_id)
             {
-                out.push(method_id.clone());
+                let depth = shared_dir_depth(caller_file, &msym.file);
+                if !candidates.iter().any(|(_, id)| id == method_id) {
+                    candidates.push((depth, method_id.clone()));
+                }
             }
         }
-        out
+        let max_depth = candidates.iter().map(|(d, _)| *d).max().unwrap_or(0);
+        candidates
+            .into_iter()
+            .filter(|(d, _)| *d == max_depth)
+            .map(|(_, id)| id)
+            .collect()
     };
 
     for ext in extracts {
@@ -2918,7 +2932,7 @@ fn materialize_wails_bindings(
         if let Some((pkg, ty)) = crate::lang::ts_js::extract_wails_go_target(&ext.file) {
             for sym in &ext.symbols {
                 if sym.kind == SymbolKind::Function && sym.visibility == Visibility::Public {
-                    for go_method_id in resolve_go_wails_methods(&pkg, &ty, &sym.name) {
+                    for go_method_id in resolve_go_wails_methods(&ext.file, &pkg, &ty, &sym.name) {
                         if seen.insert_str(&sym.id, &go_method_id, EdgeKind::WireRpc) {
                             edges.push(Edge {
                                 from: sym.id.clone(),
@@ -2952,7 +2966,7 @@ fn materialize_wails_bindings(
             {
                 continue;
             }
-            for go_method_id in resolve_go_wails_methods(&pkg, &ty, &r.target_name) {
+            for go_method_id in resolve_go_wails_methods(&ext.file, &pkg, &ty, &r.target_name) {
                 if seen.insert_str(&r.from_symbol_id, &go_method_id, EdgeKind::WireRpc) {
                     edges.push(Edge {
                         from: r.from_symbol_id.clone(),
