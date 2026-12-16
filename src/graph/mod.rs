@@ -984,12 +984,55 @@ impl CodeGraph {
         let mut known_files: HashSet<&str> = HashSet::with_capacity(extracts.len());
         let mut by_file_name: HashMap<(&str, &str), String> =
             HashMap::with_capacity(total_syms * 2);
+        let mut by_file_method_name: HashMap<(&str, &str), String> = HashMap::new();
         let mut by_pkg_name: HashMap<(Language, &str, &str), Vec<String>> =
             HashMap::with_capacity(total_syms);
         let mut by_lang_name: HashMap<(Language, &str), Vec<String>> =
             HashMap::with_capacity(total_syms);
         let mut by_lang_qname: HashMap<(Language, &str), Vec<String>> =
             HashMap::with_capacity(total_syms);
+
+        // Resolve Go //go:linkname directives whose local declaration lives in another file of the same package.
+        let has_cross_file_linkname = extracts.iter().any(|e| {
+            e.lang == Language::Go
+                && e.refs
+                    .iter()
+                    .any(|r| r.from_symbol_id.starts_with("go:linkname_local:"))
+        });
+        if has_cross_file_linkname {
+            let mut go_pkg_non_methods: HashMap<(String, String), String> = HashMap::new();
+            let mut go_pkg_qnames: HashMap<(String, String), String> = HashMap::new();
+            for ext in &extracts {
+                if ext.lang != Language::Go {
+                    continue;
+                }
+                for sym in &ext.symbols {
+                    if sym.kind != SymbolKind::Method {
+                        go_pkg_non_methods
+                            .entry((sym.package_or_module.clone(), sym.name.clone()))
+                            .or_insert_with(|| sym.id.clone());
+                    }
+                    go_pkg_qnames
+                        .entry((sym.package_or_module.clone(), sym.qualified_name.clone()))
+                        .or_insert_with(|| sym.id.clone());
+                }
+            }
+            for ext in &mut extracts {
+                if ext.lang != Language::Go {
+                    continue;
+                }
+                for r in &mut ext.refs {
+                    if let Some(local_name) = r.from_symbol_id.strip_prefix("go:linkname_local:") {
+                        let key = (ext.package_or_module.clone(), local_name.to_string());
+                        if let Some(resolved_id) =
+                            go_pkg_non_methods.get(&key).or_else(|| go_pkg_qnames.get(&key))
+                        {
+                            r.from_symbol_id = resolved_id.clone();
+                        }
+                    }
+                }
+            }
+        }
 
         for ext in &extracts {
             known_files.insert(ext.file.as_str());
@@ -1003,11 +1046,24 @@ impl CodeGraph {
             return Err(CancelledError.into());
         }
         let tsconfig_index = TsConfigIndex::build(&extracts, path_check, &mut watched_paths);
+        let mut seen_go_mod_watched: HashSet<String> =
+            watched_paths.iter().map(|(p, _)| p.clone()).collect();
+        let go_modules = markdown::discover_go_modules(
+            path_check,
+            &extracts,
+            &mut watched_paths,
+            &mut seen_go_mod_watched,
+        );
 
         for ext in &extracts {
             for sym in &ext.symbols {
                 if matches!(sym.kind, SymbolKind::Field | SymbolKind::Variant) {
                     continue;
+                }
+                if sym.kind == SymbolKind::Method {
+                    by_file_method_name
+                        .entry((ext.file.as_str(), sym.name.as_str()))
+                        .or_insert_with(|| sym.id.clone());
                 }
                 by_file_name
                     .entry((ext.file.as_str(), sym.name.as_str()))
@@ -1219,6 +1275,7 @@ impl CodeGraph {
                             &known_files,
                             &symbols,
                             &by_file_name,
+                            &by_file_method_name,
                             &by_pkg_name,
                             &by_lang_name,
                             &by_lang_qname,
@@ -1227,6 +1284,7 @@ impl CodeGraph {
                             &ts_index,
                             &ts_star_reexports,
                             &go_linkname_peers,
+                            &go_modules,
                             &tsconfig_index,
                             &mut mod_spec_cache,
                             &mut qbuf,
@@ -2823,7 +2881,7 @@ fn materialize_wails_bindings(
     edges: &mut Vec<Edge>,
     seen: &mut EdgeDedup<'_>,
 ) {
-    let mut bound_by_pkg_type: HashMap<(String, String), Vec<String>> = HashMap::new();
+    let mut bound_by_pkg_type: HashMap<(String, String), Vec<(String, String)>> = HashMap::new();
     for ext in extracts {
         if ext.lang != Language::Go || ext.wails_binds.is_empty() {
             continue;
@@ -2858,14 +2916,16 @@ fn materialize_wails_bindings(
                 let entry = bound_by_pkg_type
                     .entry((short_pkg.to_string(), type_sym.name.clone()))
                     .or_default();
-                if !entry.contains(&type_id) {
-                    entry.push(type_id);
+                let pair = (ext.file.clone(), type_id);
+                if !entry.contains(&pair) {
+                    entry.push(pair);
                 }
             }
         }
     }
 
-    let mut all_go_types_by_pkg_type: HashMap<(String, String), Vec<String>> = HashMap::new();
+    let mut all_go_types_by_pkg_type: HashMap<(String, String), Vec<(String, String)>> =
+        HashMap::new();
     for type_id in go_index.effective_methods_by_type.keys() {
         if let Some(type_sym) = symbols.get(type_id) {
             let short_pkg = type_sym
@@ -2876,7 +2936,7 @@ fn materialize_wails_bindings(
             all_go_types_by_pkg_type
                 .entry((short_pkg.to_string(), type_sym.name.clone()))
                 .or_default()
-                .push(type_id.clone());
+                .push((type_sym.file.clone(), type_id.clone()));
         }
     }
 
@@ -2899,7 +2959,7 @@ fn materialize_wails_bindings(
             return Vec::new();
         };
         let mut candidates: Vec<(usize, String)> = Vec::new();
-        for type_id in type_ids {
+        for (owner_file, type_id) in type_ids {
             if let Some(Some(method_id)) = go_index
                 .effective_methods_by_type
                 .get(type_id)
@@ -2907,18 +2967,28 @@ fn materialize_wails_bindings(
                 && let Some(msym) = symbols.get(method_id)
                 && msym.visibility == Visibility::Public
             {
-                let depth = shared_dir_depth(caller_file, &msym.file);
-                if !candidates.iter().any(|(_, id)| id == method_id) {
+                let depth = shared_dir_depth(caller_file, owner_file);
+                if let Some(existing) = candidates.iter_mut().find(|(_, id)| id == method_id) {
+                    if depth > existing.0 {
+                        existing.0 = depth;
+                    }
+                } else {
                     candidates.push((depth, method_id.clone()));
                 }
             }
         }
         let max_depth = candidates.iter().map(|(d, _)| *d).max().unwrap_or(0);
-        candidates
+        let best: Vec<String> = candidates
             .into_iter()
             .filter(|(d, _)| *d == max_depth)
             .map(|(_, id)| id)
-            .collect()
+            .collect();
+        // Do not spray Resolved edges across multiple Wails apps when ownership is ambiguous.
+        if best.len() > 1 {
+            Vec::new()
+        } else {
+            best
+        }
     };
 
     for ext in extracts {
@@ -3190,6 +3260,7 @@ fn resolve_ref(
     known_files: &HashSet<&str>,
     symbols: &HashMap<String, Symbol>,
     by_file_name: &HashMap<(&str, &str), String>,
+    by_file_method_name: &HashMap<(&str, &str), String>,
     by_pkg_name: &HashMap<(Language, &str, &str), Vec<String>>,
     by_lang_name: &HashMap<(Language, &str), Vec<String>>,
     by_lang_qname: &HashMap<(Language, &str), Vec<String>>,
@@ -3198,6 +3269,7 @@ fn resolve_ref(
     ts_index: &TsClassIndex,
     ts_star_reexports: &HashMap<&str, &[String]>,
     go_linkname_peers: &HashMap<(&str, &str), Vec<&str>>,
+    go_modules: &[(String, String)],
     tsconfig_index: &TsConfigIndex,
     mod_spec_cache: &mut FxHashMap<String, Option<String>>,
     qbuf: &mut String,
@@ -3395,6 +3467,22 @@ fn resolve_ref(
             let matches_pkg = |s: &Symbol| -> bool {
                 let dir = s.file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
                 if imp_path.contains('/') {
+                    for (mod_dir, mod_path) in go_modules {
+                        if mod_dir.is_empty() {
+                            let expected = if dir.is_empty() {
+                                mod_path.clone()
+                            } else {
+                                format!("{}/{}", mod_path, dir)
+                            };
+                            return imp_path == expected;
+                        }
+                        if dir == mod_dir {
+                            return imp_path == mod_path;
+                        }
+                        if let Some(sub) = dir.strip_prefix(&format!("{}/", mod_dir)) {
+                            return imp_path == format!("{}/{}", mod_path, sub);
+                        }
+                    }
                     if dir.is_empty() {
                         imp_path.split('/').count() <= 3
                             && imp_path
@@ -3707,16 +3795,11 @@ fn resolve_ref(
         // If qualifier is a same-file or same-package var/const (e.g. Go hooks.Run()),
         // link the var itself so callbacks registered in its initializer remain reachable.
         push_const_qualifier_refs(ext, qual, symbols, by_file_name, by_pkg_name, &mut results);
-        if let Some(id) = by_file_name.get(&(ext.file.as_str(), r.target_name.as_str())) {
-            if id != &r.from_symbol_id
-                && symbols
-                    .get(id)
-                    .map(|s| s.kind == SymbolKind::Method)
-                    .unwrap_or(false)
-            {
-                results.push((id.clone(), Confidence::Resolved));
-                found_method = true;
-            }
+        if let Some(id) = by_file_method_name.get(&(ext.file.as_str(), r.target_name.as_str()))
+            && id != &r.from_symbol_id
+        {
+            results.push((id.clone(), Confidence::Resolved));
+            found_method = true;
         }
         // For Rust receiver calls where receiver type is external (e.g. sqlx::SqliteConnection),
         // check extension traits explicitly in scope before falling back to package/global heuristics.

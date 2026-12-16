@@ -451,16 +451,19 @@ pub fn extract_with_control(
                     .iter()
                     .find(|s| s.qualified_name == dir.local_name)
             });
-        if let Some(sym) = from_sym {
-            refs.push(RawRef {
-                from_symbol_id: sym.id.clone(),
-                target_name: dir.target_name,
-                qualifier: Some(format!("go:linkname:{}", dir.target_pkg)),
-                kind: EdgeKind::Calls,
-                line: dir.line,
-                receiver_chain: None,
-            });
-        }
+        let from_symbol_id = if let Some(sym) = from_sym {
+            sym.id.clone()
+        } else {
+            format!("go:linkname_local:{}", dir.local_name)
+        };
+        refs.push(RawRef {
+            from_symbol_id,
+            target_name: dir.target_name,
+            qualifier: Some(format!("go:linkname:{}", dir.target_pkg)),
+            kind: EdgeKind::Calls,
+            line: dir.line,
+            receiver_chain: None,
+        });
     }
 
     let go_build_tags = extract_go_build_tags(src);

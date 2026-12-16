@@ -1161,7 +1161,7 @@ pub(crate) fn resolve_markdown_graph_with_paths(
 
 /// Discover Go module root directories and their `module` paths from `go.mod` files.
 /// Returned sorted by longest `mod_dir` first so nested modules win over parent modules.
-fn discover_go_modules(
+pub(super) fn discover_go_modules(
     path_check: PathExistence<'_>,
     extracts: &[FileExtract],
     watched: &mut Vec<(String, bool)>,
