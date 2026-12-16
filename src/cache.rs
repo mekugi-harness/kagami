@@ -4,14 +4,14 @@ use crate::model::{
     UnresolvedDocLink,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
-pub const PARSER_VERSION: u32 = 22;
+pub const PARSER_VERSION: u32 = 23;
 
 const CACHE_MAGIC: &[u8; 8] = b"KAGAMI02";
 const MANIFEST_MAGIC: &[u8; 8] = b"KAGAMIM2";
@@ -299,6 +299,8 @@ pub struct GraphSnapshot {
     pub unresolved_doc_links: Vec<UnresolvedDocLink>,
     #[serde(default)]
     pub file_doc_refs: Vec<CompactFileDocRef>,
+    #[serde(default)]
+    pub go_build_tagged_files: Vec<String>,
 }
 
 /// Compact query representation. Only this private edge stream can refer
@@ -375,6 +377,7 @@ pub struct GraphParts {
     pub interface_impls: Vec<InterfaceImpl>,
     pub unresolved_doc_links: Vec<UnresolvedDocLink>,
     pub file_doc_refs: Vec<FileDocRef>,
+    pub go_build_tagged_files: HashSet<String>,
 }
 
 impl GraphSnapshot {
@@ -385,6 +388,7 @@ impl GraphSnapshot {
         interface_impls: &[InterfaceImpl],
         unresolved_doc_links: &[UnresolvedDocLink],
         file_doc_refs: &[FileDocRef],
+        go_build_tagged_files: &HashSet<String>,
     ) -> Option<Self> {
         let mut sym_vec: Vec<Symbol> = symbols.values().cloned().collect();
         sym_vec.sort_by(|a, b| a.id.cmp(&b.id));
@@ -469,6 +473,9 @@ impl GraphSnapshot {
             });
         }
 
+        let mut tagged_files: Vec<String> = go_build_tagged_files.iter().cloned().collect();
+        tagged_files.sort();
+
         Some(Self {
             version: PARSER_VERSION,
             fingerprint,
@@ -479,6 +486,7 @@ impl GraphSnapshot {
             interface_impls: compact_ifaces,
             unresolved_doc_links: unresolved_doc_links.to_vec(),
             file_doc_refs: compact_file_doc_refs,
+            go_build_tagged_files: tagged_files,
         })
     }
 
@@ -564,6 +572,7 @@ impl GraphSnapshot {
             interface_impls,
             unresolved_doc_links: self.unresolved_doc_links,
             file_doc_refs,
+            go_build_tagged_files: self.go_build_tagged_files.into_iter().collect(),
         })
     }
 }

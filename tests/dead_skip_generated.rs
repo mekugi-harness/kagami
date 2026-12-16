@@ -136,6 +136,7 @@ func TestGeneratedMock() {
         &graph.interface_impls,
         &graph.unresolved_doc_links,
         &graph.file_doc_refs,
+        &graph.go_build_tagged_files,
     )
     .unwrap();
 

@@ -165,6 +165,7 @@ pub struct CodeGraph {
     pub unresolved_doc_links: Vec<UnresolvedDocLink>,
     pub file_doc_refs: Vec<FileDocRef>,
     pub watched_paths: Vec<(String, bool)>,
+    pub go_build_tagged_files: HashSet<String>,
 }
 
 impl CodeGraph {
@@ -700,6 +701,7 @@ impl CodeGraph {
                 &g.interface_impls,
                 &g.unresolved_doc_links,
                 &g.file_doc_refs,
+                &g.go_build_tagged_files,
             ) {
             let snapshot = QuerySnapshot::new(snap, groups.targets, groups.reads);
             if let Some(manifest) = manifest {
@@ -1421,6 +1423,12 @@ impl CodeGraph {
             );
         }
 
+        let go_build_tagged_files: HashSet<String> = extracts
+            .iter()
+            .filter(|ext| ext.lang == Language::Go && !ext.go_build_tags.is_empty())
+            .map(|ext| ext.file.clone())
+            .collect();
+
         Ok(Self {
             extracts,
             symbols,
@@ -1431,6 +1439,7 @@ impl CodeGraph {
             unresolved_doc_links: md_res.unresolved_doc_links,
             file_doc_refs: md_res.file_doc_refs,
             watched_paths,
+            go_build_tagged_files,
         })
     }
 }
@@ -1617,6 +1626,7 @@ fn hydrate_graph(snap: GraphSnapshot) -> Option<CodeGraph> {
         unresolved_doc_links: parts.unresolved_doc_links,
         file_doc_refs: parts.file_doc_refs,
         watched_paths: Vec::new(),
+        go_build_tagged_files: parts.go_build_tagged_files,
     })
 }
 
@@ -1824,6 +1834,10 @@ fn is_go_stdlib_interface_method(name: &str) -> bool {
             | "Hijack"
             // log/slog
             | "LogValue"
+            // database/sql/driver
+            | "Value"
+            // github.com/rs/zerolog
+            | "MarshalZerologObject"
     )
 }
 

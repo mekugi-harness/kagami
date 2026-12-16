@@ -348,7 +348,7 @@ pub fn extract_with_control(
                     let is_pkg_init_var = is_var
                         && spec
                             .child_by_field_name("value")
-                            .map(contains_call_outside_func_literal)
+                            .map(|val| contains_call_outside_func_literal(val, src, imports.iter().any(|i| i == "C")))
                             .unwrap_or(false);
                     for name in names {
                         let span = node_span(spec, 0);
@@ -447,6 +447,7 @@ pub fn extract_with_control(
         }
     }
 
+    let go_build_tags = extract_go_build_tags(src);
     let md_imports = crate::lang::extract_go_md_imports(src, &symbols);
     Ok(FileExtract {
         file: rel_path.to_string(),
@@ -467,6 +468,7 @@ pub fn extract_with_control(
         trait_impls: Vec::new(),
         impl_macros: Vec::new(),
         cfg_gated_symbols: HashMap::new(),
+        go_build_tags,
         type_aliases: HashMap::new(),
         rust_uses: Vec::new(),
         rust_mod_paths: Vec::new(),
@@ -566,7 +568,173 @@ fn build_pkg_alias_set(imports: &[String]) -> HashSet<String> {
     aliases
 }
 
-fn contains_call_outside_func_literal(node: Node<'_>) -> bool {
+/// Parse Go file-level build constraints (`//go:build` and legacy `// +build`)
+/// appearing in the file header before the `package` clause.
+pub(crate) fn extract_go_build_tags(src: &str) -> Vec<String> {
+    let mut tags = Vec::new();
+    let mut pending_plus_build: Vec<String> = Vec::new();
+    let mut in_block_comment = false;
+
+    for (idx, raw_line) in src.lines().enumerate() {
+        let mut line = if idx == 0 {
+            raw_line.strip_prefix('\u{feff}').unwrap_or(raw_line)
+        } else {
+            raw_line
+        };
+
+        loop {
+            if in_block_comment {
+                if let Some(end_pos) = line.find("*/") {
+                    in_block_comment = false;
+                    line = &line[end_pos + 2..];
+                    continue;
+                }
+                line = "";
+                break;
+            }
+            line = line.trim_start();
+            if let Some(after_open) = line.strip_prefix("/*") {
+                if let Some(end_pos) = after_open.find("*/") {
+                    line = &after_open[end_pos + 2..];
+                    continue;
+                }
+                in_block_comment = true;
+                line = "";
+                break;
+            }
+            break;
+        }
+
+        if in_block_comment {
+            continue;
+        }
+
+        if line.is_empty() {
+            if !pending_plus_build.is_empty() {
+                tags.append(&mut pending_plus_build);
+            }
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix("//") {
+            if let Some(expr) = rest.strip_prefix("go:build")
+                && (expr.is_empty() || expr.starts_with([' ', '\t']))
+            {
+                let expr = expr.trim();
+                if !expr.is_empty() {
+                    tags.push(expr.to_string());
+                }
+            } else {
+                let trimmed = rest.trim_start_matches([' ', '\t']);
+                if let Some(expr) = trimmed.strip_prefix("+build")
+                    && (expr.is_empty() || expr.starts_with([' ', '\t']))
+                {
+                    let expr = expr.trim();
+                    if !expr.is_empty() {
+                        pending_plus_build.push(expr.to_string());
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Non-blank, non-comment line (e.g. `package ...`) ends the header.
+        break;
+    }
+
+    tags
+}
+
+fn is_go_literal_expr(node: Node<'_>) -> bool {
+    match node.kind() {
+        "interpreted_string_literal"
+        | "raw_string_literal"
+        | "int_literal"
+        | "float_literal"
+        | "imaginary_literal"
+        | "rune_literal"
+        | "true"
+        | "false"
+        | "nil" => true,
+        "parenthesized_expression" => node.named_child(0).is_some_and(is_go_literal_expr),
+        "unary_expression" => node
+            .child_by_field_name("operand")
+            .is_some_and(is_go_literal_expr),
+        "binary_expression" => {
+            node.child_by_field_name("left")
+                .is_some_and(is_go_literal_expr)
+                && node
+                    .child_by_field_name("right")
+                    .is_some_and(is_go_literal_expr)
+        }
+        _ => false,
+    }
+}
+
+fn is_pure_cgo_literal_conversion(node: Node<'_>, src: &str) -> bool {
+    let Some(func) = node.child_by_field_name("function") else {
+        return false;
+    };
+    if func.kind() != "selector_expression" {
+        return false;
+    }
+    let Some(operand) = func.child_by_field_name("operand") else {
+        return false;
+    };
+    if operand.kind() != "identifier" || node_text(operand, src) != "C" {
+        return false;
+    }
+    let Some(field) = func.child_by_field_name("field") else {
+        return false;
+    };
+    let Some(args) = node.child_by_field_name("arguments") else {
+        return false;
+    };
+    if args.named_child_count() != 1 {
+        return false;
+    }
+    let Some(arg) = args.named_child(0) else {
+        return false;
+    };
+    let name = node_text(field, src);
+    let is_cgo_conv = matches!(
+        name,
+        "CString"
+            | "char"
+            | "schar"
+            | "uchar"
+            | "short"
+            | "ushort"
+            | "int"
+            | "uint"
+            | "long"
+            | "ulong"
+            | "longlong"
+            | "ulonglong"
+            | "float"
+            | "double"
+            | "complexfloat"
+            | "complexdouble"
+            | "bool"
+            | "size_t"
+            | "ssize_t"
+            | "ptrdiff_t"
+            | "intptr_t"
+            | "uintptr_t"
+            | "int8_t"
+            | "int16_t"
+            | "int32_t"
+            | "int64_t"
+            | "uint8_t"
+            | "uint16_t"
+            | "uint32_t"
+            | "uint64_t"
+            | "wchar_t"
+    );
+    is_cgo_conv && is_go_literal_expr(arg)
+}
+
+fn contains_call_outside_func_literal(node: Node<'_>, src: &str, has_cgo_import: bool) -> bool {
     let mut stack = vec![node];
     while let Some(n) = stack.pop() {
         match n.kind() {
@@ -583,7 +751,9 @@ fn contains_call_outside_func_literal(node: Node<'_>) -> bool {
                     })
                     && n.child_by_field_name("arguments")
                         .is_some_and(|args| args.named_child_count() == 1);
-                if !is_ptr_conversion {
+                // Also ignore pure CGo literal conversions like `C.CString("blowfish")`
+                // or `C.int(0)` so cgo/!cgo package vars stay symmetric.
+                if !is_ptr_conversion && !(has_cgo_import && is_pure_cgo_literal_conversion(n, src)) {
                     return true;
                 }
                 if let Some(args) = n.child_by_field_name("arguments") {
@@ -2314,4 +2484,74 @@ fn extract_go_counting_loop(
         return None;
     };
     Some((var, start, end, step))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{extract, extract_go_build_tags};
+
+    #[test]
+    fn parse_go_build_tags_variants() {
+        assert_eq!(
+            extract_go_build_tags("//go:build linux\n\npackage proc\n"),
+            vec!["linux"]
+        );
+        assert_eq!(
+            extract_go_build_tags("//go:build !linux && cgo\npackage proc\n"),
+            vec!["!linux && cgo"]
+        );
+        assert_eq!(
+            extract_go_build_tags("// +build linux,amd64\n\npackage proc\n"),
+            vec!["linux,amd64"]
+        );
+        // Legacy // +build without a blank line before package is a doc comment, not a constraint.
+        assert!(extract_go_build_tags("// +build linux\npackage proc\n").is_empty());
+        // Comments after package or inside block comments are ignored.
+        assert!(extract_go_build_tags("package proc\n//go:build linux\n").is_empty());
+        assert!(extract_go_build_tags("/*\n//go:build linux\n*/\npackage proc\n").is_empty());
+        // Block license header before //go:build is allowed.
+        assert_eq!(
+            extract_go_build_tags("/* copyright */\n//go:build darwin\n\npackage proc\n"),
+            vec!["darwin"]
+        );
+        // Non-matching directive prefix is ignored.
+        assert!(extract_go_build_tags("//go:buildignore linux\npackage proc\n").is_empty());
+    }
+
+    #[test]
+    fn cgo_literal_conversions_are_not_entrypoints() {
+        let src = r#"//go:build cgo
+
+package crypto
+
+/*
+#include <stdlib.h>
+*/
+import "C"
+
+func compute() string { return "x" }
+
+var Blowfish = C.CString("blowfish")
+var RawStr = C.CString(`raw`)
+var Zero = C.int(0)
+var Neg = C.long(-1)
+var Dynamic = C.CString(compute())
+var SideEffect = C.init_lib(1)
+"#;
+        let ext = extract("crypto/cgo.go", src, "hash".into()).unwrap();
+        assert_eq!(ext.go_build_tags, vec!["cgo"]);
+        let is_entry = |name: &str| {
+            ext.symbols
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("missing symbol {name}"))
+                .is_entrypoint
+        };
+        assert!(!is_entry("Blowfish"));
+        assert!(!is_entry("RawStr"));
+        assert!(!is_entry("Zero"));
+        assert!(!is_entry("Neg"));
+        assert!(is_entry("Dynamic"));
+        assert!(is_entry("SideEffect"));
+    }
 }

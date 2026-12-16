@@ -216,6 +216,7 @@ pub fn extract_with_control(
         trait_impls: Vec::new(),
         impl_macros: Vec::new(),
         cfg_gated_symbols: HashMap::new(),
+        go_build_tags: Vec::new(),
         type_aliases: HashMap::new(),
         rust_uses: Vec::new(),
         rust_mod_paths: Vec::new(),

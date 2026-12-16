@@ -113,6 +113,55 @@ pub struct DeadReport {
     pub symbols: Vec<DeadSymbol>,
 }
 
+/// Build sibling groups for Go symbols defined across multiple build-constrained files
+/// in the same package with the same `(package_or_module, qualified_name, kind, is_test)`.
+/// Symbols from unconstrained files or unrelated packages are never grouped.
+fn build_go_build_tag_siblings<'a, I>(
+    syms: I,
+    build_tagged_files: &rustc_hash::FxHashSet<&str>,
+) -> FxHashMap<usize, Vec<usize>>
+where
+    I: IntoIterator<Item = &'a crate::model::Symbol>,
+{
+    if build_tagged_files.is_empty() {
+        return FxHashMap::default();
+    }
+    type BuildTagKey<'k> = (&'k str, &'k str, SymbolKind, bool);
+    let mut grouped: FxHashMap<BuildTagKey<'a>, Vec<(usize, &'a str)>> = FxHashMap::default();
+    for (idx, sym) in syms.into_iter().enumerate() {
+        if sym.lang == Language::Go
+            && sym.name != "_"
+            && build_tagged_files.contains(sym.file.as_str())
+        {
+            grouped
+                .entry((
+                    sym.package_or_module.as_str(),
+                    sym.qualified_name.as_str(),
+                    sym.kind,
+                    sym.is_test,
+                ))
+                .or_default()
+                .push((idx, sym.file.as_str()));
+        }
+    }
+    let mut siblings: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+    for group in grouped.into_values() {
+        if group.len() < 2 {
+            continue;
+        }
+        let first_file = group[0].1;
+        if !group.iter().any(|(_, f)| *f != first_file) {
+            continue;
+        }
+        let idxs: Vec<usize> = group.iter().map(|(i, _)| *i).collect();
+        for &idx in &idxs {
+            let peers: Vec<usize> = idxs.iter().copied().filter(|&i| i != idx).collect();
+            siblings.insert(idx, peers);
+        }
+    }
+    siblings
+}
+
 pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
     let n = graph.symbols.len();
     let mut sym_list: Vec<&crate::model::Symbol> = Vec::with_capacity(n);
@@ -169,6 +218,13 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
         }
     }
 
+    let go_tagged_files: rustc_hash::FxHashSet<&str> = graph
+        .go_build_tagged_files
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let go_build_siblings = build_go_build_tag_siblings(sym_list.iter().copied(), &go_tagged_files);
+
     // Pre-resolve interface_impls to dense indices for zero-allocation RTA iterations
     let indexed_impls: Vec<(usize, usize, Vec<usize>)> = graph
         .interface_impls
@@ -209,6 +265,14 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
                 {
                     live[d_idx] = true;
                     queue.push_back(d_idx);
+                }
+            }
+            if let Some(siblings) = go_build_siblings.get(&curr_idx) {
+                for &sib_idx in siblings {
+                    if !live[sib_idx] {
+                        live[sib_idx] = true;
+                        queue.push_back(sib_idx);
+                    }
                 }
             }
             if let Some(out_edges) = graph.outgoing.get(&curr_sym.id) {
@@ -571,6 +635,13 @@ pub(super) fn analyze_grouped_snapshot(
         }
     }
 
+    let go_tagged_files: rustc_hash::FxHashSet<&str> = snap
+        .go_build_tagged_files
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let go_build_siblings = build_go_build_tag_siblings(snap.symbols.iter(), &go_tagged_files);
+
     // A group is a traversal-only node. Marking it once fans out to
     // all of its fields, even if many live functions read that name.
     let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -617,6 +688,14 @@ pub(super) fn analyze_grouped_snapshot(
                 {
                     live[d_idx] = true;
                     queue.push_back(d_idx);
+                }
+            }
+            if let Some(siblings) = go_build_siblings.get(&curr_idx) {
+                for &sib_idx in siblings {
+                    if !live[sib_idx] {
+                        live[sib_idx] = true;
+                        queue.push_back(sib_idx);
+                    }
                 }
             }
             for &to_idx in &outgoing[curr_idx] {
