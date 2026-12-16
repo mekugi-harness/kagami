@@ -10,7 +10,7 @@ use std::path::Path;
 #[derive(Debug, Default, Deserialize)]
 struct RawTsConfig {
     #[serde(default)]
-    extends: Option<String>,
+    extends: Option<Value>,
     #[serde(default, rename = "compilerOptions")]
     compiler_options: Option<RawCompilerOptions>,
 }
@@ -18,7 +18,7 @@ struct RawTsConfig {
 #[derive(Debug, Default, Deserialize)]
 struct RawCompilerOptions {
     #[serde(default, rename = "baseUrl")]
-    base_url: Option<String>,
+    base_url: Option<Value>,
     #[serde(default, deserialize_with = "deserialize_ordered_paths")]
     paths: Option<Vec<(String, Vec<String>)>>,
 }
@@ -262,7 +262,7 @@ fn parse_tsconfig_with_extends(
 
     let mut base_entry: Option<TsConfigEntry> = None;
     if depth < 4
-        && let Some(ext_str) = parsed.extends.as_deref()
+        && let Some(ext_str) = parsed.extends.as_ref().and_then(|v| v.as_str())
         && (ext_str.starts_with("./") || ext_str.starts_with("../"))
     {
         let mut candidates = Vec::new();
@@ -293,7 +293,8 @@ fn parse_tsconfig_with_extends(
 
     let comp = parsed.compiler_options.as_ref();
     let own_base_url = comp
-        .and_then(|c| c.base_url.as_deref())
+        .and_then(|c| c.base_url.as_ref())
+        .and_then(|v| v.as_str())
         .and_then(|b| join_rel_path(cfg_dir, b));
 
     let (base_dir, has_base_url, child_overrides_base_url) = if let Some(b) = own_base_url {

@@ -984,7 +984,7 @@ impl CodeGraph {
         let mut known_files: HashSet<&str> = HashSet::with_capacity(extracts.len());
         let mut by_file_name: HashMap<(&str, &str), String> =
             HashMap::with_capacity(total_syms * 2);
-        let mut by_file_method_name: HashMap<(&str, &str), String> = HashMap::new();
+        let mut by_file_method_name: HashMap<(&str, &str), Option<String>> = HashMap::new();
         let mut by_pkg_name: HashMap<(Language, &str, &str), Vec<String>> =
             HashMap::with_capacity(total_syms);
         let mut by_lang_name: HashMap<(Language, &str), Vec<String>> =
@@ -1063,7 +1063,12 @@ impl CodeGraph {
                 if sym.kind == SymbolKind::Method {
                     by_file_method_name
                         .entry((ext.file.as_str(), sym.name.as_str()))
-                        .or_insert_with(|| sym.id.clone());
+                        .and_modify(|slot| {
+                            if slot.as_deref() != Some(sym.id.as_str()) {
+                                *slot = None;
+                            }
+                        })
+                        .or_insert_with(|| Some(sym.id.clone()));
                 }
                 by_file_name
                     .entry((ext.file.as_str(), sym.name.as_str()))
@@ -2967,7 +2972,8 @@ fn materialize_wails_bindings(
                 && let Some(msym) = symbols.get(method_id)
                 && msym.visibility == Visibility::Public
             {
-                let depth = shared_dir_depth(caller_file, owner_file);
+                let depth = shared_dir_depth(caller_file, owner_file)
+                    .max(shared_dir_depth(caller_file, &msym.file));
                 if let Some(existing) = candidates.iter_mut().find(|(_, id)| id == method_id) {
                     if depth > existing.0 {
                         existing.0 = depth;
@@ -3260,7 +3266,7 @@ fn resolve_ref(
     known_files: &HashSet<&str>,
     symbols: &HashMap<String, Symbol>,
     by_file_name: &HashMap<(&str, &str), String>,
-    by_file_method_name: &HashMap<(&str, &str), String>,
+    by_file_method_name: &HashMap<(&str, &str), Option<String>>,
     by_pkg_name: &HashMap<(Language, &str, &str), Vec<String>>,
     by_lang_name: &HashMap<(Language, &str), Vec<String>>,
     by_lang_qname: &HashMap<(Language, &str), Vec<String>>,
@@ -3795,7 +3801,8 @@ fn resolve_ref(
         // If qualifier is a same-file or same-package var/const (e.g. Go hooks.Run()),
         // link the var itself so callbacks registered in its initializer remain reachable.
         push_const_qualifier_refs(ext, qual, symbols, by_file_name, by_pkg_name, &mut results);
-        if let Some(id) = by_file_method_name.get(&(ext.file.as_str(), r.target_name.as_str()))
+        if let Some(Some(id)) =
+            by_file_method_name.get(&(ext.file.as_str(), r.target_name.as_str()))
             && id != &r.from_symbol_id
         {
             results.push((id.clone(), Confidence::Resolved));
