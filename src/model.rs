@@ -284,6 +284,12 @@ pub struct FileExtract {
     /// Go file-level build constraint expressions from `//go:build` or `// +build` headers.
     #[serde(default)]
     pub go_build_tags: Vec<String>,
+    /// Go blank-identifier compile-time assertions (`var _ Iface = (*Type[Arg])(nil)`):
+    /// `(blank_var_symbol_id, asserted_type_name, line)`.
+    /// Graph construction adds `asserted_type -> blank_var_symbol_id` so live concrete types
+    /// keep their assertion's interface/type arguments reachable without reviving dead types.
+    #[serde(default)]
+    pub go_blank_var_assertions: Vec<(String, String, usize)>,
     /// Type alias symbol ID -> normalized target type name (e.g. Rust `type Alias = Arc<Target>`).
     #[serde(default)]
     pub type_aliases: HashMap<String, String>,

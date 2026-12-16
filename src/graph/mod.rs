@@ -1423,6 +1423,14 @@ impl CodeGraph {
             &mut edges,
             &mut seen,
         );
+        materialize_go_blank_var_assertion_edges(
+            &extracts,
+            &go_index,
+            &symbols,
+            &by_pkg_name,
+            &mut edges,
+            &mut seen,
+        );
         let t_go_iface = t0.elapsed();
         if control.is_cancelled() {
             return Err(CancelledError.into());
@@ -2723,6 +2731,48 @@ fn materialize_go_interface_edges(
     }
 
     interface_impls
+}
+
+fn materialize_go_blank_var_assertion_edges(
+    extracts: &[FileExtract],
+    go_index: &GoTypeIndex<'_>,
+    symbols: &HashMap<String, Symbol>,
+    by_pkg_name: &HashMap<(Language, &str, &str), Vec<String>>,
+    edges: &mut Vec<Edge>,
+    seen: &mut EdgeDedup<'_>,
+) {
+    for ext in extracts {
+        if ext.lang != Language::Go || ext.go_blank_var_assertions.is_empty() {
+            continue;
+        }
+        for (blank_id, type_name, line) in &ext.go_blank_var_assertions {
+            if !symbols.contains_key(blank_id) {
+                continue;
+            }
+            if let Some(type_id) = resolve_go_local_type(
+                &ext.file,
+                &ext.package_or_module,
+                type_name,
+                &go_index.file_aliases,
+                &go_index.go_types_by_pkg_name,
+                by_pkg_name,
+                symbols,
+            ) && type_id != *blank_id
+                && seen.insert_str(&type_id, blank_id, EdgeKind::TypeRef)
+            {
+                edges.push(Edge {
+                    from: type_id,
+                    to: blank_id.clone(),
+                    kind: EdgeKind::TypeRef,
+                    confidence: Confidence::Exact,
+                    file: ext.file.clone(),
+                    line: *line,
+                    cross_lang: false,
+                    via_bridge: None,
+                });
+            }
+        }
+    }
 }
 
 fn push_const_qualifier_refs(
