@@ -140,6 +140,7 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
         let is_root = sym.is_entrypoint
             || is_allowlisted
             || is_virtual_kind(sym.kind)
+            || (sym.is_generated && sym.lang != Language::Markdown)
             || (opts.scope == DeadScope::All && sym.is_test);
 
         if is_root && !(opts.scope == DeadScope::Prod && sym.is_test) && !live[idx] {
@@ -256,7 +257,7 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
     let mut unreachable_clusters = 0usize;
 
     for (idx, sym) in sym_list.iter().enumerate() {
-        if is_virtual_kind(sym.kind) || sym.is_entrypoint || sym.name == "_" {
+        if is_virtual_kind(sym.kind) || sym.is_entrypoint || sym.is_generated || sym.name == "_" {
             continue;
         }
         // Skip internal Rust macro_rules! symbols (stored as Const with trailing '!')
@@ -461,6 +462,7 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
                 || live[dst_idx]
                 || is_virtual_kind(dst_sym.kind)
                 || dst_sym.is_entrypoint
+                || dst_sym.is_generated
                 || (opts.scope == DeadScope::Prod && dst_sym.is_test)
             {
                 continue;
@@ -541,6 +543,7 @@ pub(super) fn analyze_grouped_snapshot(
         let is_root = sym.is_entrypoint
             || is_allowlisted
             || is_virtual_kind(sym.kind)
+            || (sym.is_generated && sym.lang != Language::Markdown)
             || (opts.scope == DeadScope::All && sym.is_test);
 
         if is_root && !(opts.scope == DeadScope::Prod && sym.is_test) && !live[idx] {
@@ -690,7 +693,7 @@ pub(super) fn analyze_grouped_snapshot(
     let mut unreachable_clusters = 0usize;
 
     for (idx, sym) in snap.symbols.iter().enumerate() {
-        if is_virtual_kind(sym.kind) || sym.is_entrypoint || sym.name == "_" {
+        if is_virtual_kind(sym.kind) || sym.is_entrypoint || sym.is_generated || sym.name == "_" {
             continue;
         }
         if sym.lang == Language::Rust && sym.name.ends_with('!') {
@@ -827,6 +830,7 @@ pub(super) fn analyze_grouped_snapshot(
                 || live[dst_idx]
                 || is_virtual_kind(dst_sym.kind)
                 || dst_sym.is_entrypoint
+                || dst_sym.is_generated
                 || (opts.scope == DeadScope::Prod && dst_sym.is_test)
                 || (opts.scope == DeadScope::Prod
                     && live_from_tests.get(dst_idx).copied().unwrap_or(false))

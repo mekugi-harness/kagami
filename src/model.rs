@@ -98,6 +98,8 @@ pub struct Symbol {
     pub is_test: bool,
     pub is_entrypoint: bool,
     pub is_dynamic_candidate: bool,
+    #[serde(default)]
+    pub is_generated: bool,
     pub package_or_module: String,
 }
 
@@ -239,6 +241,8 @@ pub struct FileExtract {
     pub package_or_module: String,
     #[serde(default)]
     pub is_test_file: bool,
+    #[serde(default)]
+    pub is_generated: bool,
     pub imports: Vec<String>,
     pub symbols: Vec<Symbol>,
     pub refs: Vec<RawRef>,

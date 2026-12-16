@@ -71,6 +71,7 @@ pub fn extract_with_control(
             is_test: rel_path.contains("test"),
             is_entrypoint: true,
             is_dynamic_candidate: false,
+            is_generated: false,
             package_or_module: rel_path.to_string(),
         });
         // Register script path as ExecTarget producer
@@ -106,6 +107,7 @@ pub fn extract_with_control(
         blake3: blake3_hex,
         package_or_module: rel_path.to_string(),
         is_test_file: rel_path.contains("test"),
+        is_generated: false,
         imports: Vec::new(),
         symbols,
         refs,
@@ -168,6 +170,7 @@ fn collect_bash_walk(
                         is_test: rel_path.contains("test"),
                         is_entrypoint: false,
                         is_dynamic_candidate: false,
+                        is_generated: false,
                         package_or_module: rel_path.to_string(),
                     });
                     if let Some(body) = ch.child_by_field_name("body") {

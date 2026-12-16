@@ -109,6 +109,7 @@ pub fn extract_with_control(
                         is_test,
                         is_entrypoint,
                         is_dynamic_candidate: false,
+                        is_generated: false,
                         package_or_module: pkg.clone(),
                     });
                     let ret_types = extract_go_return_types(child, src);
@@ -173,6 +174,7 @@ pub fn extract_with_control(
                         is_test: is_test_file,
                         is_entrypoint: false,
                         is_dynamic_candidate: vis == Visibility::Public,
+                        is_generated: false,
                         package_or_module: pkg.clone(),
                     });
                     let ret_types = extract_go_return_types(child, src);
@@ -252,6 +254,7 @@ pub fn extract_with_control(
                                 is_test: is_test_file,
                                 is_entrypoint: false,
                                 is_dynamic_candidate: kind == SymbolKind::Interface,
+                                is_generated: false,
                                 package_or_module: pkg.clone(),
                             });
                             // Emit WireContract type bridge for exported structs with json tags
@@ -359,6 +362,7 @@ pub fn extract_with_control(
                             is_test: is_test_file,
                             is_entrypoint: is_pkg_init_var,
                             is_dynamic_candidate: false,
+                            is_generated: false,
                             package_or_module: pkg.clone(),
                         });
                         let empty_locals = HashMap::new();
@@ -422,6 +426,7 @@ pub fn extract_with_control(
         blake3: blake3_hex,
         package_or_module: pkg,
         is_test_file: rel_path.ends_with("_test.go"),
+        is_generated: false,
         imports,
         symbols,
         refs,

@@ -207,6 +207,7 @@ pub fn extract_with_control(
         lang: Language::Rust,
         blake3: blake3_hex,
         is_test_file,
+        is_generated: false,
         imports: ctx.imports,
         symbols: ctx.symbols,
         refs: ctx.refs,
@@ -1578,6 +1579,7 @@ fn walk_rust_items(
                         is_test,
                         is_entrypoint: false,
                         is_dynamic_candidate: false,
+                        is_generated: false,
                         package_or_module: ctx.pkg.to_string(),
                     });
                     let empty_env = RustLocalEnv::new();
@@ -1656,6 +1658,7 @@ fn walk_rust_items(
                                 is_test,
                                 is_entrypoint: false,
                                 is_dynamic_candidate: false,
+                                is_generated: false,
                                 package_or_module: ctx.pkg.to_string(),
                             });
                             ctx.refs.push(RawRef {
@@ -1732,6 +1735,7 @@ fn walk_rust_items(
                             is_test,
                             is_entrypoint: has_export_attr,
                             is_dynamic_candidate: false,
+                            is_generated: false,
                             package_or_module: ctx.pkg.to_string(),
                         });
                         let mut env = RustLocalEnv::with_control(ctx.control);
@@ -1813,6 +1817,7 @@ fn walk_rust_items(
                         is_entrypoint,
                         is_dynamic_candidate: in_trait_impl
                             || (impl_type.is_some() && vis == Visibility::Public),
+                        is_generated: false,
                         package_or_module: ctx.pkg.to_string(),
                     });
 
@@ -1963,6 +1968,7 @@ fn walk_rust_items(
                         is_test,
                         is_entrypoint: false,
                         is_dynamic_candidate: kind == SymbolKind::Trait || has_serde_attr,
+                        is_generated: false,
                         package_or_module: ctx.pkg.to_string(),
                     });
                     let empty_env = RustLocalEnv::new();
@@ -2207,6 +2213,7 @@ fn emit_rust_struct_field_symbols(
                     is_test: field_is_test,
                     is_entrypoint: false,
                     is_dynamic_candidate: vis == Visibility::Public,
+                    is_generated: false,
                     package_or_module: ctx.pkg.to_string(),
                 });
             }
@@ -2286,6 +2293,7 @@ fn emit_rust_enum_variant_symbols(
                     is_test: variant_is_test,
                     is_entrypoint: false,
                     is_dynamic_candidate: container_vis == Visibility::Public,
+                    is_generated: false,
                     package_or_module: ctx.pkg.to_string(),
                 });
                 if is_default_variant {

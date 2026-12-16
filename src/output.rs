@@ -218,6 +218,7 @@ mod tests {
                 is_test: false,
                 is_entrypoint: false,
                 is_dynamic_candidate: false,
+                is_generated: false,
                 package_or_module: "lib".to_string(),
             },
             total_impacted: 2,

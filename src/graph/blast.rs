@@ -84,6 +84,7 @@ fn build_file_target(candidate_file_syms: &[&Symbol]) -> Symbol {
         is_test: candidate_file_syms.iter().all(|s| s.is_test),
         is_entrypoint: candidate_file_syms.iter().any(|s| s.is_entrypoint),
         is_dynamic_candidate: false,
+        is_generated: false,
         package_or_module: first.package_or_module.clone(),
     }
 }
@@ -104,6 +105,7 @@ fn build_empty_file_target(file: String, lang: Language) -> Symbol {
         is_test: false,
         is_entrypoint: false,
         is_dynamic_candidate: false,
+        is_generated: false,
         package_or_module: String::new(),
     }
 }
