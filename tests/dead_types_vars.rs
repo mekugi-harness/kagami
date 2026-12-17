@@ -1411,3 +1411,83 @@ func main() {
         dead
     );
 }
+
+#[test]
+fn test_go_generic_method_recovery_order_sibling_block_and_unicode() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    fs::write(root.join("go.mod"), "module genmethodreview\n\ngo 1.24\n").unwrap();
+    fs::write(
+        root.join("main.go"),
+        r#"package main
+
+type Box struct{}
+
+func (b Box) Ping() {}
+
+type CustomTarget struct{}
+
+func newSideEffectHelper() {}
+
+var _ = new(CustomTarget{})
+
+func earlyCaller() {
+	lateBox.Ping()
+}
+
+type unicodeConstraint interface {
+	~int
+}
+
+func unicodeBodyHelper() {}
+
+func (b Box) café[T unicodeConstraint](x T, cb func(T)) error {
+	cb(x)
+	unicodeBodyHelper()
+	return nil
+}
+
+func trailingBodyHelper() {}
+
+func trailingAfterError() error {
+	trailingBodyHelper()
+	return nil
+}
+
+var lateBox = Box{}
+
+func new(x CustomTarget) CustomTarget {
+	_ = x
+	newSideEffectHelper()
+	return x
+}
+
+func main() {
+	earlyCaller()
+	_ = lateBox.café(1, func(v int) { _ = v })
+	_ = trailingAfterError()
+}
+"#,
+    )
+    .unwrap();
+
+    let dead = run_dead(root, DeadKinds::All, DeadScope::Prod);
+    let has = |name: &str| dead.iter().any(|(_, s, _)| s == name);
+
+    for live in [
+        "Box",
+        "Box.Ping",
+        "lateBox",
+        "CustomTarget",
+        "new",
+        "newSideEffectHelper",
+        "unicodeConstraint",
+        "Box.café",
+        "unicodeBodyHelper",
+        "trailingAfterError",
+        "trailingBodyHelper",
+    ] {
+        assert!(!has(live), "{live} must remain live: {:?}", dead);
+    }
+}

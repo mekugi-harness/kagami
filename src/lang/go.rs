@@ -8,7 +8,7 @@ use crate::model::{
     ReceiverStep, Symbol, SymbolKind, Visibility, WailsBind,
 };
 use anyhow::Result;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Parser};
 
 const MAX_RECEIVER_CHAIN_LEN: usize = 12;
@@ -59,143 +59,594 @@ pub fn extract_with_control(
     }
     let pkg_aliases = build_pkg_alias_set(&imports);
     let has_wails_import = imports.iter().any(|i| i.contains("wails"));
-    let mut pkg_var_types: HashMap<String, Vec<ReceiverStep>> = HashMap::new();
-    let mut has_local_new = false;
-    prepass_go_pkg_vars(
-        root,
-        src,
-        &pkg_aliases,
-        &mut pkg_var_types,
-        &mut has_local_new,
-    );
+
+    struct GoParsedSegment {
+        owned_src: Option<String>,
+        tree: tree_sitter::Tree,
+        end_child_idx: usize,
+        is_recovery: bool,
+    }
 
     let orig_src = src;
-    let mut current_tree = Some(tree);
-    let mut current_owned_src: Option<String> = None;
-    let mut is_recovery = false;
-    let mut pending_trailing: VecDeque<String> = VecDeque::new();
-    let mut recovery_passes = 0usize;
+    let mut segments = vec![GoParsedSegment {
+        owned_src: None,
+        tree,
+        end_child_idx: usize::MAX,
+        is_recovery: false,
+    }];
     const MAX_GENERIC_METHOD_RECOVERY_PASSES: usize = 32;
-
-    while let Some(active_tree) = current_tree.take() {
-        let src: &str = current_owned_src.as_deref().unwrap_or(orig_src);
+    if segments[0].tree.root_node().has_error() {
+        let mut seg_idx = 0usize;
+        let mut recovery_passes = 0usize;
+        while seg_idx < segments.len()
+            && recovery_passes < MAX_GENERIC_METHOD_RECOVERY_PASSES
+            && !control.is_cancelled()
         {
-            let active_root = active_tree.root_node();
-            if is_recovery {
-                prepass_go_pkg_vars(
-                    active_root,
-                    src,
-                    &pkg_aliases,
-                    &mut pkg_var_types,
-                    &mut has_local_new,
-                );
-            }
-
-            let mut cursor = active_root.walk();
-            let top_children: Vec<Node<'_>> = active_root.children(&mut cursor).collect();
-            let mut top_idx = 0usize;
-            while top_idx < top_children.len() {
-                let child = top_children[top_idx];
-                top_idx += 1;
-                match child.kind() {
-                    "comment" => {
-                        let line = child.start_position().row + 1;
-                        if let Some(dir) = parse_go_linkname(node_text(child, src), line) {
-                            linknames.push(dir);
-                        }
+            let next_recovery: Option<(usize, String)> = {
+                let seg = &segments[seg_idx];
+                let seg_src: &str = seg.owned_src.as_deref().unwrap_or(orig_src);
+                let seg_root = seg.tree.root_node();
+                let mut c = seg_root.walk();
+                let mut found = None;
+                for (idx, child) in seg_root.children(&mut c).enumerate() {
+                    if idx >= seg.end_child_idx {
+                        break;
                     }
-                    "package_clause" => {
-                        if !is_recovery
-                            && let Some(id) = find_child_by_kind(child, "package_identifier")
+                    if matches!(child.kind(), "ERROR" | "expression_statement") && child.has_error()
+                    {
+                        let child_text = node_text(child, seg_src);
+                        if let Some((_, after_recv)) = try_split_generic_method_header(child_text)
+                            && let Some((method_text, trailing_text)) =
+                                split_generic_method_body(after_recv)
+                            && !trailing_text.trim().is_empty()
                         {
-                            let pname = node_text(id, src);
-                            pkg = if dir_prefix.is_empty() {
-                                pname.to_string()
-                            } else {
-                                format!("{}::{}", dir_prefix, pname)
-                            };
+                            let base_line = child.start_position().row + 1;
+                            let after_recv_offset =
+                                after_recv.as_ptr() as usize - child_text.as_ptr() as usize;
+                            let after_recv_line = base_line
+                                + child_text[..after_recv_offset]
+                                    .bytes()
+                                    .filter(|&b| b == b'\n')
+                                    .count();
+                            let method_newlines =
+                                method_text.bytes().filter(|&b| b == b'\n').count();
+                            let trailing_start_line = after_recv_line + method_newlines;
+                            let pad_newlines = trailing_start_line.saturating_sub(1).max(1);
+                            let method_end_byte =
+                                child.start_byte() + after_recv_offset + method_text.len();
+                            let rest_of_file = &seg_src[method_end_byte..];
+                            let next_src =
+                                format!("package _{}{}", "\n".repeat(pad_newlines), rest_of_file);
+                            found = Some((idx + 1, next_src));
+                            break;
                         }
                     }
-                    "import_declaration" => {
-                        // Already collected in pre-pass
+                }
+                found
+            };
+            if let Some((stop_idx, next_src)) = next_recovery {
+                recovery_passes += 1;
+                if let Ok(next_tree) = parse_with_control(&mut parser, &next_src, control) {
+                    segments[seg_idx].end_child_idx = stop_idx;
+                    segments.push(GoParsedSegment {
+                        owned_src: Some(next_src),
+                        tree: next_tree,
+                        end_child_idx: usize::MAX,
+                        is_recovery: true,
+                    });
+                }
+            }
+            seg_idx += 1;
+        }
+    }
+
+    let mut pkg_var_types: HashMap<String, Vec<ReceiverStep>> = HashMap::new();
+    let mut has_local_new = false;
+    for seg in &segments {
+        let seg_src: &str = seg.owned_src.as_deref().unwrap_or(orig_src);
+        prepass_go_pkg_vars(
+            seg.tree.root_node(),
+            seg_src,
+            seg.end_child_idx,
+            &pkg_aliases,
+            &mut pkg_var_types,
+            &mut has_local_new,
+        );
+    }
+
+    for seg in &segments {
+        let src: &str = seg.owned_src.as_deref().unwrap_or(orig_src);
+        let is_recovery = seg.is_recovery;
+        let active_root = seg.tree.root_node();
+        let mut cursor = active_root.walk();
+        let mut top_children: Vec<Node<'_>> = active_root.children(&mut cursor).collect();
+        if seg.end_child_idx < top_children.len() {
+            top_children.truncate(seg.end_child_idx);
+        }
+        let mut top_idx = 0usize;
+        while top_idx < top_children.len() {
+            let child = top_children[top_idx];
+            top_idx += 1;
+            match child.kind() {
+                "comment" => {
+                    let line = child.start_position().row + 1;
+                    if let Some(dir) = parse_go_linkname(node_text(child, src), line) {
+                        linknames.push(dir);
                     }
-                    "function_declaration" => {
-                        if let Some(name_node) = child.child_by_field_name("name") {
-                            let name = node_text(name_node, src).to_string();
-                            let span = node_span(child, 0);
+                }
+                "package_clause" => {
+                    if !is_recovery
+                        && let Some(id) = find_child_by_kind(child, "package_identifier")
+                    {
+                        let pname = node_text(id, src);
+                        pkg = if dir_prefix.is_empty() {
+                            pname.to_string()
+                        } else {
+                            format!("{}::{}", dir_prefix, pname)
+                        };
+                    }
+                }
+                "import_declaration" => {
+                    // Already collected in pre-pass
+                }
+                "function_declaration" => {
+                    if let Some(name_node) = child.child_by_field_name("name") {
+                        let name = node_text(name_node, src).to_string();
+                        let span = node_span(child, 0);
+                        let id = make_symbol_id(rel_path, &name, span.start_line);
+                        let vis = go_visibility(&name);
+                        let is_test = is_test_file
+                            || name.starts_with("Test")
+                            || name.starts_with("Benchmark")
+                            || name.starts_with("Fuzz")
+                            || name.starts_with("Example");
+                        let is_entrypoint = name == "main" || name == "init";
+                        symbols.push(Symbol {
+                            id: id.clone(),
+                            name: name.clone(),
+                            qualified_name: name.clone(),
+                            kind: SymbolKind::Function,
+                            lang: Language::Go,
+                            file: rel_path.to_string(),
+                            span,
+                            visibility: vis,
+                            is_test,
+                            is_entrypoint,
+                            is_dynamic_candidate: false,
+                            is_generated: false,
+                            package_or_module: pkg.clone(),
+                        });
+                        let ret_types = extract_go_return_types(child, src);
+                        if ret_types.iter().any(|t| !t.is_empty()) {
+                            func_return_types.insert(id.clone(), ret_types);
+                        }
+                        let mut env = GoLocalEnv::new(&pkg_aliases, &pkg_var_types);
+                        collect_signature_type_refs(child, src, &id, &env, &mut refs);
+                        if let Some(body) = child.child_by_field_name("body") {
+                            let params = extract_go_params(child, src);
+                            let mut seed_locals = params.clone();
+                            seed_locals.extend(extract_go_named_results(child, src));
+                            let locals = collect_go_locals(body, src, &seed_locals);
+                            env.seed_typed_params(child, src, body.end_byte());
+                            env.seed_typed_named_results(child, src, body.end_byte());
+                            env.collect_body(body, src, body.end_byte());
+                            collect_refs_and_bridges(
+                                body,
+                                src,
+                                &id,
+                                &locals,
+                                &env,
+                                &mut refs,
+                                &mut bridges,
+                                &mut wails_binds,
+                                has_wails_import,
+                            );
+                            let ir_body = lower_go_node(body, src);
+                            ir_funcs.push(IrFunc {
+                                symbol_id: id,
+                                name,
+                                file: rel_path.to_string(),
+                                lang: Language::Go,
+                                span,
+                                params,
+                                body: ir_body,
+                                is_doc_fence: false,
+                                is_test,
+                            });
+                        }
+                    }
+                }
+                "method_declaration" => {
+                    if let Some(name_node) = child.child_by_field_name("name") {
+                        let name = node_text(name_node, src).to_string();
+                        let recv = extract_receiver_type(child, src);
+                        let qname = if recv.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{}.{}", recv, name)
+                        };
+                        let span = node_span(child, 0);
+                        let id = make_symbol_id(rel_path, &qname, span.start_line);
+                        let vis = go_visibility(&name);
+                        symbols.push(Symbol {
+                            id: id.clone(),
+                            name: name.clone(),
+                            qualified_name: qname.clone(),
+                            kind: SymbolKind::Method,
+                            lang: Language::Go,
+                            file: rel_path.to_string(),
+                            span,
+                            visibility: vis,
+                            is_test: is_test_file,
+                            is_entrypoint: false,
+                            is_dynamic_candidate: vis == Visibility::Public,
+                            is_generated: false,
+                            package_or_module: pkg.clone(),
+                        });
+                        let ret_types = extract_go_return_types(child, src);
+                        if ret_types.iter().any(|t| !t.is_empty()) {
+                            func_return_types.insert(id.clone(), ret_types);
+                        }
+                        let mut env = GoLocalEnv::new(&pkg_aliases, &pkg_var_types);
+                        collect_signature_type_refs(child, src, &id, &env, &mut refs);
+                        if let Some(body) = child.child_by_field_name("body") {
+                            let params = extract_go_params(child, src);
+                            let mut seed_locals = params.clone();
+                            seed_locals.extend(extract_go_named_results(child, src));
+                            if let Some(recv_name) = extract_receiver_var_name(child, src) {
+                                if !recv.is_empty() {
+                                    env.bind(
+                                        recv_name.clone(),
+                                        0,
+                                        body.end_byte(),
+                                        vec![ReceiverStep::Type(recv.clone())],
+                                    );
+                                }
+                                seed_locals.push(recv_name);
+                            }
+                            let locals = collect_go_locals(body, src, &seed_locals);
+                            env.seed_typed_params(child, src, body.end_byte());
+                            env.seed_typed_named_results(child, src, body.end_byte());
+                            env.collect_body(body, src, body.end_byte());
+                            collect_refs_and_bridges(
+                                body,
+                                src,
+                                &id,
+                                &locals,
+                                &env,
+                                &mut refs,
+                                &mut bridges,
+                                &mut wails_binds,
+                                has_wails_import,
+                            );
+                            let ir_body = lower_go_node(body, src);
+                            ir_funcs.push(IrFunc {
+                                symbol_id: id,
+                                name: qname,
+                                file: rel_path.to_string(),
+                                lang: Language::Go,
+                                span,
+                                params,
+                                body: ir_body,
+                                is_doc_fence: false,
+                                is_test: is_test_file,
+                            });
+                        }
+                    }
+                }
+                "type_declaration" => {
+                    let mut tc = child.walk();
+                    for spec in child.children(&mut tc) {
+                        if matches!(spec.kind(), "type_spec" | "type_alias") {
+                            if let Some(name_node) = spec.child_by_field_name("name") {
+                                let name = node_text(name_node, src).to_string();
+                                let span = node_span(spec, 0);
+                                let id = make_symbol_id(rel_path, &name, span.start_line);
+                                let kind = spec
+                                    .child_by_field_name("type")
+                                    .map(|t| match t.kind() {
+                                        "struct_type" => SymbolKind::Struct,
+                                        "interface_type" => SymbolKind::Interface,
+                                        _ => SymbolKind::Type,
+                                    })
+                                    .unwrap_or(SymbolKind::Type);
+                                symbols.push(Symbol {
+                                    id: id.clone(),
+                                    name: name.clone(),
+                                    qualified_name: name.clone(),
+                                    kind,
+                                    lang: Language::Go,
+                                    file: rel_path.to_string(),
+                                    span,
+                                    visibility: go_visibility(&name),
+                                    is_test: is_test_file,
+                                    is_entrypoint: false,
+                                    is_dynamic_candidate: kind == SymbolKind::Interface,
+                                    is_generated: false,
+                                    package_or_module: pkg.clone(),
+                                });
+                                // Emit WireContract type bridge for exported structs with json tags
+                                if kind == SymbolKind::Struct
+                                    && node_text(spec, src).contains("json:")
+                                {
+                                    bridges.push(BridgeHint {
+                                        from_symbol_id: id.clone(),
+                                        bridge_kind: BridgeKind::WireContract,
+                                        key: format!("type:{}", name),
+                                        role: BridgeRole::Both,
+                                        line: span.start_line,
+                                        confidence: Confidence::Heuristic,
+                                    });
+                                }
+                                if let Some(type_node) = spec.child_by_field_name("type") {
+                                    match type_node.kind() {
+                                        "interface_type" => {
+                                            let (methods, embeds) =
+                                                extract_interface_members(type_node, src);
+                                            if !methods.is_empty() {
+                                                interface_methods.insert(id.clone(), methods);
+                                            }
+                                            if !embeds.is_empty() {
+                                                embedded_types.insert(id.clone(), embeds);
+                                            }
+                                        }
+                                        "struct_type" => {
+                                            let (fields, embeds) =
+                                                extract_struct_fields_and_embeds(type_node, src);
+                                            if !fields.is_empty() {
+                                                struct_fields.insert(id.clone(), fields);
+                                            }
+                                            if !embeds.is_empty() {
+                                                embedded_types.insert(id.clone(), embeds);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                let empty_locals = HashMap::new();
+                                let empty_env = GoLocalEnv::new(&pkg_aliases, &pkg_var_types);
+                                if let Some(tp) = spec.child_by_field_name("type_parameters") {
+                                    collect_refs_and_bridges(
+                                        tp,
+                                        src,
+                                        &id,
+                                        &empty_locals,
+                                        &empty_env,
+                                        &mut refs,
+                                        &mut bridges,
+                                        &mut wails_binds,
+                                        has_wails_import,
+                                    );
+                                }
+                                if let Some(type_node) = spec.child_by_field_name("type") {
+                                    collect_refs_and_bridges(
+                                        type_node,
+                                        src,
+                                        &id,
+                                        &empty_locals,
+                                        &empty_env,
+                                        &mut refs,
+                                        &mut bridges,
+                                        &mut wails_binds,
+                                        has_wails_import,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                "const_declaration" | "var_declaration" => {
+                    let specs = collect_var_const_specs(child);
+                    let mut inherited_const_type: Option<Node<'_>> = None;
+                    let mut inherited_const_value: Option<Node<'_>> = None;
+                    for spec in specs {
+                        let is_var = spec.kind() == "var_spec";
+                        if !is_var {
+                            if let Some(t) = spec.child_by_field_name("type") {
+                                inherited_const_type = Some(t);
+                            } else if spec.child_by_field_name("value").is_some() {
+                                inherited_const_type = None;
+                            }
+                            if let Some(v) = spec.child_by_field_name("value") {
+                                inherited_const_value = Some(v);
+                            }
+                        }
+                        let names = collect_spec_names(spec, src);
+                        let is_pkg_init_var = is_var
+                            && spec
+                                .child_by_field_name("value")
+                                .map(|val| {
+                                    contains_call_outside_func_literal(
+                                        val,
+                                        src,
+                                        imports.iter().any(|i| i == "C"),
+                                        !has_local_new,
+                                    )
+                                })
+                                .unwrap_or(false);
+                        for name in names {
+                            let span = node_span(spec, 0);
                             let id = make_symbol_id(rel_path, &name, span.start_line);
-                            let vis = go_visibility(&name);
-                            let is_test = is_test_file
-                                || name.starts_with("Test")
-                                || name.starts_with("Benchmark")
-                                || name.starts_with("Fuzz")
-                                || name.starts_with("Example");
-                            let is_entrypoint = name == "main" || name == "init";
                             symbols.push(Symbol {
                                 id: id.clone(),
                                 name: name.clone(),
                                 qualified_name: name.clone(),
-                                kind: SymbolKind::Function,
+                                kind: if is_var {
+                                    SymbolKind::Var
+                                } else {
+                                    SymbolKind::Const
+                                },
                                 lang: Language::Go,
                                 file: rel_path.to_string(),
                                 span,
-                                visibility: vis,
-                                is_test,
-                                is_entrypoint,
+                                visibility: go_visibility(&name),
+                                is_test: is_test_file,
+                                is_entrypoint: is_pkg_init_var,
                                 is_dynamic_candidate: false,
                                 is_generated: false,
                                 package_or_module: pkg.clone(),
                             });
-                            let ret_types = extract_go_return_types(child, src);
-                            if ret_types.iter().any(|t| !t.is_empty()) {
-                                func_return_types.insert(id.clone(), ret_types);
-                            }
-                            let mut env = GoLocalEnv::new(&pkg_aliases, &pkg_var_types);
-                            collect_signature_type_refs(child, src, &id, &env, &mut refs);
-                            if let Some(body) = child.child_by_field_name("body") {
-                                let params = extract_go_params(child, src);
-                                let mut seed_locals = params.clone();
-                                seed_locals.extend(extract_go_named_results(child, src));
-                                let locals = collect_go_locals(body, src, &seed_locals);
-                                env.seed_typed_params(child, src, body.end_byte());
-                                env.seed_typed_named_results(child, src, body.end_byte());
-                                env.collect_body(body, src, body.end_byte());
+                            let empty_locals = HashMap::new();
+                            let empty_env = GoLocalEnv::new(&pkg_aliases, &pkg_var_types);
+                            if let Some(ty) = spec.child_by_field_name("type").or(if !is_var {
+                                inherited_const_type
+                            } else {
+                                None
+                            }) {
                                 collect_refs_and_bridges(
-                                    body,
+                                    ty,
                                     src,
                                     &id,
-                                    &locals,
-                                    &env,
+                                    &empty_locals,
+                                    &empty_env,
                                     &mut refs,
                                     &mut bridges,
                                     &mut wails_binds,
                                     has_wails_import,
                                 );
-                                let ir_body = lower_go_node(body, src);
-                                ir_funcs.push(IrFunc {
-                                    symbol_id: id,
-                                    name,
-                                    file: rel_path.to_string(),
-                                    lang: Language::Go,
-                                    span,
-                                    params,
-                                    body: ir_body,
-                                    is_doc_fence: false,
-                                    is_test,
-                                });
+                            }
+                            if !is_var
+                                && spec.child_by_field_name("value").is_none()
+                                && let Some(val) = inherited_const_value
+                            {
+                                emit_expr_list_refs(
+                                    val,
+                                    src,
+                                    &id,
+                                    &empty_locals,
+                                    &empty_env,
+                                    &mut refs,
+                                );
+                                collect_refs_and_bridges(
+                                    val,
+                                    src,
+                                    &id,
+                                    &empty_locals,
+                                    &empty_env,
+                                    &mut refs,
+                                    &mut bridges,
+                                    &mut wails_binds,
+                                    has_wails_import,
+                                );
+                            }
+                            collect_refs_and_bridges(
+                                spec,
+                                src,
+                                &id,
+                                &empty_locals,
+                                &empty_env,
+                                &mut refs,
+                                &mut bridges,
+                                &mut wails_binds,
+                                has_wails_import,
+                            );
+                            if is_var
+                                && !is_pkg_init_var
+                                && name == "_"
+                                && let Some(val) = spec.child_by_field_name("value")
+                                && let Some(asserted_ty) =
+                                    extract_go_blank_var_asserted_type(val, src, !has_local_new)
+                            {
+                                go_blank_var_assertions.push((
+                                    id.clone(),
+                                    asserted_ty,
+                                    span.start_line,
+                                ));
                             }
                         }
                     }
-                    "method_declaration" => {
-                        if let Some(name_node) = child.child_by_field_name("name") {
-                            let name = node_text(name_node, src).to_string();
-                            let recv = extract_receiver_type(child, src);
+                }
+                "ERROR" | "expression_statement" if child.has_error() => {
+                    // tree-sitter-go does not allow type parameters on method_declaration
+                    // (e.g. `func (g hourGroups) count[Q hourQuery[Q]](q Q) error { ... }`),
+                    // emitting either a header-only ERROR / expression_statement followed by
+                    // a sibling `block`, or a larger ERROR node that swallows the method's
+                    // own body (and sometimes subsequent top-level declarations, e.g. when a
+                    // parameter has a `func(...)` type).
+                    let child_text = node_text(child, src);
+                    if let Some((recv_text, after_recv)) =
+                        try_split_generic_method_header(child_text)
+                    {
+                        let base_line = child.start_position().row + 1;
+                        let recv_offset =
+                            recv_text.as_ptr() as usize - child_text.as_ptr() as usize;
+                        let after_recv_offset =
+                            after_recv.as_ptr() as usize - child_text.as_ptr() as usize;
+                        let recv_line = base_line
+                            + child_text[..recv_offset]
+                                .bytes()
+                                .filter(|&b| b == b'\n')
+                                .count();
+                        let after_recv_line = base_line
+                            + child_text[..after_recv_offset]
+                                .bytes()
+                                .filter(|&b| b == b'\n')
+                                .count();
+
+                        let (method_text, body_is_inline) =
+                            if let Some((m, _)) = split_generic_method_body(after_recv) {
+                                (m, true)
+                            } else {
+                                (after_recv, false)
+                            };
+
+                        let mut body_node: Option<Node<'_>> = None;
+                        if !body_is_inline {
+                            let mut lookahead = top_idx;
+                            while lookahead < top_children.len() {
+                                let sib = top_children[lookahead];
+                                if sib.kind() == "comment" {
+                                    let line = sib.start_position().row + 1;
+                                    if let Some(dir) = parse_go_linkname(node_text(sib, src), line)
+                                    {
+                                        linknames.push(dir);
+                                    }
+                                    lookahead += 1;
+                                    continue;
+                                }
+                                if sib.kind() == "block" {
+                                    body_node = Some(sib);
+                                    top_idx = lookahead + 1;
+                                }
+                                break;
+                            }
+                        }
+                        let recv_src = format!("package _\nfunc {} _() {{}}", recv_text);
+                        let sig_src = if body_is_inline {
+                            format!("package _\nfunc {}", method_text)
+                        } else {
+                            format!("package _\nfunc {} {{}}", method_text)
+                        };
+                        let mut synth_parser = Parser::new();
+                        if synth_parser
+                            .set_language(&tree_sitter_go::LANGUAGE.into())
+                            .is_ok()
+                            && let Some(recv_tree) = synth_parser.parse(&recv_src, None)
+                            && let Some(sig_tree) = synth_parser.parse(&sig_src, None)
+                            && !recv_tree.root_node().has_error()
+                            && !sig_tree.root_node().has_error()
+                            && let Some(recv_method) =
+                                find_child_by_kind(recv_tree.root_node(), "method_declaration")
+                            && let Some(sig_fn) =
+                                find_child_by_kind(sig_tree.root_node(), "function_declaration")
+                            && let Some(name_node) = sig_fn.child_by_field_name("name")
+                        {
+                            let name = node_text(name_node, &sig_src).to_string();
+                            let recv = extract_receiver_type(recv_method, &recv_src);
                             let qname = if recv.is_empty() {
                                 name.clone()
                             } else {
                                 format!("{}.{}", recv, name)
                             };
-                            let span = node_span(child, 0);
+                            let mut span = node_span(child, 0);
+                            if body_is_inline {
+                                let method_newlines =
+                                    method_text.bytes().filter(|&b| b == b'\n').count();
+                                span.end_line = after_recv_line + method_newlines;
+                            } else if let Some(b) = body_node {
+                                let bspan = node_span(b, 0);
+                                span.end_line = bspan.end_line;
+                            }
                             let id = make_symbol_id(rel_path, &qname, span.start_line);
                             let vis = go_visibility(&name);
                             symbols.push(Symbol {
@@ -213,17 +664,41 @@ pub fn extract_with_control(
                                 is_generated: false,
                                 package_or_module: pkg.clone(),
                             });
-                            let ret_types = extract_go_return_types(child, src);
+                            let ret_types = extract_go_return_types(sig_fn, &sig_src);
                             if ret_types.iter().any(|t| !t.is_empty()) {
                                 func_return_types.insert(id.clone(), ret_types);
                             }
                             let mut env = GoLocalEnv::new(&pkg_aliases, &pkg_var_types);
-                            collect_signature_type_refs(child, src, &id, &env, &mut refs);
-                            if let Some(body) = child.child_by_field_name("body") {
-                                let params = extract_go_params(child, src);
+                            let recv_refs_before = refs.len();
+                            collect_signature_type_refs(
+                                recv_method,
+                                &recv_src,
+                                &id,
+                                &env,
+                                &mut refs,
+                            );
+                            for r in &mut refs[recv_refs_before..] {
+                                r.line = recv_line + r.line.saturating_sub(2);
+                            }
+                            let sig_refs_before = refs.len();
+                            collect_signature_type_refs(sig_fn, &sig_src, &id, &env, &mut refs);
+                            for r in &mut refs[sig_refs_before..] {
+                                r.line = after_recv_line + r.line.saturating_sub(2);
+                            }
+                            let resolved_body: Option<(Node<'_>, &str, bool)> = if body_is_inline {
+                                sig_fn
+                                    .child_by_field_name("body")
+                                    .map(|b| (b, sig_src.as_str(), true))
+                            } else {
+                                body_node.map(|b| (b, src, false))
+                            };
+                            if let Some((body, body_src, adjust_body_lines)) = resolved_body {
+                                let params = extract_go_params(sig_fn, &sig_src);
                                 let mut seed_locals = params.clone();
-                                seed_locals.extend(extract_go_named_results(child, src));
-                                if let Some(recv_name) = extract_receiver_var_name(child, src) {
+                                seed_locals.extend(extract_go_named_results(sig_fn, &sig_src));
+                                if let Some(recv_name) =
+                                    extract_receiver_var_name(recv_method, &recv_src)
+                                {
                                     if !recv.is_empty() {
                                         env.bind(
                                             recv_name.clone(),
@@ -234,13 +709,16 @@ pub fn extract_with_control(
                                     }
                                     seed_locals.push(recv_name);
                                 }
-                                let locals = collect_go_locals(body, src, &seed_locals);
-                                env.seed_typed_params(child, src, body.end_byte());
-                                env.seed_typed_named_results(child, src, body.end_byte());
-                                env.collect_body(body, src, body.end_byte());
+                                let locals = collect_go_locals(body, body_src, &seed_locals);
+                                env.seed_typed_params(sig_fn, &sig_src, body.end_byte());
+                                env.seed_typed_named_results(sig_fn, &sig_src, body.end_byte());
+                                env.collect_body(body, body_src, body.end_byte());
+                                let body_refs_before = refs.len();
+                                let body_bridges_before = bridges.len();
+                                let body_wails_before = wails_binds.len();
                                 collect_refs_and_bridges(
                                     body,
-                                    src,
+                                    body_src,
                                     &id,
                                     &locals,
                                     &env,
@@ -249,7 +727,18 @@ pub fn extract_with_control(
                                     &mut wails_binds,
                                     has_wails_import,
                                 );
-                                let ir_body = lower_go_node(body, src);
+                                if adjust_body_lines {
+                                    for r in &mut refs[body_refs_before..] {
+                                        r.line = after_recv_line + r.line.saturating_sub(2);
+                                    }
+                                    for b in &mut bridges[body_bridges_before..] {
+                                        b.line = after_recv_line + b.line.saturating_sub(2);
+                                    }
+                                    for w in &mut wails_binds[body_wails_before..] {
+                                        w.line = after_recv_line + w.line.saturating_sub(2);
+                                    }
+                                }
+                                let ir_body = lower_go_node(body, body_src);
                                 ir_funcs.push(IrFunc {
                                     symbol_id: id,
                                     name: qname,
@@ -264,457 +753,8 @@ pub fn extract_with_control(
                             }
                         }
                     }
-                    "type_declaration" => {
-                        let mut tc = child.walk();
-                        for spec in child.children(&mut tc) {
-                            if matches!(spec.kind(), "type_spec" | "type_alias") {
-                                if let Some(name_node) = spec.child_by_field_name("name") {
-                                    let name = node_text(name_node, src).to_string();
-                                    let span = node_span(spec, 0);
-                                    let id = make_symbol_id(rel_path, &name, span.start_line);
-                                    let kind = spec
-                                        .child_by_field_name("type")
-                                        .map(|t| match t.kind() {
-                                            "struct_type" => SymbolKind::Struct,
-                                            "interface_type" => SymbolKind::Interface,
-                                            _ => SymbolKind::Type,
-                                        })
-                                        .unwrap_or(SymbolKind::Type);
-                                    symbols.push(Symbol {
-                                        id: id.clone(),
-                                        name: name.clone(),
-                                        qualified_name: name.clone(),
-                                        kind,
-                                        lang: Language::Go,
-                                        file: rel_path.to_string(),
-                                        span,
-                                        visibility: go_visibility(&name),
-                                        is_test: is_test_file,
-                                        is_entrypoint: false,
-                                        is_dynamic_candidate: kind == SymbolKind::Interface,
-                                        is_generated: false,
-                                        package_or_module: pkg.clone(),
-                                    });
-                                    // Emit WireContract type bridge for exported structs with json tags
-                                    if kind == SymbolKind::Struct
-                                        && node_text(spec, src).contains("json:")
-                                    {
-                                        bridges.push(BridgeHint {
-                                            from_symbol_id: id.clone(),
-                                            bridge_kind: BridgeKind::WireContract,
-                                            key: format!("type:{}", name),
-                                            role: BridgeRole::Both,
-                                            line: span.start_line,
-                                            confidence: Confidence::Heuristic,
-                                        });
-                                    }
-                                    if let Some(type_node) = spec.child_by_field_name("type") {
-                                        match type_node.kind() {
-                                            "interface_type" => {
-                                                let (methods, embeds) =
-                                                    extract_interface_members(type_node, src);
-                                                if !methods.is_empty() {
-                                                    interface_methods.insert(id.clone(), methods);
-                                                }
-                                                if !embeds.is_empty() {
-                                                    embedded_types.insert(id.clone(), embeds);
-                                                }
-                                            }
-                                            "struct_type" => {
-                                                let (fields, embeds) =
-                                                    extract_struct_fields_and_embeds(
-                                                        type_node, src,
-                                                    );
-                                                if !fields.is_empty() {
-                                                    struct_fields.insert(id.clone(), fields);
-                                                }
-                                                if !embeds.is_empty() {
-                                                    embedded_types.insert(id.clone(), embeds);
-                                                }
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                    let empty_locals = HashMap::new();
-                                    let empty_env = GoLocalEnv::new(&pkg_aliases, &pkg_var_types);
-                                    if let Some(tp) = spec.child_by_field_name("type_parameters") {
-                                        collect_refs_and_bridges(
-                                            tp,
-                                            src,
-                                            &id,
-                                            &empty_locals,
-                                            &empty_env,
-                                            &mut refs,
-                                            &mut bridges,
-                                            &mut wails_binds,
-                                            has_wails_import,
-                                        );
-                                    }
-                                    if let Some(type_node) = spec.child_by_field_name("type") {
-                                        collect_refs_and_bridges(
-                                            type_node,
-                                            src,
-                                            &id,
-                                            &empty_locals,
-                                            &empty_env,
-                                            &mut refs,
-                                            &mut bridges,
-                                            &mut wails_binds,
-                                            has_wails_import,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    "const_declaration" | "var_declaration" => {
-                        let specs = collect_var_const_specs(child);
-                        let mut inherited_const_type: Option<Node<'_>> = None;
-                        let mut inherited_const_value: Option<Node<'_>> = None;
-                        for spec in specs {
-                            let is_var = spec.kind() == "var_spec";
-                            if !is_var {
-                                if let Some(t) = spec.child_by_field_name("type") {
-                                    inherited_const_type = Some(t);
-                                } else if spec.child_by_field_name("value").is_some() {
-                                    inherited_const_type = None;
-                                }
-                                if let Some(v) = spec.child_by_field_name("value") {
-                                    inherited_const_value = Some(v);
-                                }
-                            }
-                            let names = collect_spec_names(spec, src);
-                            let is_pkg_init_var = is_var
-                                && spec
-                                    .child_by_field_name("value")
-                                    .map(|val| {
-                                        contains_call_outside_func_literal(
-                                            val,
-                                            src,
-                                            imports.iter().any(|i| i == "C"),
-                                            !has_local_new,
-                                        )
-                                    })
-                                    .unwrap_or(false);
-                            for name in names {
-                                let span = node_span(spec, 0);
-                                let id = make_symbol_id(rel_path, &name, span.start_line);
-                                symbols.push(Symbol {
-                                    id: id.clone(),
-                                    name: name.clone(),
-                                    qualified_name: name.clone(),
-                                    kind: if is_var {
-                                        SymbolKind::Var
-                                    } else {
-                                        SymbolKind::Const
-                                    },
-                                    lang: Language::Go,
-                                    file: rel_path.to_string(),
-                                    span,
-                                    visibility: go_visibility(&name),
-                                    is_test: is_test_file,
-                                    is_entrypoint: is_pkg_init_var,
-                                    is_dynamic_candidate: false,
-                                    is_generated: false,
-                                    package_or_module: pkg.clone(),
-                                });
-                                let empty_locals = HashMap::new();
-                                let empty_env = GoLocalEnv::new(&pkg_aliases, &pkg_var_types);
-                                if let Some(ty) = spec.child_by_field_name("type").or(if !is_var {
-                                    inherited_const_type
-                                } else {
-                                    None
-                                }) {
-                                    collect_refs_and_bridges(
-                                        ty,
-                                        src,
-                                        &id,
-                                        &empty_locals,
-                                        &empty_env,
-                                        &mut refs,
-                                        &mut bridges,
-                                        &mut wails_binds,
-                                        has_wails_import,
-                                    );
-                                }
-                                if !is_var
-                                    && spec.child_by_field_name("value").is_none()
-                                    && let Some(val) = inherited_const_value
-                                {
-                                    emit_expr_list_refs(
-                                        val,
-                                        src,
-                                        &id,
-                                        &empty_locals,
-                                        &empty_env,
-                                        &mut refs,
-                                    );
-                                    collect_refs_and_bridges(
-                                        val,
-                                        src,
-                                        &id,
-                                        &empty_locals,
-                                        &empty_env,
-                                        &mut refs,
-                                        &mut bridges,
-                                        &mut wails_binds,
-                                        has_wails_import,
-                                    );
-                                }
-                                collect_refs_and_bridges(
-                                    spec,
-                                    src,
-                                    &id,
-                                    &empty_locals,
-                                    &empty_env,
-                                    &mut refs,
-                                    &mut bridges,
-                                    &mut wails_binds,
-                                    has_wails_import,
-                                );
-                                if is_var
-                                    && !is_pkg_init_var
-                                    && name == "_"
-                                    && let Some(val) = spec.child_by_field_name("value")
-                                    && let Some(asserted_ty) =
-                                        extract_go_blank_var_asserted_type(val, src, !has_local_new)
-                                {
-                                    go_blank_var_assertions.push((
-                                        id.clone(),
-                                        asserted_ty,
-                                        span.start_line,
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    "ERROR" | "expression_statement" if child.has_error() => {
-                        // tree-sitter-go does not allow type parameters on method_declaration
-                        // (e.g. `func (g hourGroups) count[Q hourQuery[Q]](q Q) error { ... }`),
-                        // emitting either a header-only ERROR / expression_statement followed by
-                        // a sibling `block`, or a larger ERROR node that swallows the method's
-                        // own body (and sometimes subsequent top-level declarations, e.g. when a
-                        // parameter has a `func(...)` type).
-                        let child_text = node_text(child, src);
-                        if let Some((recv_text, after_recv)) =
-                            try_split_generic_method_header(child_text)
-                        {
-                            let base_line = child.start_position().row + 1;
-                            let recv_offset =
-                                recv_text.as_ptr() as usize - child_text.as_ptr() as usize;
-                            let after_recv_offset =
-                                after_recv.as_ptr() as usize - child_text.as_ptr() as usize;
-                            let recv_line = base_line
-                                + child_text[..recv_offset]
-                                    .bytes()
-                                    .filter(|&b| b == b'\n')
-                                    .count();
-                            let after_recv_line = base_line
-                                + child_text[..after_recv_offset]
-                                    .bytes()
-                                    .filter(|&b| b == b'\n')
-                                    .count();
-
-                            let (method_text, trailing_text, body_is_inline) =
-                                if let Some((m, rest)) = split_generic_method_body(after_recv) {
-                                    (m, rest, true)
-                                } else {
-                                    (after_recv, "", false)
-                                };
-
-                            let mut body_node: Option<Node<'_>> = None;
-                            if !body_is_inline {
-                                let mut lookahead = top_idx;
-                                while lookahead < top_children.len() {
-                                    let sib = top_children[lookahead];
-                                    if sib.kind() == "comment" {
-                                        let line = sib.start_position().row + 1;
-                                        if let Some(dir) =
-                                            parse_go_linkname(node_text(sib, src), line)
-                                        {
-                                            linknames.push(dir);
-                                        }
-                                        lookahead += 1;
-                                        continue;
-                                    }
-                                    if sib.kind() == "block" {
-                                        body_node = Some(sib);
-                                        top_idx = lookahead + 1;
-                                    }
-                                    break;
-                                }
-                            }
-                            let recv_src = format!("package _\nfunc {} _() {{}}", recv_text);
-                            let sig_src = if body_is_inline {
-                                format!("package _\nfunc {}", method_text)
-                            } else {
-                                format!("package _\nfunc {} {{}}", method_text)
-                            };
-                            let mut synth_parser = Parser::new();
-                            if synth_parser
-                                .set_language(&tree_sitter_go::LANGUAGE.into())
-                                .is_ok()
-                                && let Some(recv_tree) = synth_parser.parse(&recv_src, None)
-                                && let Some(sig_tree) = synth_parser.parse(&sig_src, None)
-                                && !recv_tree.root_node().has_error()
-                                && !sig_tree.root_node().has_error()
-                                && let Some(recv_method) =
-                                    find_child_by_kind(recv_tree.root_node(), "method_declaration")
-                                && let Some(sig_fn) =
-                                    find_child_by_kind(sig_tree.root_node(), "function_declaration")
-                                && let Some(name_node) = sig_fn.child_by_field_name("name")
-                            {
-                                let name = node_text(name_node, &sig_src).to_string();
-                                let recv = extract_receiver_type(recv_method, &recv_src);
-                                let qname = if recv.is_empty() {
-                                    name.clone()
-                                } else {
-                                    format!("{}.{}", recv, name)
-                                };
-                                let mut span = node_span(child, 0);
-                                if body_is_inline {
-                                    let method_newlines =
-                                        method_text.bytes().filter(|&b| b == b'\n').count();
-                                    span.end_line = after_recv_line + method_newlines;
-                                } else if let Some(b) = body_node {
-                                    let bspan = node_span(b, 0);
-                                    span.end_line = bspan.end_line;
-                                }
-                                let id = make_symbol_id(rel_path, &qname, span.start_line);
-                                let vis = go_visibility(&name);
-                                symbols.push(Symbol {
-                                    id: id.clone(),
-                                    name: name.clone(),
-                                    qualified_name: qname.clone(),
-                                    kind: SymbolKind::Method,
-                                    lang: Language::Go,
-                                    file: rel_path.to_string(),
-                                    span,
-                                    visibility: vis,
-                                    is_test: is_test_file,
-                                    is_entrypoint: false,
-                                    is_dynamic_candidate: vis == Visibility::Public,
-                                    is_generated: false,
-                                    package_or_module: pkg.clone(),
-                                });
-                                let ret_types = extract_go_return_types(sig_fn, &sig_src);
-                                if ret_types.iter().any(|t| !t.is_empty()) {
-                                    func_return_types.insert(id.clone(), ret_types);
-                                }
-                                let mut env = GoLocalEnv::new(&pkg_aliases, &pkg_var_types);
-                                let recv_refs_before = refs.len();
-                                collect_signature_type_refs(
-                                    recv_method,
-                                    &recv_src,
-                                    &id,
-                                    &env,
-                                    &mut refs,
-                                );
-                                for r in &mut refs[recv_refs_before..] {
-                                    r.line = recv_line + r.line.saturating_sub(2);
-                                }
-                                let sig_refs_before = refs.len();
-                                collect_signature_type_refs(sig_fn, &sig_src, &id, &env, &mut refs);
-                                for r in &mut refs[sig_refs_before..] {
-                                    r.line = after_recv_line + r.line.saturating_sub(2);
-                                }
-                                let resolved_body: Option<(Node<'_>, &str, bool)> =
-                                    if body_is_inline {
-                                        sig_fn
-                                            .child_by_field_name("body")
-                                            .map(|b| (b, sig_src.as_str(), true))
-                                    } else {
-                                        body_node.map(|b| (b, src, false))
-                                    };
-                                if let Some((body, body_src, adjust_body_lines)) = resolved_body {
-                                    let params = extract_go_params(sig_fn, &sig_src);
-                                    let mut seed_locals = params.clone();
-                                    seed_locals.extend(extract_go_named_results(sig_fn, &sig_src));
-                                    if let Some(recv_name) =
-                                        extract_receiver_var_name(recv_method, &recv_src)
-                                    {
-                                        if !recv.is_empty() {
-                                            env.bind(
-                                                recv_name.clone(),
-                                                0,
-                                                body.end_byte(),
-                                                vec![ReceiverStep::Type(recv.clone())],
-                                            );
-                                        }
-                                        seed_locals.push(recv_name);
-                                    }
-                                    let locals = collect_go_locals(body, body_src, &seed_locals);
-                                    env.seed_typed_params(sig_fn, &sig_src, body.end_byte());
-                                    env.seed_typed_named_results(sig_fn, &sig_src, body.end_byte());
-                                    env.collect_body(body, body_src, body.end_byte());
-                                    let body_refs_before = refs.len();
-                                    let body_bridges_before = bridges.len();
-                                    let body_wails_before = wails_binds.len();
-                                    collect_refs_and_bridges(
-                                        body,
-                                        body_src,
-                                        &id,
-                                        &locals,
-                                        &env,
-                                        &mut refs,
-                                        &mut bridges,
-                                        &mut wails_binds,
-                                        has_wails_import,
-                                    );
-                                    if adjust_body_lines {
-                                        for r in &mut refs[body_refs_before..] {
-                                            r.line = after_recv_line + r.line.saturating_sub(2);
-                                        }
-                                        for b in &mut bridges[body_bridges_before..] {
-                                            b.line = after_recv_line + b.line.saturating_sub(2);
-                                        }
-                                        for w in &mut wails_binds[body_wails_before..] {
-                                            w.line = after_recv_line + w.line.saturating_sub(2);
-                                        }
-                                    }
-                                    let ir_body = lower_go_node(body, body_src);
-                                    ir_funcs.push(IrFunc {
-                                        symbol_id: id,
-                                        name: qname,
-                                        file: rel_path.to_string(),
-                                        lang: Language::Go,
-                                        span,
-                                        params,
-                                        body: ir_body,
-                                        is_doc_fence: false,
-                                        is_test: is_test_file,
-                                    });
-                                }
-                            }
-                            if !trailing_text.trim().is_empty() {
-                                let method_newlines =
-                                    method_text.bytes().filter(|&b| b == b'\n').count();
-                                let trailing_start_line = after_recv_line + method_newlines;
-                                let pad_newlines = trailing_start_line.saturating_sub(1).max(1);
-                                let trailing_src = format!(
-                                    "package _{}{}",
-                                    "\n".repeat(pad_newlines),
-                                    trailing_text
-                                );
-                                pending_trailing.push_back(trailing_src);
-                            }
-                        }
-                    }
-                    _ => {}
                 }
-            }
-        }
-
-        drop(active_tree);
-        if let Some(next_src) = pending_trailing.pop_front()
-            && recovery_passes < MAX_GENERIC_METHOD_RECOVERY_PASSES
-            && !control.is_cancelled()
-        {
-            recovery_passes += 1;
-            if let Ok(next_tree) = parse_with_control(&mut parser, &next_src, control) {
-                current_owned_src = Some(next_src);
-                current_tree = Some(next_tree);
-                is_recovery = true;
+                _ => {}
             }
         }
     }
@@ -1135,6 +1175,7 @@ fn try_split_generic_method_header(text: &str) -> Option<(&str, &str)> {
 fn prepass_go_pkg_vars(
     root: Node<'_>,
     src: &str,
+    end_child_idx: usize,
     pkg_aliases: &HashSet<String>,
     pkg_var_types: &mut HashMap<String, Vec<ReceiverStep>>,
     has_local_new: &mut bool,
@@ -1142,7 +1183,7 @@ fn prepass_go_pkg_vars(
     let empty_vars = HashMap::new();
     let empty_env = GoLocalEnv::new(pkg_aliases, &empty_vars);
     let mut pre_cursor = root.walk();
-    for child in root.children(&mut pre_cursor) {
+    for child in root.children(&mut pre_cursor).take(end_child_idx) {
         if child.kind() == "var_declaration" {
             for spec in collect_var_const_specs(child) {
                 if collect_spec_names(spec, src).iter().any(|n| n == "new") {
@@ -1281,8 +1322,12 @@ fn skip_go_balanced(bytes: &[u8], open_idx: usize, open: u8, close: u8) -> Optio
 fn split_generic_method_body(after_recv: &str) -> Option<(&str, &str)> {
     let bytes = after_recv.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-        i += 1;
+    for (idx, ch) in after_recv.char_indices() {
+        if !(ch.is_alphanumeric() || ch == '_') {
+            i = idx;
+            break;
+        }
+        i = idx + ch.len_utf8();
     }
     // Skip type parameter list [...].
     i = skip_go_ws_and_comments(bytes, i);
@@ -1307,10 +1352,16 @@ fn split_generic_method_body(after_recv: &str) -> Option<(&str, &str)> {
             i = next;
             continue;
         }
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+        if let Some(ch) = after_recv[i..].chars().next()
+            && (ch.is_alphabetic() || ch == '_')
+        {
             let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
+            for (rel, c) in after_recv[i..].char_indices() {
+                if !(c.is_alphanumeric() || c == '_') {
+                    i = start + rel;
+                    break;
+                }
+                i = start + rel + c.len_utf8();
             }
             if paren_depth == 0 && bracket_depth == 0 {
                 last_ident = &after_recv[start..i];
@@ -1347,7 +1398,7 @@ fn split_generic_method_body(after_recv: &str) -> Option<(&str, &str)> {
                 last_ident = "";
             }
         }
-        i += 1;
+        i += after_recv[i..].chars().next().map_or(1, char::len_utf8);
     }
     None
 }
