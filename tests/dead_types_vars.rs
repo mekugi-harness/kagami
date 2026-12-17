@@ -1076,13 +1076,9 @@ func main() {
     );
     let snap = CodeGraph::try_load_cached_snapshot(root, &files)
         .expect("expected warm GraphSnapshot after build_for_graph");
-    let blast_snap = kagami::graph::blast::analyze_blast_snapshot(
-        &snap,
-        "pkg/db/db.go",
-        "Maybe",
-        &blast_opts,
-    )
-    .unwrap();
+    let blast_snap =
+        kagami::graph::blast::analyze_blast_snapshot(&snap, "pkg/db/db.go", "Maybe", &blast_opts)
+            .unwrap();
     assert!(
         !blast_snap.impacts.iter().any(|i| i.symbol == "_"),
         "snapshot blast-radius callees of Maybe must not include _: {:?}",
@@ -1272,6 +1268,243 @@ func main() {
     assert!(
         has("DeadExtQuery"),
         "qualified constraint only used on dead generic method must be dead: {:?}",
+        dead
+    );
+}
+
+#[test]
+fn test_go_generic_method_swallowed_error_recovery() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    fs::write(root.join("go.mod"), "module genmethoderr\n\ngo 1.24\n").unwrap();
+    fs::write(
+        root.join("main.go"),
+        r#"package main
+
+type Column string
+
+type hourGroup struct {
+	answered int64
+}
+
+type hourGroups map[string]*hourGroup
+
+type hourQuery[Q any] interface {
+	Select(cols ...Column) Q
+	Scan(out ...any) error
+}
+
+type secondConstraint interface {
+	~int | ~string
+}
+
+type deadSecondConstraint interface {
+	~float64
+}
+
+func inlineBodyHelper() error { return nil }
+func secondBodyHelper() {}
+
+func (g hourGroups) count[Q hourQuery[Q]](q Q, timeColumn Column, add func(*hourGroup)) error {
+	var rows []struct {
+		Hour string
+	}
+	if err := q.Select(timeColumn).Scan(&rows); err != nil {
+		return err
+	}
+	add(&hourGroup{})
+	return inlineBodyHelper()
+}
+
+type chartData struct {
+	Today map[string]float64
+}
+
+func (g hourGroups) chart(value func(hourGroup) float64) chartData {
+	_ = value(hourGroup{})
+	return chartData{}
+}
+
+func (g hourGroups) second[T secondConstraint](x T, cb func(T)) struct{ v T } {
+	cb(x)
+	secondBodyHelper()
+	return struct{ v T }{v: x}
+}
+
+func (g hourGroups) deadSecond[T deadSecondConstraint](x T, cb func(T)) error {
+	cb(x)
+	return nil
+}
+
+type deadAfter struct{}
+
+type dummyQuery struct{}
+
+func (d dummyQuery) Select(cols ...Column) dummyQuery { return d }
+func (d dummyQuery) Scan(out ...any) error            { return nil }
+
+func main() {
+	calls := hourGroups{}
+	var q dummyQuery
+	_ = calls.count(q, Column("t"), func(g *hourGroup) { g.answered++ })
+	_ = calls.chart(func(g hourGroup) float64 { return float64(g.answered) })
+	_ = calls.second(42, func(v int) { _ = v })
+}
+"#,
+    )
+    .unwrap();
+
+    let files = discover_files(root, &GlobSet::empty(), None).unwrap();
+    let g = CodeGraph::build(root, &files, false).unwrap();
+    let res = analyze_dead(
+        &g,
+        &DeadOptions {
+            kinds: DeadKinds::All,
+            scope: DeadScope::Prod,
+            langs: None,
+            allowlist: HashSet::new(),
+            include_clusters: true,
+            path_filter: None,
+            exact_paths: None,
+            min_confidence: Confidence::Heuristic,
+        },
+    );
+    let dead: Vec<(String, usize)> = res
+        .symbols
+        .iter()
+        .map(|s| (s.symbol.clone(), s.span.start_line))
+        .collect();
+    let has = |name: &str| dead.iter().any(|(n, _)| n == name);
+
+    for live in [
+        "hourQuery",
+        "hourGroups.count",
+        "inlineBodyHelper",
+        "chartData",
+        "hourGroups.chart",
+        "secondConstraint",
+        "hourGroups.second",
+        "secondBodyHelper",
+        "dummyQuery",
+    ] {
+        assert!(!has(live), "{live} must remain live: {:?}", dead);
+    }
+
+    assert!(
+        has("hourGroups.deadSecond"),
+        "unused generic method in recovered trailing slice must stay dead: {:?}",
+        dead
+    );
+    assert!(
+        has("deadSecondConstraint"),
+        "constraint only used by unused generic method must stay dead: {:?}",
+        dead
+    );
+    let dead_after = dead
+        .iter()
+        .find(|(n, _)| n == "deadAfter")
+        .expect("deadAfter must be recovered and reported dead");
+    assert_eq!(
+        dead_after.1, 58,
+        "recovered trailing symbol must preserve original 1-based line number: {:?}",
+        dead
+    );
+}
+
+#[test]
+fn test_go_generic_method_recovery_order_sibling_block_and_unicode() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    fs::write(root.join("go.mod"), "module genmethodreview\n\ngo 1.24\n").unwrap();
+    fs::write(
+        root.join("main.go"),
+        r#"package main
+
+type Box struct{}
+
+func (b Box) Ping() {}
+
+type CustomTarget struct{}
+
+func newSideEffectHelper() {}
+
+var _ = new(CustomTarget{})
+
+func earlyCaller() {
+	lateBox.Ping()
+}
+
+type unicodeConstraint interface {
+	~int
+}
+
+func unicodeBodyHelper() {}
+
+func (b Box) café[T unicodeConstraint](x T, cb func(T)) error {
+	cb(x)
+	unicodeBodyHelper()
+	return nil
+}
+
+type ShadowBox struct{}
+
+func (s ShadowBox) Ping() {}
+
+func (b Box) secondGeneric[T unicodeConstraint](x T) {
+	var lateBox = ShadowBox{}
+	_ = lateBox
+	_ = x
+}
+
+func trailingBodyHelper() {}
+
+func trailingAfterError() error {
+	trailingBodyHelper()
+	return nil
+}
+
+var lateBox = Box{}
+
+func new(x CustomTarget) CustomTarget {
+	_ = x
+	newSideEffectHelper()
+	return x
+}
+
+func main() {
+	earlyCaller()
+	_ = lateBox.café(1, func(v int) { _ = v })
+	lateBox.secondGeneric(2)
+	_ = trailingAfterError()
+}
+"#,
+    )
+    .unwrap();
+
+    let dead = run_dead(root, DeadKinds::All, DeadScope::Prod);
+    let has = |name: &str| dead.iter().any(|(_, s, _)| s == name);
+
+    for live in [
+        "Box",
+        "Box.Ping",
+        "lateBox",
+        "CustomTarget",
+        "new",
+        "newSideEffectHelper",
+        "unicodeConstraint",
+        "Box.café",
+        "unicodeBodyHelper",
+        "Box.secondGeneric",
+        "trailingAfterError",
+        "trailingBodyHelper",
+    ] {
+        assert!(!has(live), "{live} must remain live: {:?}", dead);
+    }
+    assert!(
+        has("ShadowBox.Ping"),
+        "local var inside second generic method must not overwrite package var type: {:?}",
         dead
     );
 }
