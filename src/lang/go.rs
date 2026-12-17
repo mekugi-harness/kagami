@@ -62,16 +62,16 @@ pub fn extract_with_control(
 
     struct GoParsedSegment {
         owned_src: Option<String>,
+        orig_end_byte: usize,
         tree: tree_sitter::Tree,
-        end_child_idx: usize,
         is_recovery: bool,
     }
 
     let orig_src = src;
     let mut segments = vec![GoParsedSegment {
         owned_src: None,
+        orig_end_byte: orig_src.len(),
         tree,
-        end_child_idx: usize::MAX,
         is_recovery: false,
     }];
     const MAX_GENERIC_METHOD_RECOVERY_PASSES: usize = 32;
@@ -84,14 +84,14 @@ pub fn extract_with_control(
         {
             let next_recovery: Option<(usize, String)> = {
                 let seg = &segments[seg_idx];
-                let seg_src: &str = seg.owned_src.as_deref().unwrap_or(orig_src);
+                let seg_src: &str = seg
+                    .owned_src
+                    .as_deref()
+                    .unwrap_or(&orig_src[..seg.orig_end_byte]);
                 let seg_root = seg.tree.root_node();
                 let mut c = seg_root.walk();
                 let mut found = None;
-                for (idx, child) in seg_root.children(&mut c).enumerate() {
-                    if idx >= seg.end_child_idx {
-                        break;
-                    }
+                for child in seg_root.children(&mut c) {
                     if matches!(child.kind(), "ERROR" | "expression_statement") && child.has_error()
                     {
                         let child_text = node_text(child, seg_src);
@@ -117,21 +117,37 @@ pub fn extract_with_control(
                             let rest_of_file = &seg_src[method_end_byte..];
                             let next_src =
                                 format!("package _{}{}", "\n".repeat(pad_newlines), rest_of_file);
-                            found = Some((idx + 1, next_src));
+                            found = Some((method_end_byte, next_src));
                             break;
                         }
                     }
                 }
                 found
             };
-            if let Some((stop_idx, next_src)) = next_recovery {
+            if let Some((method_end_byte, next_src)) = next_recovery {
                 recovery_passes += 1;
-                if let Ok(next_tree) = parse_with_control(&mut parser, &next_src, control) {
-                    segments[seg_idx].end_child_idx = stop_idx;
+                let trimmed_tree = {
+                    let seg = &segments[seg_idx];
+                    let prefix: &str = match seg.owned_src.as_deref() {
+                        Some(s) => &s[..method_end_byte],
+                        None => &orig_src[..method_end_byte],
+                    };
+                    parse_with_control(&mut parser, prefix, control)
+                };
+                if let Ok(prefix_tree) = trimmed_tree
+                    && let Ok(next_tree) = parse_with_control(&mut parser, &next_src, control)
+                {
+                    if let Some(owned) = segments[seg_idx].owned_src.as_mut() {
+                        owned.truncate(method_end_byte);
+                        owned.shrink_to_fit();
+                    } else {
+                        segments[seg_idx].orig_end_byte = method_end_byte;
+                    }
+                    segments[seg_idx].tree = prefix_tree;
                     segments.push(GoParsedSegment {
                         owned_src: Some(next_src),
+                        orig_end_byte: 0,
                         tree: next_tree,
-                        end_child_idx: usize::MAX,
                         is_recovery: true,
                     });
                 }
@@ -143,11 +159,13 @@ pub fn extract_with_control(
     let mut pkg_var_types: HashMap<String, Vec<ReceiverStep>> = HashMap::new();
     let mut has_local_new = false;
     for seg in &segments {
-        let seg_src: &str = seg.owned_src.as_deref().unwrap_or(orig_src);
+        let seg_src: &str = seg
+            .owned_src
+            .as_deref()
+            .unwrap_or(&orig_src[..seg.orig_end_byte]);
         prepass_go_pkg_vars(
             seg.tree.root_node(),
             seg_src,
-            seg.end_child_idx,
             &pkg_aliases,
             &mut pkg_var_types,
             &mut has_local_new,
@@ -155,14 +173,14 @@ pub fn extract_with_control(
     }
 
     for seg in &segments {
-        let src: &str = seg.owned_src.as_deref().unwrap_or(orig_src);
+        let src: &str = seg
+            .owned_src
+            .as_deref()
+            .unwrap_or(&orig_src[..seg.orig_end_byte]);
         let is_recovery = seg.is_recovery;
         let active_root = seg.tree.root_node();
         let mut cursor = active_root.walk();
-        let mut top_children: Vec<Node<'_>> = active_root.children(&mut cursor).collect();
-        if seg.end_child_idx < top_children.len() {
-            top_children.truncate(seg.end_child_idx);
-        }
+        let top_children: Vec<Node<'_>> = active_root.children(&mut cursor).collect();
         let mut top_idx = 0usize;
         while top_idx < top_children.len() {
             let child = top_children[top_idx];
@@ -1175,7 +1193,6 @@ fn try_split_generic_method_header(text: &str) -> Option<(&str, &str)> {
 fn prepass_go_pkg_vars(
     root: Node<'_>,
     src: &str,
-    end_child_idx: usize,
     pkg_aliases: &HashSet<String>,
     pkg_var_types: &mut HashMap<String, Vec<ReceiverStep>>,
     has_local_new: &mut bool,
@@ -1183,7 +1200,30 @@ fn prepass_go_pkg_vars(
     let empty_vars = HashMap::new();
     let empty_env = GoLocalEnv::new(pkg_aliases, &empty_vars);
     let mut pre_cursor = root.walk();
-    for child in root.children(&mut pre_cursor).take(end_child_idx) {
+    let children: Vec<Node<'_>> = root.children(&mut pre_cursor).collect();
+    let mut idx = 0usize;
+    while idx < children.len() {
+        let child = children[idx];
+        idx += 1;
+        if child.kind() == "ERROR" || child.has_error() {
+            // A header-only generic method ERROR followed by a sibling block keeps
+            // its body-local vars inside that block, so top-level decls after it are safe.
+            if matches!(child.kind(), "ERROR" | "expression_statement")
+                && try_split_generic_method_header(node_text(child, src)).is_some()
+            {
+                let mut look = idx;
+                while look < children.len() && children[look].kind() == "comment" {
+                    look += 1;
+                }
+                if look < children.len() && children[look].kind() == "block" {
+                    idx = look + 1;
+                    continue;
+                }
+            }
+            // Otherwise, do not trust root var/const/func nodes emitted after a parse
+            // error in this segment; they may be body-local declarations leaked by recovery.
+            break;
+        }
         if child.kind() == "var_declaration" {
             for spec in collect_var_const_specs(child) {
                 if collect_spec_names(spec, src).iter().any(|n| n == "new") {

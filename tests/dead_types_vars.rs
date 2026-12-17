@@ -1448,6 +1448,16 @@ func (b Box) café[T unicodeConstraint](x T, cb func(T)) error {
 	return nil
 }
 
+type ShadowBox struct{}
+
+func (s ShadowBox) Ping() {}
+
+func (b Box) secondGeneric[T unicodeConstraint](x T) {
+	var lateBox = ShadowBox{}
+	_ = lateBox
+	_ = x
+}
+
 func trailingBodyHelper() {}
 
 func trailingAfterError() error {
@@ -1466,6 +1476,7 @@ func new(x CustomTarget) CustomTarget {
 func main() {
 	earlyCaller()
 	_ = lateBox.café(1, func(v int) { _ = v })
+	lateBox.secondGeneric(2)
 	_ = trailingAfterError()
 }
 "#,
@@ -1485,9 +1496,15 @@ func main() {
         "unicodeConstraint",
         "Box.café",
         "unicodeBodyHelper",
+        "Box.secondGeneric",
         "trailingAfterError",
         "trailingBodyHelper",
     ] {
         assert!(!has(live), "{live} must remain live: {:?}", dead);
     }
+    assert!(
+        has("ShadowBox.Ping"),
+        "local var inside second generic method must not overwrite package var type: {:?}",
+        dead
+    );
 }
