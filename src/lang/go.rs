@@ -90,35 +90,60 @@ pub fn extract_with_control(
                     .unwrap_or(&orig_src[..seg.orig_end_byte]);
                 let seg_root = seg.tree.root_node();
                 let mut c = seg_root.walk();
+                let children: Vec<Node<'_>> = seg_root.children(&mut c).collect();
                 let mut found = None;
-                for child in seg_root.children(&mut c) {
-                    if matches!(child.kind(), "ERROR" | "expression_statement") && child.has_error()
+                for (child_idx, &child) in children.iter().enumerate() {
+                    if child.has_error()
+                        && !matches!(
+                            child.kind(),
+                            "comment"
+                                | "package_clause"
+                                | "import_declaration"
+                                | "function_declaration"
+                                | "method_declaration"
+                                | "type_declaration"
+                                | "const_declaration"
+                                | "var_declaration"
+                        )
                     {
                         let child_text = node_text(child, seg_src);
-                        if let Some((_, after_recv)) = try_split_generic_method_header(child_text)
-                            && let Some((method_text, trailing_text)) =
-                                split_generic_method_body(after_recv)
-                            && !trailing_text.trim().is_empty()
+                        if let Some((_, after_recv_in_child)) =
+                            try_split_generic_method_header(child_text)
                         {
-                            let base_line = child.start_position().row + 1;
-                            let after_recv_offset =
-                                after_recv.as_ptr() as usize - child_text.as_ptr() as usize;
-                            let after_recv_line = base_line
-                                + child_text[..after_recv_offset]
-                                    .bytes()
-                                    .filter(|&b| b == b'\n')
-                                    .count();
-                            let method_newlines =
-                                method_text.bytes().filter(|&b| b == b'\n').count();
-                            let trailing_start_line = after_recv_line + method_newlines;
-                            let pad_newlines = trailing_start_line.saturating_sub(1).max(1);
-                            let method_end_byte =
-                                child.start_byte() + after_recv_offset + method_text.len();
-                            let rest_of_file = &seg_src[method_end_byte..];
-                            let next_src =
-                                format!("package _{}{}", "\n".repeat(pad_newlines), rest_of_file);
-                            found = Some((method_end_byte, next_src));
-                            break;
+                            let after_recv_offset = after_recv_in_child.as_ptr() as usize
+                                - child_text.as_ptr() as usize;
+                            let after_recv_to_eof =
+                                &seg_src[child.start_byte() + after_recv_offset..];
+                            if let Some((method_text, trailing_text)) =
+                                split_generic_method_body(after_recv_to_eof)
+                                && !trailing_text.trim().is_empty()
+                            {
+                                let method_end_byte =
+                                    child.start_byte() + after_recv_offset + method_text.len();
+                                if is_clean_generic_method_sibling_block(
+                                    &children[child_idx + 1..],
+                                    method_end_byte,
+                                ) {
+                                    continue;
+                                }
+                                let base_line = child.start_position().row + 1;
+                                let after_recv_line = base_line
+                                    + child_text[..after_recv_offset]
+                                        .bytes()
+                                        .filter(|&b| b == b'\n')
+                                        .count();
+                                let method_newlines =
+                                    method_text.bytes().filter(|&b| b == b'\n').count();
+                                let trailing_start_line = after_recv_line + method_newlines;
+                                let pad_newlines = trailing_start_line.saturating_sub(1).max(1);
+                                let next_src = format!(
+                                    "package _{}{}",
+                                    "\n".repeat(pad_newlines),
+                                    trailing_text
+                                );
+                                found = Some((method_end_byte, next_src));
+                                break;
+                            }
                         }
                     }
                 }
@@ -574,7 +599,7 @@ pub fn extract_with_control(
                         }
                     }
                 }
-                "ERROR" | "expression_statement" if child.has_error() => {
+                _ if child.has_error() => {
                     // tree-sitter-go does not allow type parameters on method_declaration
                     // (e.g. `func (g hourGroups) count[Q hourQuery[Q]](q Q) error { ... }`),
                     // emitting either a header-only ERROR / expression_statement followed by
@@ -582,14 +607,14 @@ pub fn extract_with_control(
                     // own body (and sometimes subsequent top-level declarations, e.g. when a
                     // parameter has a `func(...)` type).
                     let child_text = node_text(child, src);
-                    if let Some((recv_text, after_recv)) =
+                    if let Some((recv_text, after_recv_in_child)) =
                         try_split_generic_method_header(child_text)
                     {
                         let base_line = child.start_position().row + 1;
                         let recv_offset =
                             recv_text.as_ptr() as usize - child_text.as_ptr() as usize;
                         let after_recv_offset =
-                            after_recv.as_ptr() as usize - child_text.as_ptr() as usize;
+                            after_recv_in_child.as_ptr() as usize - child_text.as_ptr() as usize;
                         let recv_line = base_line
                             + child_text[..recv_offset]
                                 .bytes()
@@ -601,12 +626,22 @@ pub fn extract_with_control(
                                 .filter(|&b| b == b'\n')
                                 .count();
 
-                        let (method_text, body_is_inline) =
-                            if let Some((m, _)) = split_generic_method_body(after_recv) {
-                                (m, true)
+                        let after_recv_to_eof = &src[child.start_byte() + after_recv_offset..];
+                        let (method_text, body_is_inline, inline_end_byte) = if let Some((m, _)) =
+                            split_generic_method_body(after_recv_to_eof)
+                        {
+                            let method_end_byte = child.start_byte() + after_recv_offset + m.len();
+                            if is_clean_generic_method_sibling_block(
+                                &top_children[top_idx..],
+                                method_end_byte,
+                            ) {
+                                (after_recv_in_child, false, 0)
                             } else {
-                                (after_recv, false)
-                            };
+                                (m, true, method_end_byte)
+                            }
+                        } else {
+                            (after_recv_in_child, false, 0)
+                        };
 
                         let mut body_node: Option<Node<'_>> = None;
                         if !body_is_inline {
@@ -649,6 +684,13 @@ pub fn extract_with_control(
                                 find_child_by_kind(sig_tree.root_node(), "function_declaration")
                             && let Some(name_node) = sig_fn.child_by_field_name("name")
                         {
+                            if body_is_inline && inline_end_byte > child.end_byte() {
+                                while top_idx < top_children.len()
+                                    && top_children[top_idx].end_byte() <= inline_end_byte
+                                {
+                                    top_idx += 1;
+                                }
+                            }
                             let name = node_text(name_node, &sig_src).to_string();
                             let recv = extract_receiver_type(recv_method, &recv_src);
                             let qname = if recv.is_empty() {
@@ -1208,14 +1250,15 @@ fn prepass_go_pkg_vars(
         if child.kind() == "ERROR" || child.has_error() {
             // A header-only generic method ERROR followed by a sibling block keeps
             // its body-local vars inside that block, so top-level decls after it are safe.
-            if matches!(child.kind(), "ERROR" | "expression_statement")
-                && try_split_generic_method_header(node_text(child, src)).is_some()
-            {
+            if try_split_generic_method_header(node_text(child, src)).is_some() {
                 let mut look = idx;
                 while look < children.len() && children[look].kind() == "comment" {
                     look += 1;
                 }
-                if look < children.len() && children[look].kind() == "block" {
+                if look < children.len()
+                    && children[look].kind() == "block"
+                    && !children[look].has_error()
+                {
                     idx = look + 1;
                     continue;
                 }
@@ -1245,6 +1288,15 @@ fn prepass_go_pkg_vars(
             *has_local_new = true;
         }
     }
+}
+
+fn is_clean_generic_method_sibling_block(siblings: &[Node<'_>], method_end_byte: usize) -> bool {
+    siblings
+        .iter()
+        .find(|sib| sib.kind() != "comment")
+        .is_some_and(|sib| {
+            sib.kind() == "block" && !sib.has_error() && sib.end_byte() == method_end_byte
+        })
 }
 
 /// Advance past a Go comment, string, raw string, or rune literal starting at i.

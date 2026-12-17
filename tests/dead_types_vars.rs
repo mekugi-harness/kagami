@@ -1508,3 +1508,181 @@ func main() {
         dead
     );
 }
+
+#[test]
+fn go_generic_method_split_across_sibling_nodes_keeps_constraint_and_trailing_decls_live() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("go.mod"), "module example.com/test\n\ngo 1.22\n").unwrap();
+    std::fs::write(
+        root.join("charts.go"),
+        r#"package main
+
+type Column string
+
+type hourGroup struct {
+	count int
+}
+
+type hourGroups []hourGroup
+
+type hourQuery[Q any] interface {
+	Select(cols ...string) Q
+	Scan(dest any) error
+}
+
+type queryImpl struct{}
+
+func (q queryImpl) Select(cols ...string) queryImpl {
+	_ = cols
+	return q
+}
+
+func (q queryImpl) Scan(dest any) error {
+	_ = dest
+	return nil
+}
+
+func bodyHelper() {}
+
+func (g hourGroups) count[Q hourQuery[Q]](q Q, timeColumn Column, add func(*hourGroup)) error {
+	var rows []struct {
+		Hour  int
+		Count int
+	}
+	if err := q.Select(string(timeColumn)).Scan(&rows); err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if row.Hour >= 0 && row.Hour < len(g) {
+			add(&g[row.Hour])
+		}
+	}
+	bodyHelper()
+	return nil
+}
+
+func trailingHelper() {}
+
+var trailingVar = 1
+
+func main() {
+	var g hourGroups
+	_ = g.count(queryImpl{}, Column("ts"), func(h *hourGroup) {
+		h.count += trailingVar
+	})
+	trailingHelper()
+}
+"#,
+    )
+    .unwrap();
+
+    let dead = run_dead(root, DeadKinds::All, DeadScope::Prod);
+    let has = |name: &str| dead.iter().any(|(_, s, _)| s == name);
+
+    for live in [
+        "Column",
+        "hourGroup",
+        "hourGroups",
+        "hourQuery",
+        "queryImpl",
+        "queryImpl.Select",
+        "queryImpl.Scan",
+        "hourGroups.count",
+        "bodyHelper",
+        "trailingHelper",
+        "trailingVar",
+    ] {
+        assert!(!has(live), "{live} must remain live: {:?}", dead);
+    }
+
+    // Also cover the exact multi-sibling split shape (expression_statement + ';' +
+    // sibling block/for/return + ERROR '}') where no trailing '=' turns the node
+    // into an assignment_statement.
+    let dir2 = TempDir::new().unwrap();
+    let root2 = dir2.path();
+    std::fs::write(
+        root2.join("go.mod"),
+        "module example.com/test2\n\ngo 1.22\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root2.join("charts_split.go"),
+        r#"package main
+
+type Col string
+
+type bucket struct {
+	n int
+}
+
+type buckets []bucket
+
+type bucketQuery[Q any] interface {
+	Select(cols ...string) Q
+	Scan(dest any) error
+}
+
+type qImpl struct{}
+
+func (q qImpl) Select(cols ...string) qImpl {
+	_ = cols
+	return q
+}
+
+func (q qImpl) Scan(dest any) error {
+	_ = dest
+	return nil
+}
+
+func splitBodyHelper() {}
+
+func (b buckets) count[Q bucketQuery[Q]](q Q, col Col, add func(*bucket)) error {
+	var rows []struct {
+		Hour  int
+		Count int
+	}
+	if err := q.Select(string(col)).Scan(&rows); err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if row.Hour >= 0 && row.Hour < len(b) {
+			add(&b[row.Hour])
+		}
+	}
+	splitBodyHelper()
+	return nil
+}
+
+func afterSplitFunc() {}
+
+func main() {
+	var b buckets
+	_ = b.count(qImpl{}, Col("ts"), func(x *bucket) { x.n++ })
+	afterSplitFunc()
+}
+"#,
+    )
+    .unwrap();
+
+    let dead2 = run_dead(root2, DeadKinds::All, DeadScope::Prod);
+    let has2 = |name: &str| dead2.iter().any(|(_, s, _)| s == name);
+    for live in [
+        "Col",
+        "bucket",
+        "buckets",
+        "bucketQuery",
+        "qImpl",
+        "qImpl.Select",
+        "qImpl.Scan",
+        "buckets.count",
+        "splitBodyHelper",
+        "afterSplitFunc",
+    ] {
+        assert!(
+            !has2(live),
+            "{live} must remain live in split case: {:?}",
+            dead2
+        );
+    }
+}
