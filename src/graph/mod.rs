@@ -177,6 +177,12 @@ struct FieldGroups {
     reads: Vec<(usize, usize)>,
 }
 
+enum GraphBuild {
+    WithExtracts,
+    WholeRepo,
+    Scoped,
+}
+
 pub struct CodeGraph {
     pub extracts: Vec<FileExtract>,
     pub symbols: HashMap<String, Symbol>,
@@ -204,7 +210,7 @@ impl CodeGraph {
     }
 
     pub fn build(root: &Path, files: &[DiscoveredFile], use_cache: bool) -> Result<Self> {
-        Self::build_internal(root, files, use_cache, false, &MarkdownConfig::default())
+        Self::build_with_config(root, files, use_cache, &MarkdownConfig::default())
     }
 
     pub fn build_with_config(
@@ -213,14 +219,14 @@ impl CodeGraph {
         use_cache: bool,
         md_cfg: &MarkdownConfig,
     ) -> Result<Self> {
-        Self::build_internal(root, files, use_cache, false, md_cfg)
+        Self::build_internal(root, files, use_cache, GraphBuild::WithExtracts, md_cfg)
     }
 
     /// Build the graph for commands that only need symbols/edges/interface_impls (e.g. `dead`,
-    /// `blast-radius`), allowing a fast warm load directly from `.kagami/graph.bin` without
+    /// `blast-radius`), allowing a fast warm load directly from `graph.bin` without
     /// deserializing raw per-file extracts or IR.
     pub fn build_for_graph(root: &Path, files: &[DiscoveredFile], use_cache: bool) -> Result<Self> {
-        Self::build_internal(root, files, use_cache, true, &MarkdownConfig::default())
+        Self::build_for_graph_with_config(root, files, use_cache, &MarkdownConfig::default())
     }
 
     pub fn build_for_graph_with_config(
@@ -229,17 +235,17 @@ impl CodeGraph {
         use_cache: bool,
         md_cfg: &MarkdownConfig,
     ) -> Result<Self> {
-        Self::build_internal(root, files, use_cache, true, md_cfg)
+        Self::build_internal(root, files, use_cache, GraphBuild::WholeRepo, md_cfg)
     }
 
-    /// Build the graph for a path-scoped query without reading or overwriting the whole-repo
-    /// graph snapshot cache (while still reusing and preserving per-file extracts in `cache.bin`).
+    /// Build a path-scoped graph without using the whole-repo snapshot.
+    /// Git checkouts use shared per-file extracts directly, bypassing `cache.bin`.
     pub fn build_for_scoped_graph(
         root: &Path,
         files: &[DiscoveredFile],
         use_cache: bool,
     ) -> Result<Self> {
-        Self::build_internal(root, files, use_cache, false, &MarkdownConfig::default())
+        Self::build_for_scoped_graph_with_config(root, files, use_cache, &MarkdownConfig::default())
     }
 
     pub fn build_for_scoped_graph_with_config(
@@ -248,7 +254,7 @@ impl CodeGraph {
         use_cache: bool,
         md_cfg: &MarkdownConfig,
     ) -> Result<Self> {
-        Self::build_internal(root, files, use_cache, false, md_cfg)
+        Self::build_internal(root, files, use_cache, GraphBuild::Scoped, md_cfg)
     }
 
     /// Attempt to load the compact cached `GraphSnapshot` directly without hydrating a full
@@ -491,10 +497,10 @@ impl CodeGraph {
         root: &Path,
         files: &[DiscoveredFile],
         use_cache: bool,
-        allow_graph_cache: bool,
+        build: GraphBuild,
         md_cfg: &MarkdownConfig,
     ) -> Result<Self> {
-        match Self::build_query(root, files, use_cache, allow_graph_cache, false, md_cfg)? {
+        match Self::build_query(root, files, use_cache, build, false, md_cfg)? {
             QueryGraph::Full(graph) => Ok(graph),
             QueryGraph::Snapshot(snap) => hydrate_graph(snap.expand())
                 .ok_or_else(|| anyhow::anyhow!("invalid graph snapshot")),
@@ -510,14 +516,19 @@ impl CodeGraph {
         scoped: bool,
         md_cfg: &MarkdownConfig,
     ) -> Result<QueryGraph> {
-        Self::build_query(root, files, use_cache, !scoped, true, md_cfg)
+        let build = if scoped {
+            GraphBuild::Scoped
+        } else {
+            GraphBuild::WholeRepo
+        };
+        Self::build_query(root, files, use_cache, build, true, md_cfg)
     }
 
     fn build_query(
         root: &Path,
         files: &[DiscoveredFile],
         use_cache: bool,
-        allow_graph_cache: bool,
+        build: GraphBuild,
         compact: bool,
         md_cfg: &MarkdownConfig,
     ) -> Result<QueryGraph> {
@@ -526,25 +537,21 @@ impl CodeGraph {
         let store = CacheStore::new(root);
         let md_fp = md_cfg.fingerprint_bytes();
 
-        let cargo_paths = collect_repo_manifest_paths(root, files);
+        let use_snapshot = use_cache && matches!(build, GraphBuild::WholeRepo);
+        let cargo_paths = use_snapshot.then(|| collect_repo_manifest_paths(root, files));
 
-        if use_cache
-            && allow_graph_cache
+        if let Some(cargo_paths) = &cargo_paths
             && let Some(snapshot) =
-                try_load_validated_snapshot(&store, root, files, &cargo_paths, &md_fp, prof, t0)
+                try_load_validated_snapshot(&store, root, files, cargo_paths, &md_fp, prof, t0)
         {
             return Ok(QueryGraph::Snapshot(snapshot));
         }
 
-        let mut prev_cache = if use_cache {
-            store.load()
-        } else {
-            CacheData {
-                version: PARSER_VERSION,
-                md_fp: [0u8; 32],
-                files: HashMap::new(),
-            }
-        };
+        // Loading cache.bin decodes every file's IR, even for a single-file scope.
+        // Outside Git there is no shared blob pool, so keep the checkout cache.
+        let use_checkout_cache = use_cache
+            && (!matches!(build, GraphBuild::Scoped) || store.shared_blobs_dir().is_none());
+        let prev_cache = use_checkout_cache.then(|| store.load());
         let t_load = t0.elapsed();
 
         enum CacheProbe {
@@ -561,15 +568,22 @@ impl CodeGraph {
         }
 
         let md_fp_hash = *blake3::hash(&md_fp).as_bytes();
-        let md_fp_matches = prev_cache.md_fp == md_fp_hash;
+        let md_fp_matches = prev_cache
+            .as_ref()
+            .is_some_and(|cache| cache.md_fp == md_fp_hash);
         let probes: Vec<CacheProbe> = files
             .par_iter()
             .enumerate()
             .filter_map(|(idx, df)| {
-                let stat = FileStat::from_path(&df.abs_path).unwrap_or_default();
-                if use_cache
+                let (cached, stat) = match &prev_cache {
+                    Some(cache) => (
+                        cache.files.get(&df.rel_path),
+                        FileStat::from_path(&df.abs_path).unwrap_or_default(),
+                    ),
+                    None => (None, FileStat::default()),
+                };
+                if let Some(cached) = cached
                     && (df.lang != Language::Markdown || md_fp_matches)
-                    && let Some(cached) = prev_cache.files.get(&df.rel_path)
                     && cached.stat == stat
                     && cached.extract.lang == df.lang
                 {
@@ -584,8 +598,7 @@ impl CodeGraph {
                 } else {
                     blake3::hash(&bytes).to_hex().to_string()
                 };
-                if use_cache
-                    && let Some(cached) = prev_cache.files.get(&df.rel_path)
+                if let Some(cached) = cached
                     && cached.extract.blake3 == hash
                     && cached.extract.lang == df.lang
                 {
@@ -611,15 +624,15 @@ impl CodeGraph {
             .collect();
         let t_parse = t0.elapsed();
 
-        let mut active_indices: Vec<usize> = Vec::with_capacity(probes.len());
         let mut extracts: Vec<FileExtract> = Vec::with_capacity(probes.len());
-        let mut manifest_entries: Vec<ManifestEntry> = if use_cache && allow_graph_cache {
+        let mut manifest_entries: Vec<ManifestEntry> = if use_snapshot {
             Vec::with_capacity(probes.len())
         } else {
             Vec::new()
         };
 
-        if use_cache {
+        if let Some(mut prev_cache) = prev_cache {
+            let mut active_indices = Vec::with_capacity(probes.len());
             let version_changed = prev_cache.version != PARSER_VERSION;
             let md_fp_changed = prev_cache.md_fp != md_fp_hash;
             prev_cache.version = PARSER_VERSION;
@@ -659,7 +672,7 @@ impl CodeGraph {
                     entry.extract.lang != Language::Markdown || active_md.contains(rel.as_str())
                 });
             }
-            if allow_graph_cache {
+            if use_snapshot {
                 let current_paths: FxHashSet<&str> = active_indices
                     .iter()
                     .map(|&idx| files[idx].rel_path.as_str())
@@ -679,7 +692,7 @@ impl CodeGraph {
             // Move FileExtracts out of prev_cache without cloning a single unchanged extract.
             for idx in active_indices {
                 if let Some(cached) = prev_cache.files.remove(&files[idx].rel_path) {
-                    if allow_graph_cache {
+                    if use_snapshot {
                         manifest_entries.push(ManifestEntry {
                             rel_path: cached.extract.file.clone(),
                             lang: cached.extract.lang,
@@ -713,19 +726,17 @@ impl CodeGraph {
         )?;
         let t_graph = t0.elapsed();
 
-        let manifest = if use_cache && allow_graph_cache {
+        let manifest = cargo_paths.map(|cargo_paths| {
             let cargo_entries = build_cargo_manifest_entries(root, &cargo_paths);
             let fingerprint = compute_repo_fingerprint(&manifest_entries, &cargo_entries, &md_fp);
-            Some(GraphManifest {
+            GraphManifest {
                 version: PARSER_VERSION,
                 fingerprint,
                 files: manifest_entries,
                 cargo_manifests: cargo_entries,
                 watched_paths: g.watched_paths.clone(),
-            })
-        } else {
-            None
-        };
+            }
+        });
         let grouped = !groups.reads.is_empty();
         let result = if (manifest.is_some() || grouped)
             && let Some(snap) = g.snapshot(manifest.as_ref().map_or([0; 32], |m| m.fingerprint))

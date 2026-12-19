@@ -24,6 +24,13 @@ Returns the resolved symbol (or Markdown document/section), its direct reference
 - `--format <md|json>`: Output format (default: `md`).
 - **Exit codes**: `0` on success, `2` if file or symbol not found (includes up to 10 candidate symbols defined in the file when the file is indexed).
 
+When `--path` filters files and the effective analysis root is a Git
+checkout root, `blast-radius` uses shared per-file extracts. It leaves
+the checkout's `cache.bin` and graph snapshot untouched, even with `--scip`.
+If the analysis root is a subdirectory without its own `.git` or is
+outside Git, scoped queries reuse extracts in `cache.bin`. Selecting an
+entire nested checkout still allows snapshot reuse.
+
 ### 2. `kagami dead`
 Returns symbols with no reachable call site (and, for Markdown docs, orphaned documents, broken links/anchors, and stale code references).
 

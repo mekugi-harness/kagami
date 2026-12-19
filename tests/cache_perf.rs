@@ -3,7 +3,7 @@ use kagami::config::KagamiConfig;
 use kagami::graph::CodeGraph;
 use kagami::graph::blast::{BlastOptions, Direction, analyze_blast_radius, analyze_blast_snapshot};
 use kagami::graph::dead::{DeadKinds, DeadOptions, DeadScope, analyze_dead, analyze_dead_snapshot};
-use kagami::model::Confidence;
+use kagami::model::{Confidence, Language};
 use kagami::walker::discover_files;
 use std::collections::HashSet;
 use std::fs;
@@ -327,8 +327,8 @@ fn scoped_build_preserves_whole_repo_cache() {
 
     // Populate whole-repo cache
     let _ = CodeGraph::build_for_graph(root, &all_files, true).unwrap();
-    let orig_count = store.load().files.len();
-    assert!(orig_count >= 3);
+    let original = store.load();
+    assert!(original.files.len() >= 3);
 
     // Edit pkg/app.go so the scoped build actually rewrites cache.bin
     thread::sleep(Duration::from_millis(25));
@@ -347,7 +347,11 @@ fn scoped_build_preserves_whole_repo_cache() {
 
     // Extract cache rewrite must retain out-of-scope Rust extracts
     let reloaded = store.load();
-    assert_eq!(reloaded.files.len(), orig_count);
+    assert_eq!(reloaded.files.len(), original.files.len());
+    assert_ne!(
+        reloaded.files["pkg/app.go"].extract.blake3,
+        original.files["pkg/app.go"].extract.blake3
+    );
     assert!(reloaded.files.contains_key("src/lib.rs"));
     assert!(reloaded.files.contains_key("src/main.rs"));
 }
@@ -436,6 +440,123 @@ fn externalized_cache_override_and_zstd_compression() {
     assert_eq!(&raw_graph[12..16], &[0x28, 0xB5, 0x2F, 0xFD]);
 }
 
+fn run_git(cwd: &Path, args: &[&str]) {
+    let st = std::process::Command::new("git")
+        .current_dir(cwd)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        st.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&st.stderr)
+    );
+}
+
+#[test]
+fn scoped_git_blast_uses_shared_blobs_and_leaves_checkout_cache_untouched() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    run_git(root, &["init", "-b", "main"]);
+    let source = "fn main() { active(); }\nfn active() {}\nfn unused() {}\n";
+    fs::write(root.join("main.rs"), source).unwrap();
+    fs::write(root.join("outside.rs"), "fn outside() { active(); }\n").unwrap();
+    fs::write(
+        root.join("index.scip.json"),
+        r#"{"documents":[{"relative_path":"main.rs","occurrences":[
+            {"range":[0,3,7],"symbol":"scip rust main()","symbol_roles":1},
+            {"range":[0,12,18],"symbol":"scip rust active()","symbol_roles":0},
+            {"range":[1,3,9],"symbol":"scip rust active()","symbol_roles":1}
+        ]}]}"#,
+    )
+    .unwrap();
+
+    let cache = TempDir::new().unwrap();
+    let store = CacheStore::with_base_dir(root, Some(cache.path()));
+    let run = |args: &[&str], options: &[&str]| -> serde_json::Value {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_kagami"))
+            .current_dir(root)
+            .arg("--cache-dir")
+            .arg(cache.path())
+            .args(["--format", "json"])
+            .args(options)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let scoped = &["blast-radius", "main.rs", "active", "--path", "main.rs"];
+    let scip = &["--scip", "index.scip.json"];
+    let uncached = run(scoped, &["--no-cache"]);
+    assert_eq!(uncached["total_impacted"], 1);
+    assert_eq!(uncached["impacts"][0]["symbol"], "main");
+    assert!(!store.shared_blobs_dir().unwrap().exists());
+    assert_eq!(run(scoped, &[]), uncached);
+    assert_eq!(run(scoped, &[]), uncached);
+    let has_blob = |src: &str| {
+        let hash = blake3::hash(src.as_bytes()).to_hex();
+        store
+            .load_shared_blob("main.rs", Language::Rust, &hash)
+            .is_some()
+    };
+    assert!(has_blob(source));
+    assert!(!store.dir().exists());
+
+    let before = run(&["dead"], &[]);
+    let checkout = || {
+        [
+            store.cache_path(),
+            store.manifest_path(),
+            store.graph_path(),
+        ]
+        .map(|p| fs::read(p).unwrap())
+    };
+    let warm = checkout();
+
+    // An aggregate hit would hide a missing blob, leaving it unpopulated.
+    for (options, confidence) in [(&[][..], "resolved"), (&scip[..], "exact")] {
+        fs::rename(
+            store.shared_blobs_dir().unwrap(),
+            cache.path().join(confidence),
+        )
+        .unwrap();
+        let report = run(scoped, options);
+        assert_eq!(report["total_impacted"], 1);
+        assert_eq!(report["impacts"][0]["confidence"], confidence);
+        assert!(has_blob(source));
+    }
+
+    let edited = source.replace("active() {}", "active() { unused(); }");
+    fs::write(root.join("main.rs"), &edited).unwrap();
+    let changed = run(scoped, &["--no-cache"]);
+    assert_ne!(changed, uncached);
+    assert_eq!(run(scoped, &[]), changed);
+    assert!(has_blob(&edited));
+    assert_eq!(
+        run(scoped, scip),
+        run(scoped, &["--no-cache", "--scip", "index.scip.json"])
+    );
+    assert_eq!(checkout(), warm);
+
+    let after = run(&["dead"], &[]);
+    assert_ne!(after, before);
+    assert_eq!(after, run(&["dead"], &["--no-cache"]));
+}
+
 #[test]
 fn cross_worktree_shared_blob_cache() {
     let dir = setup_polyglot_repo();
@@ -458,28 +579,6 @@ fn cross_worktree_shared_blob_cache() {
         "use wt_demo::shared_live;\nfn main() { let _ = shared_live(); }\n",
     )
     .unwrap();
-
-    let run_git = |cwd: &Path, args: &[&str]| {
-        let st = std::process::Command::new("git")
-            .current_dir(cwd)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .args(["-c", "commit.gpgsign=false"])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            st.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&st.stderr)
-        );
-    };
 
     run_git(&main_repo, &["init", "-b", "main"]);
     run_git(&main_repo, &["add", "."]);
