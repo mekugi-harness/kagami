@@ -1,3 +1,4 @@
+use super::join_rel_path;
 use crate::graph::markdown::PathExistence;
 use crate::model::{FileExtract, Language};
 use serde::de::{self, Deserializer, MapAccess, Visitor};
@@ -450,23 +451,4 @@ fn join_dir_file(dir: &str, file: &str) -> String {
     } else {
         format!("{}/{}", dir, file)
     }
-}
-
-fn join_rel_path(base_dir: &str, rel: &str) -> Option<String> {
-    let normalized = rel.replace('\\', "/");
-    let mut parts: Vec<&str> = if base_dir.is_empty() {
-        Vec::new()
-    } else {
-        base_dir.split('/').filter(|s| !s.is_empty()).collect()
-    };
-    for seg in normalized.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            other => parts.push(other),
-        }
-    }
-    Some(parts.join("/"))
 }

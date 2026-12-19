@@ -31,6 +31,27 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
+/// Join a repository-relative directory and a relative path. A parent
+/// component above the repository root invalidates the whole path.
+fn join_rel_path(base_dir: &str, rel: &str) -> Option<String> {
+    let normalized = rel.replace('\\', "/");
+    let mut parts: Vec<&str> = if base_dir.is_empty() {
+        Vec::new()
+    } else {
+        base_dir.split('/').filter(|s| !s.is_empty()).collect()
+    };
+    for seg in normalized.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    Some(parts.join("/"))
+}
+
 /// Options for building a `CodeGraph` entirely in memory via `CodeGraph::build_from_sources`
 /// without reading or writing the local filesystem.
 #[derive(Clone, Default)]
