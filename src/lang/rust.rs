@@ -5,8 +5,9 @@ use crate::lang::{
     parse_with_control, strip_quotes,
 };
 use crate::model::{
-    BridgeHint, BridgeKind, BridgeRole, Confidence, EdgeKind, FileExtract, Language, RawRef,
-    ReceiverStep, RustModPath, RustUseItem, Symbol, SymbolKind, TraitImplInfo, Visibility,
+    BridgeHint, BridgeKind, BridgeRole, Confidence, EdgeKind, FileExtract, Language,
+    MarkdownImportRef, RawRef, ReceiverStep, RustModPath, RustUseItem, Symbol, SymbolKind,
+    TraitImplInfo, Visibility,
 };
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
@@ -201,7 +202,7 @@ pub fn extract_with_control(
         return Err(CancelledError.into());
     }
 
-    let md_imports = crate::lang::extract_rust_md_imports(src, &ctx.symbols);
+    let md_imports = extract_rust_md_imports(tree.root_node(), src, &ctx.symbols);
     Ok(FileExtract {
         file: rel_path.to_string(),
         lang: Language::Rust,
@@ -237,6 +238,62 @@ pub fn extract_with_control(
         doc_units: Vec::new(),
         md_imports,
     })
+}
+
+fn extract_rust_md_imports(
+    root: Node<'_>,
+    src: &str,
+    symbols: &[Symbol],
+) -> Vec<MarkdownImportRef> {
+    let mut out = Vec::new();
+    // Locate candidates cheaply, then check the parsed tokens. Nested macro
+    // calls inside another macro's token tree have no macro_invocation node.
+    for (start, prefix) in src.match_indices("include_") {
+        let Some(name) = root.descendant_for_byte_range(start, start + prefix.len()) else {
+            continue;
+        };
+        if name.kind() != "identifier"
+            || !matches!(
+                node_text(name, src).trim_start_matches("r#"),
+                "include_str" | "include_bytes"
+            )
+        {
+            continue;
+        }
+        let path = name
+            .parent()
+            .filter(|p| {
+                p.kind() == "scoped_identifier" && p.child_by_field_name("name") == Some(name)
+            })
+            .unwrap_or(name);
+        let mut tokens = std::iter::successors(path.next_sibling(), |n| n.next_sibling())
+            .filter(|n| !n.is_extra());
+        let (Some(bang), Some(args)) = (tokens.next(), tokens.next()) else {
+            continue;
+        };
+        if bang.kind() != "!" || args.kind() != "token_tree" {
+            continue;
+        }
+        let mut cursor = args.walk();
+        let mut values = args.named_children(&mut cursor).filter(|n| !n.is_extra());
+        let (Some(literal), None) = (values.next(), values.next()) else {
+            continue;
+        };
+        if !matches!(literal.kind(), "string_literal" | "raw_string_literal") {
+            continue;
+        }
+        let raw_path = strip_rust_string_literal(node_text(literal, src));
+        if super::is_markdown_path(raw_path) {
+            let line = name.start_position().row + 1;
+            out.push(MarkdownImportRef {
+                from_symbol_id: super::find_enclosing_or_next_symbol(symbols, line),
+                raw_path: raw_path.to_string(),
+                line,
+                confidence: Confidence::Exact,
+            });
+        }
+    }
+    out
 }
 
 fn has_inner_test_attr(parent: Node<'_>, src: &str) -> bool {

@@ -288,6 +288,84 @@ fn ignored_block() {
 }
 
 #[test]
+fn test_rust_markdown_imports_follow_macro_tokens() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    write_file(
+        root,
+        "src/main.rs",
+        r##"mod include_str {
+    pub use std::format;
+}
+
+#[doc = include_str!(
+    "../docs/attribute.md",
+)]
+fn main() {
+    let _ = std::r#include_str!("../docs/usage (CLI).md");
+    let _ = include_bytes![
+        /* path */ r#"../docs/bytes.markdown"#,
+    ];
+    println!("{}", include_str!("../docs/nested.md"));
+    let _ = include_str::format!("../docs/unused.md");
+    // include_str!("../docs/comment.md")
+    let _ = r#"include_bytes!("../docs/string.md")"#;
+}
+"##,
+    );
+    let embedded = [
+        "docs/attribute.md",
+        "docs/usage (CLI).md",
+        "docs/bytes.markdown",
+        "docs/nested.md",
+    ];
+    let unused = ["docs/comment.md", "docs/string.md", "docs/unused.md"];
+    for path in embedded.into_iter().chain(unused) {
+        write_file(root, path, "# Guide\n");
+    }
+
+    let cfg = KagamiConfig::default();
+    let files = discover_files(root, &cfg.build_ignore_globset().unwrap(), None).unwrap();
+    let graph = CodeGraph::build_with_config(root, &files, false, &cfg.markdown).unwrap();
+    let blast = analyze_blast_radius(
+        &graph,
+        "src/main.rs",
+        "main",
+        &BlastOptions {
+            depth: 1,
+            direction: Direction::Callees,
+            cross_lang: true,
+            include_env: false,
+            include_tests: true,
+            include_docs: true,
+        },
+    )
+    .unwrap();
+    let imports: HashSet<_> = blast
+        .impacts
+        .iter()
+        .filter(|i| i.edge_kind == EdgeKind::Imports && i.confidence == Confidence::Exact)
+        .map(|i| i.file.as_str())
+        .collect();
+    assert_eq!(imports, HashSet::from(embedded));
+
+    let dead = analyze_dead(
+        &graph,
+        &DeadOptions {
+            kinds: DeadKinds::Docs,
+            ..Default::default()
+        },
+    );
+    let orphans: HashSet<_> = dead
+        .symbols
+        .iter()
+        .filter(|s| s.reason == "unreferenced")
+        .map(|s| s.symbol.as_str())
+        .collect();
+    assert_eq!(orphans, HashSet::from(unused));
+}
+
+#[test]
 fn test_dead_non_interference_broken_links_stale_refs_and_reverse_imports() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();

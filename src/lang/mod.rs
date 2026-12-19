@@ -580,35 +580,6 @@ fn find_enclosing_or_next_symbol(symbols: &[Symbol], line: usize) -> Option<Stri
         .map(|s| s.id.clone())
 }
 
-pub(crate) fn extract_rust_md_imports(src: &str, symbols: &[Symbol]) -> Vec<MarkdownImportRef> {
-    let mut out = Vec::new();
-    for (idx, line) in src.lines().enumerate() {
-        let line_num = idx + 1;
-        for needle in ["include_str!", "include_bytes!"] {
-            let mut rest = line;
-            while let Some(pos) = rest.find(needle) {
-                let after = &rest[pos + needle.len()..];
-                if let Some(open) = after.find('(')
-                    && let Some(close) = after[open + 1..].find(')')
-                {
-                    let inner = after[open + 1..open + 1 + close].trim();
-                    let unquoted = strip_quotes(inner);
-                    if is_markdown_path(&unquoted) {
-                        out.push(MarkdownImportRef {
-                            from_symbol_id: find_enclosing_or_next_symbol(symbols, line_num),
-                            raw_path: unquoted,
-                            line: line_num,
-                            confidence: Confidence::Exact,
-                        });
-                    }
-                }
-                rest = &rest[pos + needle.len()..];
-            }
-        }
-    }
-    out
-}
-
 pub(crate) fn extract_go_md_imports(src: &str, symbols: &[Symbol]) -> Vec<MarkdownImportRef> {
     let mut out = Vec::new();
     for (idx, line) in src.lines().enumerate() {
