@@ -4197,11 +4197,13 @@ fn walk_rust_expr(
         "macro_invocation" => {
             let mut is_select_macro = false;
             let mut is_matches_macro = false;
+            let mut is_format_macro = false;
             if let Some(mnode) = node.child_by_field_name("macro") {
                 let mtxt = node_text(mnode, src);
                 let mname = mtxt.rsplit("::").next().unwrap_or(mtxt).trim();
                 is_select_macro = mname == "select";
                 is_matches_macro = mname == "matches";
+                is_format_macro = is_rust_format_macro(mname);
                 if !mname.is_empty() {
                     refs.push(RawRef {
                         from_symbol_id: from_id.to_string(),
@@ -4226,6 +4228,7 @@ fn walk_rust_expr(
                             impl_type,
                             env,
                             !is_matches_macro,
+                            is_format_macro,
                             refs,
                             bridges,
                         );
@@ -5396,6 +5399,7 @@ fn scan_rust_token_tree(
         env,
         &empty_shadowed,
         true,
+        false,
         refs,
         bridges,
     );
@@ -5409,6 +5413,7 @@ fn scan_rust_token_tree_opts(
     impl_type: Option<&str>,
     env: &RustLocalEnv<'_>,
     allow_variant_construct: bool,
+    scan_format_captures: bool,
     refs: &mut Vec<RawRef>,
     bridges: &mut Vec<BridgeHint>,
 ) {
@@ -5421,6 +5426,7 @@ fn scan_rust_token_tree_opts(
         env,
         &empty_shadowed,
         allow_variant_construct,
+        scan_format_captures,
         refs,
         bridges,
     );
@@ -5435,6 +5441,7 @@ fn scan_rust_token_tree_scoped<'a>(
     env: &RustLocalEnv<'_>,
     outer_shadowed: &HashSet<&'a str>,
     allow_variant_construct: bool,
+    scan_format_captures: bool,
     refs: &mut Vec<RawRef>,
     bridges: &mut Vec<BridgeHint>,
 ) {
@@ -5454,6 +5461,7 @@ fn scan_rust_token_tree_scoped<'a>(
         env,
         outer_shadowed,
         allow_variant_construct,
+        scan_format_captures,
         refs,
         bridges,
     );
@@ -5641,6 +5649,7 @@ fn scan_rust_token_slice(
         env,
         &empty_shadowed,
         true,
+        false,
         refs,
         bridges,
     );
@@ -5655,6 +5664,7 @@ fn scan_rust_token_slice_scoped<'a>(
     env: &RustLocalEnv<'_>,
     outer_shadowed: &HashSet<&'a str>,
     allow_variant_construct: bool,
+    scan_format_captures: bool,
     refs: &mut Vec<RawRef>,
     bridges: &mut Vec<BridgeHint>,
 ) {
@@ -5681,6 +5691,7 @@ fn scan_rust_token_slice_scoped<'a>(
                 env,
                 &local_shadowed,
                 allow_variant_construct,
+                scan_format_captures,
                 refs,
                 bridges,
             );
@@ -5699,6 +5710,33 @@ fn scan_rust_token_slice_scoped<'a>(
                     line,
                     confidence: Confidence::Heuristic,
                 });
+            }
+            if scan_format_captures {
+                let content = strip_rust_string_literal(raw);
+                for ident in extract_rust_format_captures(content) {
+                    if is_rust_keyword_or_literal(ident)
+                        || env.is_shadowed(ident)
+                        || local_shadowed.contains(ident)
+                    {
+                        continue;
+                    }
+                    let kind = if ident.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                        if is_rust_builtin_type(ident) {
+                            continue;
+                        }
+                        EdgeKind::TypeRef
+                    } else {
+                        EdgeKind::Calls
+                    };
+                    refs.push(RawRef {
+                        from_symbol_id: from_id.to_string(),
+                        target_name: ident.to_string(),
+                        qualifier: None,
+                        kind,
+                        line,
+                        receiver_chain: None,
+                    });
+                }
             }
             i += 1;
             continue;
@@ -5789,9 +5827,11 @@ fn scan_rust_token_slice_scoped<'a>(
 
             let followed_by_bang = end_idx + 1 < len && children[end_idx + 1].kind() == "!";
             if followed_by_bang {
+                let mut nested_format = false;
                 if let Some(&last) = segments.last()
                     && !is_rust_keyword_or_literal(last)
                 {
+                    nested_format = is_rust_format_macro(last);
                     refs.push(RawRef {
                         from_symbol_id: from_id.to_string(),
                         target_name: format!("{}!", last),
@@ -5800,6 +5840,25 @@ fn scan_rust_token_slice_scoped<'a>(
                         line,
                         receiver_chain: None,
                     });
+                }
+                if nested_format
+                    && end_idx + 2 < len
+                    && children[end_idx + 2].kind() == "token_tree"
+                {
+                    scan_rust_token_tree_scoped(
+                        children[end_idx + 2],
+                        src,
+                        from_id,
+                        impl_type,
+                        env,
+                        &local_shadowed,
+                        allow_variant_construct,
+                        true,
+                        refs,
+                        bridges,
+                    );
+                    i = end_idx + 3;
+                    continue;
                 }
                 i = end_idx + 2;
                 continue;
@@ -5883,6 +5942,123 @@ fn scan_rust_token_slice_scoped<'a>(
 
         i += 1;
     }
+}
+
+fn is_rust_format_macro(name: &str) -> bool {
+    matches!(
+        name,
+        "format"
+            | "format_args"
+            | "print"
+            | "println"
+            | "eprint"
+            | "eprintln"
+            | "write"
+            | "writeln"
+            | "panic"
+            | "todo"
+            | "unimplemented"
+            | "unreachable"
+            | "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "debug_assert"
+            | "debug_assert_eq"
+            | "debug_assert_ne"
+            | "trace"
+            | "debug"
+            | "info"
+            | "warn"
+            | "error"
+            | "anyhow"
+            | "bail"
+            | "ensure"
+            | "format_err"
+    )
+}
+
+fn strip_rust_string_literal(raw: &str) -> &str {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('r') {
+        let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+        let after_hashes = &rest[hashes..];
+        if let Some(inner) = after_hashes.strip_prefix('"') {
+            let suffix_len = 1 + hashes;
+            if inner.len() >= suffix_len {
+                let end = inner.len() - suffix_len;
+                if inner[end..].starts_with('"')
+                    && inner[end + 1..].bytes().all(|b| b == b'#')
+                {
+                    return &inner[..end];
+                }
+            }
+        }
+    }
+    s.strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .unwrap_or(s)
+}
+
+fn is_rust_format_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if s == "_" || !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn extract_rust_format_captures(content: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = content.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        if bytes[i] == b'{' {
+            if i + 1 < len && bytes[i + 1] == b'{' {
+                i += 2;
+                continue;
+            }
+            let start = i + 1;
+            let mut j = start;
+            while j < len && bytes[j] != b'}' {
+                j += 1;
+            }
+            if j < len {
+                let inside = &content[start..j];
+                let (arg, spec) = match inside.find(':') {
+                    Some(pos) => (&inside[..pos], Some(&inside[pos + 1..])),
+                    None => (inside, None),
+                };
+                if is_rust_format_ident(arg) {
+                    out.push(arg);
+                }
+                if let Some(spec) = spec {
+                    for token in spec.split('$') {
+                        let cand = token
+                            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .next()
+                            .unwrap_or("");
+                        if !cand.is_empty()
+                            && spec.contains(&format!("{cand}$"))
+                            && is_rust_format_ident(cand)
+                        {
+                            out.push(cand);
+                        }
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+        } else if bytes[i] == b'}' && i + 1 < len && bytes[i + 1] == b'}' {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    out
 }
 
 fn first_rust_str_arg(call: Node<'_>, src: &str) -> Option<String> {

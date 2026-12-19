@@ -1686,3 +1686,59 @@ func main() {
         );
     }
 }
+
+#[test]
+fn test_rust_format_macro_implicit_captures_keep_consts_live() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        r#"[package]
+name = "fmt-capture-demo"
+version = "0.1.0"
+edition = "2021"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        r##"const VERSION: &str = "1.0.0";
+const HELP: &str = "usage: demo";
+const WIDTH: usize = 8;
+const RAW_MSG: &str = "raw";
+const NESTED_MSG: &str = "nested";
+const ESCAPED_ONLY: &str = "never used";
+const UNUSED_CONST: &str = "dead";
+static LOWER_STATIC: &str = "lower";
+
+fn main() {
+    println!("{VERSION}");
+    eprint!("{HELP:>WIDTH$}");
+    let _ = format!(r#"{RAW_MSG:?} {{ESCAPED_ONLY}}"#);
+    let _ = vec![format!("{NESTED_MSG} {LOWER_STATIC}")];
+}
+"##,
+    )
+    .unwrap();
+
+    let dead = run_dead(root, DeadKinds::All, DeadScope::Prod);
+    let has = |name: &str| dead.iter().any(|(_, s, _)| s == name);
+    for live in ["VERSION", "HELP", "WIDTH", "RAW_MSG", "NESTED_MSG", "LOWER_STATIC"] {
+        assert!(
+            !has(live),
+            "{live} captured in format string must stay live: {:?}",
+            dead
+        );
+    }
+    assert!(
+        has("ESCAPED_ONLY"),
+        "escaped {{{{ESCAPED_ONLY}}}} must not keep const live: {:?}",
+        dead
+    );
+    assert!(
+        has("UNUSED_CONST"),
+        "UNUSED_CONST should remain dead: {:?}",
+        dead
+    );
+}
