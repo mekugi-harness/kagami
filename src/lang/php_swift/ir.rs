@@ -9,8 +9,8 @@ use tree_sitter::Node;
 pub(super) fn lower(n: Node<'_>, src: &str) -> I {
     let sub = |c| lower(c, src);
     let bx = |c| Box::new(sub(c));
-    let raw = node_text(n, src);
-    let opaque = || I::Opaque(raw.into());
+    let raw = || node_text(n, src);
+    let opaque = || I::Opaque(raw().into());
     let first = n.named_child(0);
     match n.kind() {
         "function_body"
@@ -28,6 +28,7 @@ pub(super) fn lower(n: Node<'_>, src: &str) -> I {
             Some("return") => I::Return(field(n, "result").or(first).map(bx)),
             _ => opaque(),
         },
+        "lambda_literal" => I::Seq(children(n).filter(|x| !x.is_extra()).map(sub).collect()),
         "while_statement" => {
             let body = field(n, "body").or_else(|| children(n).find(|x| x.kind() == "statements"));
             if let (Some(c), Some(body)) = (field(n, "condition"), body) {
@@ -64,7 +65,7 @@ pub(super) fn lower(n: Node<'_>, src: &str) -> I {
                 opaque()
             }
         }
-        "variable_name" | "simple_identifier" | "name" => I::Var(raw.to_owned()),
+        "variable_name" | "simple_identifier" | "name" => I::Var(raw().to_owned()),
         "integer"
         | "float"
         | "integer_literal"
@@ -74,7 +75,7 @@ pub(super) fn lower(n: Node<'_>, src: &str) -> I {
         | "null"
         | "nil"
         | "string"
-        | "line_string_literal" => literal_node(raw),
+        | "line_string_literal" => literal_node(raw()),
         "assignment_expression" | "assignment" => {
             if let (Some(l), Some(r)) = (
                 field(n, "left").or_else(|| field(n, "target")),
@@ -93,11 +94,18 @@ pub(super) fn lower(n: Node<'_>, src: &str) -> I {
         | "member_call_expression"
         | "scoped_call_expression" => {
             let callee = field(n, "function").or_else(|| field(n, "name")).or(first);
-            let args = field(n, "arguments").or_else(|| {
-                children(n)
-                    .find(|x| x.kind() == "call_suffix")
-                    .and_then(|c| children(c).find(|x| x.kind() == "value_arguments"))
-            });
+            let mut args = Vec::new();
+            if let Some(a) = field(n, "arguments") {
+                args.extend(children(a).filter(|x| !x.is_extra()).map(sub));
+            } else if let Some(suffix) = children(n).find(|x| x.kind() == "call_suffix") {
+                for a in children(suffix).filter(|x| !x.is_extra()) {
+                    if a.kind() == "value_arguments" {
+                        args.extend(children(a).filter(|x| !x.is_extra()).map(sub));
+                    } else {
+                        args.push(sub(a));
+                    }
+                }
+            }
             if let Some(c) = callee {
                 let target = if n.kind() == "call_expression" {
                     super::swift_callee(c)
@@ -106,9 +114,7 @@ pub(super) fn lower(n: Node<'_>, src: &str) -> I {
                 };
                 let call = I::Call {
                     callee: node_text(target, src).into(),
-                    args: args
-                        .map(|a| children(a).filter(|x| !x.is_extra()).map(sub).collect())
-                        .unwrap_or_default(),
+                    args,
                 };
                 if target != c {
                     fn attach(node: Node<'_>, target: Node<'_>, call: I, src: &str) -> I {

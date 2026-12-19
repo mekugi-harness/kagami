@@ -237,3 +237,74 @@ func caller() {print(over(1))}
         2
     );
 }
+
+#[test]
+fn reads_keep_swift_initializers_and_php_parent_calls_reachable() {
+    let g = CodeGraph::build_from_sources(
+        &[
+            (
+                "Sources/Demo/main.swift",
+                br#"func load()->Int {return 3}
+let cached=load()
+struct Holder {var stored:Int; func read()->Int {return self.stored + cached}}
+func read(_ h:Holder)->Int {return h.stored + cached}
+func shadow(_ cached:Int)->Int {return cached}
+func local()->Int {let cached=1; return cached}
+print(read(Holder(stored:2)))
+"#
+                .as_slice(),
+            ),
+            (
+                "demo.php",
+                br"<?php namespace A; use B\Base as ParentClass;
+class Child extends ParentClass {function __construct() {parent::__construct();}} new Child();",
+            ),
+            (
+                "base.php",
+                br"<?php namespace B; class Base {function __construct(){}}",
+            ),
+        ],
+        &Default::default(),
+    )
+    .unwrap();
+    let edge = |a: &str, b: &str| {
+        g.edges
+            .iter()
+            .any(|e| g.symbols[&e.from].qualified_name == a && g.symbols[&e.to].qualified_name == b)
+    };
+    for (a, b) in [
+        ("read", "cached"),
+        ("cached", "load"),
+        ("read", "Holder.stored"),
+        ("Holder.read", "Holder.stored"),
+        (r"A\Child::__construct", r"B\Base::__construct"),
+    ] {
+        assert!(edge(a, b), "{a} -> {b}");
+    }
+    for shadow in ["shadow", "local"] {
+        assert!(!edge(shadow, "cached"), "{shadow} -> cached");
+    }
+}
+#[test]
+fn swift_similarity_keeps_all_trailing_closures() {
+    let src = r#"func first(){ apply(1) { return 0 } done: { return 0 } }
+func second(){ apply(1) { return 0 } done: { if ready { return 2 } else { return 3 } } }
+"#;
+    let g =
+        CodeGraph::build_from_sources(&[("a.swift", src.as_bytes())], &Default::default()).unwrap();
+    let funcs = &g.extracts[0].ir_funcs;
+    assert_eq!(funcs.len(), 2);
+    assert_ne!(funcs[0].body, funcs[1].body);
+    assert!(
+        !find_similar(
+            funcs,
+            &SimilarOptions {
+                min_nodes: 2,
+                min_similarity: 1.0,
+                ..Default::default()
+            }
+        )
+        .iter()
+        .any(|p| p.match_kind == "exact-ir")
+    );
+}

@@ -3462,7 +3462,7 @@ fn resolve_ref(
                                                 | SymbolKind::Enum
                                         ))
                             }
-                            EdgeKind::FieldRead => s.kind == SymbolKind::Field,
+                            EdgeKind::FieldRead => s.kind == SymbolKind::Field || (ext.lang == Language::Swift && s.kind == SymbolKind::Var),
                             EdgeKind::TypeRef | EdgeKind::Implements => matches!(
                                 s.kind,
                                 SymbolKind::Type

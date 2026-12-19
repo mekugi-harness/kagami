@@ -7,10 +7,11 @@
    - `go.rs`: packages, functions, methods (receiver-qualified), types/structs/interfaces, calls, imports, `json:"..."` tags, RPC method strings, IR lowering.
    - `rust.rs`: modules, functions, impl methods, structs/enums/traits, calls, `use` imports, `#[serde(rename)]`, `#[test]`, RPC method strings, IR lowering.
    - `ts_js.rs`: functions, arrow-function bindings, classes/methods, interfaces/types, imports/exports, calls, RPC strings, IR lowering.
+   - `php_swift.rs`: PHP namespaces, Swift modules and extensions, type/member declarations, calls, and canonical IR for both languages.
    - `svelte.rs`: splits `<script>` blocks to `ts_js.rs` with line remapping; extracts template component tags, event handlers, and runes.
    - `bash.rs`: shell functions, sourced files, external command invocations, env exports/reads, IR lowering.
    - `justfile.rs`: recipes, dependencies, aliases, variables, exported env vars; delegates recipe bodies to `bash.rs`.
-   - `markdown.rs` *(ADR-0004)*: CommonMark/GFM + YAML frontmatter via `pulldown-cmark`; emits `Document` and `Section` symbols (GitHub anchor slugs), relative `DocLink`/`DocRef` links, frontmatter/directive refs, backtick path/symbol spans, `DocUnit` prose units, and delegates fenced code blocks to `bash.rs` (bridges) and `rust.rs`/`go.rs`/`ts_js.rs` (reference-only mode + IR lowering).
+   - `markdown.rs` *(ADR-0004)*: CommonMark/GFM + YAML frontmatter via `pulldown-cmark`; emits `Document` and `Section` symbols (GitHub anchor slugs), relative `DocLink`/`DocRef` links, frontmatter/directive refs, backtick path/symbol spans, `DocUnit` prose units, and delegates fenced code blocks to `bash.rs` (bridges) and `rust.rs`/`go.rs`/`ts_js.rs`/`php_swift.rs` (reference-only mode + IR lowering).
 4. **Graph & Bridges (`graph/`)**:
    - Resolves intra-language references by file-local scope → package/module/import scope → global unique-name fallback (tagged `heuristic`).
    - Materializes `WireContract`, `ExecTarget`, and `EnvKey` bridge nodes linking symbols across languages.

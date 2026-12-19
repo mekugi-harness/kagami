@@ -7,16 +7,27 @@ use super::{
 use crate::ir::IrFunc;
 use crate::model::{EdgeKind, FileExtract, Language, RawRef, Symbol, SymbolKind, Visibility};
 use anyhow::Result;
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 use tree_sitter::{Node, Parser};
 
 mod ir;
 
 fn children(n: Node<'_>) -> impl Iterator<Item = Node<'_>> {
     let mut cursor = n.walk();
-    n.named_children(&mut cursor)
-        .collect::<Vec<_>>()
-        .into_iter()
+    let mut available = cursor.goto_first_child();
+    std::iter::from_fn(move || {
+        while available {
+            let node = cursor.node();
+            available = cursor.goto_next_sibling();
+            if node.is_named() {
+                return Some(node);
+            }
+        }
+        None
+    })
 }
 fn field<'a>(n: Node<'a>, name: &str) -> Option<Node<'a>> {
     n.child_by_field_name(name)
@@ -67,6 +78,7 @@ pub(super) fn extract(
         test,
         control,
         module: &package,
+        ids: HashSet::new(),
         symbols: Vec::new(),
         refs: Vec::new(),
         ir_funcs: Vec::new(),
@@ -136,6 +148,8 @@ struct Scope {
     owner: String,
     ns: String,
     ty: String,
+    parent_type: Option<String>,
+    locals: HashSet<String>,
     in_func: bool,
     types: HashMap<String, String>,
     // PHP aliases have separate function/type namespaces.
@@ -172,6 +186,7 @@ struct Extractor<'a> {
     test: bool,
     module: &'a str,
     control: ParseControl<'a>,
+    ids: HashSet<String>,
     symbols: Vec<Symbol>,
     refs: Vec<RawRef>,
     ir_funcs: Vec<IrFunc>,
@@ -207,17 +222,7 @@ impl Extractor<'_> {
         let span = node_span(n, 0);
         let mut id = make_symbol_id(self.file, qualified, span.start_line);
         // Overloads may share a line. Keep IDs distinct, preserving line lookup.
-        if self
-            .symbols
-            .last()
-            .is_some_and(|s| s.span.start_line == span.start_line)
-            && self
-                .symbols
-                .iter()
-                .rev()
-                .take_while(|s| s.span.start_line == span.start_line)
-                .any(|s| s.id == id)
-        {
+        if !self.ids.insert(id.clone()) {
             id.push_str(&format!(":{}", n.start_position().column + 1));
         }
         self.symbols.push(Symbol {
@@ -344,6 +349,18 @@ impl Extractor<'_> {
             }
             return;
         }
+        if !php && kind == "statements" {
+            let mut block = s.clone();
+            for st in children(n) {
+                self.visit(st, &block);
+                if st.kind() == "property_declaration"
+                    && let Some(name) = field(st, "name").and_then(|p| field(p, "bound_identifier"))
+                {
+                    block.locals.insert(self.txt(name).to_string());
+                }
+            }
+            return;
+        }
         let decl = match kind {
             "class_declaration"
                 if field(n, "declaration_kind").is_some_and(|x| self.txt(x) == "extension") =>
@@ -406,12 +423,14 @@ impl Extractor<'_> {
                     raw.clone()
                 };
                 let vis = visibility(n, self.src, php);
-                let parent_main = n.parent().and_then(|p| p.parent()).is_some_and(|ty| {
-                    children(ty)
-                        .filter(|m| m.kind() == "modifiers")
-                        .any(|m| children(m).any(|a| self.txt(a) == "@main"))
-                });
-                let id = self.declare(n, &raw, &q, k, vis, !php && parent_main && raw == "main");
+                let parent_main = !php
+                    && raw == "main"
+                    && n.parent().and_then(|p| p.parent()).is_some_and(|ty| {
+                        children(ty)
+                            .filter(|m| m.kind() == "modifiers")
+                            .any(|m| children(m).any(|a| self.txt(a) == "@main"))
+                    });
+                let id = self.declare(n, &raw, &q, k, vis, parent_main);
                 let mut inner = s.clone();
                 inner.owner = id.clone();
                 if matches!(k, SymbolKind::Method | SymbolKind::Function) {
@@ -421,6 +440,7 @@ impl Extractor<'_> {
                     for p in params {
                         if let Some(name) = field(p, "name") {
                             let key = self.txt(name).to_string();
+                            inner.locals.insert(key.clone());
                             let typ = field(p, "type")
                                 .or_else(|| children(p).find(|x| x.kind() == "user_type"));
                             if let Some(t) = typ {
@@ -464,6 +484,14 @@ impl Extractor<'_> {
                         | SymbolKind::Trait
                 ) {
                     inner.ty = q;
+                    inner.parent_type = if php {
+                        children(n)
+                            .find(|x| x.kind() == "base_clause")
+                            .and_then(|x| x.named_child(0))
+                            .map(|t| s.php_name(self.txt(t), false))
+                    } else {
+                        None
+                    };
                 }
                 self.sequence(n, &mut inner);
                 return;
@@ -511,7 +539,8 @@ impl Extractor<'_> {
                     let ty = match receiver.to_ascii_lowercase().as_str() {
                         "self" => Some(s.ty.clone()),
                         _ if receiver == "$this" => Some(s.ty.clone()),
-                        "static" | "parent" => None,
+                        "parent" => s.parent_type.clone(),
+                        "static" => None,
                         _ if matches!(obj.kind(), "name" | "qualified_name" | "relative_name") => {
                             Some(s.php_name(receiver, false))
                         }
@@ -566,6 +595,63 @@ impl Extractor<'_> {
                         } else {
                             self.add_ref(n, s, t, EdgeKind::Calls, None);
                         }
+                    }
+                }
+            }
+            "navigation_expression" if !php => {
+                if let (Some(obj), Some(prop)) = (
+                    field(n, "target"),
+                    field(n, "suffix").and_then(|x| field(x, "suffix")),
+                ) {
+                    let recv = self.txt(obj);
+                    let owner = if matches!(recv, "self" | "Self") {
+                        Some(s.ty.as_str())
+                    } else {
+                        s.types.get(recv).map(String::as_str).or_else(|| {
+                            recv.chars()
+                                .next()
+                                .is_some_and(char::is_uppercase)
+                                .then_some(recv)
+                        })
+                    };
+                    let called = n.parent().is_some_and(|p| {
+                        p.kind() == "call_expression" && p.named_child(0) == Some(n)
+                    });
+                    if !called && let Some(owner) = owner.filter(|t| !t.is_empty()) {
+                        self.add_ref(
+                            n,
+                            s,
+                            self.member(owner, self.txt(prop)),
+                            EdgeKind::FieldRead,
+                            None,
+                        );
+                    }
+                }
+            }
+            "simple_identifier" if !php => {
+                // Only value positions: declaration names, labels, imports, binding
+                // patterns, and the suffix of `other.member` aren't bare reads.
+                if let Some(p) = n.parent() {
+                    let value = field(p, "value") == Some(n)
+                        || field(p, "result") == Some(n)
+                        || field(p, "lhs") == Some(n)
+                        || field(p, "rhs") == Some(n)
+                        || field(p, "condition") == Some(n)
+                        || field(p, "target") == Some(n)
+                        || matches!(
+                            p.kind(),
+                            "statements" | "tuple_expression" | "array_literal"
+                        );
+                    let name = self.txt(n).to_owned();
+                    if value && !s.locals.contains(&name) {
+                        let target = self.member(&s.ty, &name);
+                        self.add_ref(
+                            n,
+                            s,
+                            target,
+                            EdgeKind::FieldRead,
+                            (!s.ty.is_empty()).then_some(name),
+                        );
                     }
                 }
             }
