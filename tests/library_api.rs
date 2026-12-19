@@ -10,6 +10,131 @@ use std::sync::Arc;
 use std::thread;
 
 #[test]
+fn rust_includes_resolve_only_indexed_literal_files_in_memory() {
+    use kagami::cache::GraphSnapshot;
+    use kagami::graph::blast::{
+        BlastOptions, Direction, analyze_blast_radius, analyze_blast_snapshot,
+    };
+    use kagami::model::{Confidence, EdgeKind};
+
+    let rust = r##"include!("defs.rs");
+const _: &str = include_str!("utils.js");
+fn unrelated() {} fn actual() { let _ = include_str!("utils.js"); }
+fn main() {
+    let _ = include_str!(r#"../lib/./asset[1].js"#);
+    let _ = include_str!("unlinked.rs");
+    let _ = include_str!("help.md");
+    let _ = include_str!("../tests/empty.rs");
+}
+fn decoys() {
+    // include_str!("utils.js")
+    let _ = r#"include_bytes!("utils.js")"#;
+    let _ = include_str::other!("utils.js");
+    let _ = custom_include!("utils.js");
+    let _ = include_str!(concat!("utils", ".js"));
+    let _ = include!(env!("OUT_DIR"));
+    let _ = include_str!("utils.js", "utils.js");
+    let _ = include_str!(&"utils.js");
+    let _ = include_str!("sub\test.js");
+    let _ = include_str!("root.js");
+    let _ = include_str!("../../root.js");
+    let _ = include_str!("/root.js");
+    let _ = include_str!("virtual.js");
+}
+"##;
+    let sources = [
+        ("src/main.rs", rust),
+        ("src/utils.js", "function local() {}"),
+        ("utils.js", "function global() {}"),
+        ("src/sub/test.js", "function escaped() {}"),
+        ("src/defs.rs", "pub use std::fmt;"),
+        ("nested/src/defs.rs", "fn namesake() {}"),
+        ("root.js", "function root() {}"),
+        ("lib/asset[1].js", "function literal() {}"),
+        ("lib/asset1.js", "function other() {}"),
+        ("src/unlinked.rs", "fn embedded_only() {}"),
+        ("src/help.md", "# Embedded\n"),
+        (
+            "guide.md",
+            "# First\n\nUse `src/utils.js`.\n\n# Next\n\n[link](src/utils.js)\n",
+        ),
+        ("tests/empty.rs", "// test source"),
+    ];
+    let known = HashSet::from(["src/virtual.js".to_owned()]);
+    let graph = CodeGraph::build_from_sources(
+        &sources,
+        &SourceBuildOptions {
+            known_paths: Some(&known),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let snap = GraphSnapshot::from_graph_parts(
+        [0; 32],
+        &graph.symbols,
+        &graph.edges,
+        &graph.interface_impls,
+        &graph.unresolved_doc_links,
+        &graph.file_doc_refs,
+        &graph.go_build_tagged_files,
+    )
+    .unwrap();
+    let query = |file, name, direction, cross_lang| {
+        let opts = BlastOptions {
+            depth: 1,
+            direction,
+            cross_lang,
+            include_env: false,
+            include_tests: false,
+            include_docs: false,
+        };
+        let full = analyze_blast_radius(&graph, file, name, &opts).unwrap();
+        let compact = analyze_blast_snapshot(&snap, file, name, &opts).unwrap();
+        assert_eq!(
+            serde_json::to_value(&full).unwrap(),
+            serde_json::to_value(compact).unwrap()
+        );
+        full.impacts
+    };
+
+    let docs = query("guide.md", "", Direction::Callees, true);
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0].edge_kind, EdgeKind::DocRef);
+    assert_eq!(docs[0].confidence, Confidence::Exact);
+    let owners = query("src/utils.js", "", Direction::Callers, true);
+    assert_eq!(owners.len(), 1, "{owners:?}");
+    assert_eq!(owners[0].symbol, "actual");
+    assert!(query("utils.js", "", Direction::Callers, true).is_empty());
+    assert!(query("src/main.rs", "decoys", Direction::Callees, true).is_empty());
+    let defs = query("src/defs.rs", "", Direction::Callers, false);
+    assert_eq!(defs.len(), 1);
+    assert_eq!(defs[0].symbol, "include#1!");
+    assert_eq!(defs[0].edge_kind, EdgeKind::Imports);
+    assert_eq!(defs[0].confidence, Confidence::Exact);
+    assert_eq!(defs[0].via_bridge.as_deref(), Some("FileRef:src/defs.rs"));
+    assert!(!defs[0].cross_lang);
+    let imports = query("src/main.rs", "main", Direction::Callees, true);
+    assert_eq!(
+        imports.iter().map(|i| i.file.as_str()).collect::<Vec<_>>(),
+        ["lib/asset[1].js", "src/unlinked.rs"]
+    );
+    let same_lang = query("src/main.rs", "main", Direction::Callees, false);
+    assert_eq!(same_lang.len(), 1);
+    assert_eq!(same_lang[0].symbol, "src/unlinked.rs");
+    assert!(!same_lang[0].cross_lang);
+
+    let dead = analyze_dead(
+        &graph,
+        &DeadOptions {
+            kinds: DeadKinds::All,
+            ..Default::default()
+        },
+    );
+    assert!(dead.symbols.iter().any(|s| s.symbol == "embedded_only"));
+    assert!(!dead.symbols.iter().any(|s| s.file == "src/help.md"));
+}
+
+#[test]
 fn test_build_from_sources_in_memory_cargo_markdown_and_determinism() {
     let cargo_root = r#"
 [workspace]

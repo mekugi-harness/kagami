@@ -15,6 +15,10 @@
    - Resolves intra-language references by file-local scope → package/module/import scope → global unique-name fallback (tagged `heuristic`).
    - Materializes `WireContract`, `ExecTarget`, and `EnvKey` bridge nodes linking symbols across languages.
    - Resolves Markdown `DocLink` / `DocRef` deterministically (exact link/frontmatter → section-scoped → unique global code-shaped ident; file-only code refs via file anchors without sibling fan-out) and Code → Markdown `Imports` (`include_str!`, `//go:embed`, TS/Svelte `.md` imports, shell/just `.md` args).
+   - Rust literal includes of indexed code produce file anchors with
+     `Imports` evidence in both graph representations. Blast traversal
+     reports the owner as a caller and stops at the file in the callee
+     direction. These anchors never mark individual symbols live.
 5. **Analyzers**:
    - `blast.rs`: Bounded BFS over incoming/outgoing edges from target symbol(s) or Markdown documents/sections, grouping impacts by hop distance, language, edge kind, and confidence (includes Markdown by default; opt-out via `--no-docs`).
    - `dead.rs`: Root-seeded mark-and-sweep reachability across the unified graph (including cross-language bridges, while ignoring outgoing `Markdown` edges during code liveness so stale docs never keep dead code alive), separating `unreferenced` symbols from `unreachable_cluster` cycles, honoring `.deadcode-allowlist`, and supporting `--kinds docs` for orphaned documents, `broken_link`/`broken_anchor`, and `stale_ref` findings.

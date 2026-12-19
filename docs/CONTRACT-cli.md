@@ -24,6 +24,24 @@ Returns the resolved symbol (or Markdown document/section), its direct reference
 - `--format <md|json>`: Output format (default: `md`).
 - **Exit codes**: `0` on success, `2` if file or symbol not found (includes up to 10 candidate symbols defined in the file when the file is indexed).
 
+For example, if Rust embeds a JavaScript file with
+`concat!("prefix", include_str!("utils.js"))`, run
+`kagami blast-radius src/utils.js --direction callers` to find the
+enclosing Rust items. The JSON report marks each owner with
+`edge_kind: "imports"`, `confidence: "exact"`, and
+`via_bridge: "FileRef:src/utils.js"`. A symbol query in that file shows
+the same file dependency. In the other direction, the file itself is the
+callee. The include alone gives no evidence of calls to its functions.
+
+This works for `include!`, `include_str!`, and `include_bytes!` with one
+plain or raw string literal. Use forward slashes and a path relative to
+the Rust source file. Both files must be indexed within the selected
+scope. For code targets, the include must belong to an indexed Rust item.
+For example, an anonymous `const _` produces no caller. Computed paths,
+escapes, and arbitrary binary assets are skipped.
+Kagami matches macro names syntactically without expanding them.
+Embedded Markdown still links to the document and can keep it live.
+
 When `--path` filters files and the effective analysis root is a Git
 checkout root, `blast-radius` uses shared per-file extracts. It leaves
 the checkout's `cache.bin` and graph snapshot untouched, even with `--scip`.

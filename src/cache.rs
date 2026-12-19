@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
-pub const PARSER_VERSION: u32 = 29;
+pub const PARSER_VERSION: u32 = 30;
 
 const CACHE_MAGIC: &[u8; 8] = b"KAGAMI02";
 const MANIFEST_MAGIC: &[u8; 8] = b"KAGAMIM2";
@@ -282,6 +282,8 @@ pub struct CompactFileDocRef {
     pub from: u32,
     pub target_file_idx: u32,
     pub target_lang: Language,
+    #[serde(default)]
+    pub target_is_test: bool,
     pub line: u32,
     pub confidence: Confidence,
 }
@@ -468,6 +470,7 @@ impl GraphSnapshot {
                 from,
                 target_file_idx,
                 target_lang: fdr.target_lang,
+                target_is_test: fdr.target_is_test,
                 line: fdr.line as u32,
                 confidence: fdr.confidence,
             });
@@ -543,6 +546,7 @@ impl GraphSnapshot {
                 from_symbol_id,
                 target_file,
                 target_lang: cf.target_lang,
+                target_is_test: cf.target_is_test,
                 line: cf.line as usize,
                 confidence: cf.confidence,
             });

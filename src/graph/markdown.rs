@@ -214,7 +214,7 @@ pub struct MarkdownResolutionResult {
     pub watched_paths: Vec<(String, bool)>,
 }
 
-/// Resolve Markdown forward links (Tiers 1, 2, 3, 5) and Code -> Markdown reverse imports.
+/// Resolve Markdown links, code imports of Markdown, and Rust file anchors.
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_markdown_graph(
     root: Option<&Path>,
@@ -266,16 +266,14 @@ pub(crate) fn resolve_markdown_graph_with_paths(
 ) -> MarkdownResolutionResult {
     let mut doc_by_file: HashMap<&str, &str> = HashMap::new();
     let mut section_by_file_slug: HashMap<(&str, String), &str> = HashMap::new();
-    let mut file_lang: HashMap<&str, Language> = HashMap::with_capacity(extracts.len());
-    let mut file_line_counts: HashMap<&str, usize> = HashMap::with_capacity(extracts.len());
+    let mut file_by_path = HashMap::with_capacity(extracts.len());
     let mut symbols_by_file: HashMap<&str, Vec<&Symbol>> = HashMap::new();
     let mut basename_to_files: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut global_code_by_name: HashMap<&str, Vec<&Symbol>> = HashMap::new();
     let mut global_code_by_qname: HashMap<&str, Vec<&Symbol>> = HashMap::new();
 
     for ext in extracts {
-        file_lang.insert(ext.file.as_str(), ext.lang);
-        file_line_counts.insert(ext.file.as_str(), ext.total_lines.max(1));
+        file_by_path.insert(ext.file.as_str(), ext);
         let base = ext.file.rsplit('/').next().unwrap_or(ext.file.as_str());
         basename_to_files
             .entry(base)
@@ -345,13 +343,14 @@ pub(crate) fn resolve_markdown_graph_with_paths(
     };
 
     let mut push_file_ref = |from: &str, target_file: &str, line: usize, confidence: Confidence| {
-        if let Some(&tlang) = file_lang.get(target_file)
+        if let Some(target) = file_by_path.get(target_file)
             && seen_file_refs.insert((from.to_string(), target_file.to_string()))
         {
             file_doc_refs.push(FileDocRef {
                 from_symbol_id: from.to_string(),
                 target_file: target_file.to_string(),
-                target_lang: tlang,
+                target_lang: target.lang,
+                target_is_test: target.is_test_file,
                 line,
                 confidence,
             });
@@ -453,10 +452,9 @@ pub(crate) fn resolve_markdown_graph_with_paths(
                 if let Some(frag) = fragment
                     && let Some((start_l, end_l)) = parse_line_fragment(frag)
                 {
-                    let max_lines = file_line_counts
+                    let max_lines = file_by_path
                         .get(resolved_file.as_str())
-                        .copied()
-                        .unwrap_or(1);
+                        .map_or(1, |file| file.total_lines.max(1));
                     if start_l == 0
                         || end_l == 0
                         || end_l < start_l
@@ -551,10 +549,9 @@ pub(crate) fn resolve_markdown_graph_with_paths(
                         .insert(resolved.clone());
                     doc_files.insert(resolved.clone());
                     if let Some((start_l, end_l)) = parse_line_fragment(slug) {
-                        let max_lines = file_line_counts
+                        let max_lines = file_by_path
                             .get(resolved.as_str())
-                            .copied()
-                            .unwrap_or(1);
+                            .map_or(1, |file| file.total_lines.max(1));
                         if start_l == 0
                             || end_l == 0
                             || end_l < start_l
@@ -1094,7 +1091,7 @@ pub(crate) fn resolve_markdown_graph_with_paths(
         }
     }
 
-    // 2. Reverse linking: Code -> Markdown Imports
+    // 2. Code imports of Markdown documents and Rust includes of code files.
     for ext in extracts {
         if ext.lang == Language::Markdown || ext.md_imports.is_empty() {
             continue;
@@ -1136,8 +1133,27 @@ pub(crate) fn resolve_markdown_graph_with_paths(
                 }
                 continue;
             }
-            let resolved = resolve_doc_or_repo_path(&ext.file, &imp.raw_path, known_files);
+            let resolved = if ext.lang == Language::Rust {
+                // Rust resolves literal paths only from the including file.
+                let path = imp.raw_path.as_str();
+                if path.starts_with('/')
+                    || path.as_bytes().get(1) == Some(&b':')
+                    || matches!(path.rsplit('/').next(), Some("" | "." | ".."))
+                {
+                    continue;
+                }
+                let dir = ext.file.rsplit_once('/').map_or("", |(dir, _)| dir);
+                let Some(path) = super::join_rel_path(dir, path) else {
+                    continue;
+                };
+                path
+            } else {
+                resolve_doc_or_repo_path(&ext.file, &imp.raw_path, known_files)
+            };
             let Some(&doc_id) = doc_by_file.get(resolved.as_str()) else {
+                if ext.lang == Language::Rust {
+                    push_file_ref(&from_id, &resolved, imp.line, imp.confidence);
+                }
                 continue;
             };
             push_edge(

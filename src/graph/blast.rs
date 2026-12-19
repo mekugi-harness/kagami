@@ -89,20 +89,177 @@ fn build_file_target(candidate_file_syms: &[&Symbol]) -> Symbol {
     }
 }
 
-fn build_empty_file_target(file: String, lang: Language) -> Symbol {
+// Full and compact graphs both carry file dependencies outside symbol
+// adjacency. An outgoing file anchor is terminal, even for include!().
+#[derive(Clone, Copy)]
+struct FileAnchor<'a> {
+    path: &'a str,
+    lang: Language,
+    is_test: bool,
+    confidence: Confidence,
+}
+
+impl FileAnchor<'_> {
+    fn edge_kind(owner: Language) -> EdgeKind {
+        if owner == Language::Markdown {
+            EdgeKind::DocRef
+        } else {
+            EdgeKind::Imports
+        }
+    }
+
+    fn caller(self, owner: &Symbol, opts: &BlastOptions) -> Option<ImpactItem> {
+        let cross_lang = owner.lang != self.lang;
+        if (!opts.cross_lang && cross_lang)
+            || (!opts.include_docs && owner.lang == Language::Markdown)
+            || (!opts.include_tests && owner.is_test)
+        {
+            return None;
+        }
+        Some(ImpactItem {
+            hop: 1,
+            direction: "caller".to_string(),
+            symbol: owner.qualified_name.clone(),
+            file: owner.file.clone(),
+            lang: owner.lang,
+            span: owner.span,
+            edge_kind: Self::edge_kind(owner.lang),
+            confidence: self.confidence,
+            cross_lang,
+            via_bridge: Some(format!("FileRef:{}", self.path)),
+            is_test: owner.is_test,
+        })
+    }
+
+    fn callee(self, owner: Language, hop: usize) -> ImpactItem {
+        ImpactItem {
+            hop,
+            direction: "callee".to_string(),
+            symbol: self.path.to_string(),
+            file: self.path.to_string(),
+            lang: self.lang,
+            span: Span {
+                start_line: 1,
+                end_line: 1,
+            },
+            edge_kind: Self::edge_kind(owner),
+            confidence: self.confidence,
+            cross_lang: owner != self.lang,
+            via_bridge: Some(format!("FileRef:{}", self.path)),
+            is_test: self.is_test,
+        }
+    }
+}
+
+// Index file refs once per query. No visited symbol should cause a scan of
+// every Markdown link and Rust include in the repository.
+struct FileRefs<'a, Id> {
+    callers: Vec<(Id, FileAnchor<'a>)>,
+    callees: FxHashMap<Id, Vec<FileAnchor<'a>>>,
+    visited: FxHashMap<&'a str, usize>,
+    cross_lang: bool,
+}
+
+impl<'a, Id: Copy + Eq + std::hash::Hash> FileRefs<'a, Id> {
+    fn new(
+        refs: impl Iterator<Item = (Id, FileAnchor<'a>)>,
+        target: &Symbol,
+        opts: &BlastOptions,
+    ) -> Self {
+        let mut callers = Vec::new();
+        let mut callees = FxHashMap::<Id, Vec<FileAnchor<'a>>>::default();
+        for (owner, anchor) in refs {
+            if opts.direction != Direction::Callees && anchor.path == target.file {
+                callers.push((owner, anchor));
+            }
+            if opts.direction != Direction::Callers
+                && (opts.include_tests || !anchor.is_test)
+                && !(target.name == "<file>" && anchor.path == target.file)
+            {
+                callees.entry(owner).or_default().push(anchor);
+            }
+        }
+        Self {
+            callers,
+            callees,
+            visited: FxHashMap::default(),
+            cross_lang: opts.cross_lang,
+        }
+    }
+
+    fn visit_callees(&mut self, id: Id, lang: Language, hop: usize, impacts: &mut Vec<ImpactItem>) {
+        let Some(anchors) = self.callees.get(&id) else {
+            return;
+        };
+        for anchor in anchors {
+            if !self.cross_lang && anchor.lang != lang {
+                continue;
+            }
+            if let Some(&idx) = self.visited.get(anchor.path) {
+                // Several sections of one document can link the same file.
+                // Preserve explicit links' priority regardless of section order.
+                let prev = &mut impacts[idx];
+                if prev.hop == hop && prev.edge_kind == FileAnchor::edge_kind(lang) {
+                    prev.confidence = prev.confidence.max(anchor.confidence);
+                }
+            } else {
+                self.visited.insert(anchor.path, impacts.len());
+                impacts.push(anchor.callee(lang, hop));
+            }
+        }
+    }
+}
+
+// Include symbol-less anchored files in the same exact-first lookup and
+// suffix ambiguity check as files with symbols.
+fn file_candidates<'a, T>(
+    query: &str,
+    symbols: impl Iterator<Item = T> + Clone,
+    path: impl Fn(&T) -> &'a str,
+    anchors: impl Iterator<Item = FileAnchor<'a>> + Clone,
+) -> Result<(Vec<T>, Option<FileAnchor<'a>>)> {
+    let exact: Vec<_> = symbols.clone().filter(|s| path(s) == query).collect();
+    if !exact.is_empty() {
+        return Ok((exact, None));
+    }
+    if let Some(anchor) = anchors.clone().find(|a| a.path == query) {
+        return Ok((Vec::new(), Some(anchor)));
+    }
+    let suffix = format!("/{query}");
+    let matches: Vec<_> = symbols.filter(|s| path(s).ends_with(&suffix)).collect();
+    let mut files: Vec<_> = matches.iter().map(path).collect();
+    let mut matched_anchor = None;
+    for anchor in anchors.filter(|a| a.path.ends_with(&suffix)) {
+        files.push(anchor.path);
+        matched_anchor = Some(anchor);
+    }
+    files.sort_unstable();
+    files.dedup();
+    if files.len() > 1 {
+        bail!(
+            "ambiguous file path '{}'; matches multiple files: {}",
+            query,
+            files.join(", ")
+        );
+    }
+    Ok((matches, matched_anchor))
+}
+
+fn build_empty_file_target(anchor: FileAnchor<'_>) -> Symbol {
+    let file = anchor.path.to_string();
     Symbol {
         id: format!("{}::<file>", file),
         name: "<file>".to_string(),
         qualified_name: "<file>".to_string(),
         kind: SymbolKind::Document,
-        lang,
+        lang: anchor.lang,
         file,
         span: Span {
             start_line: 1,
             end_line: 1,
         },
         visibility: Visibility::Public,
-        is_test: false,
+        is_test: anchor.is_test,
         is_entrypoint: false,
         is_dynamic_candidate: false,
         is_generated: false,
@@ -140,76 +297,32 @@ pub fn analyze_blast_radius(
     let stripped_hash = effective_query.strip_prefix('#').unwrap_or(effective_query);
     let matches_name = exact_symbol_match(effective_query, is_md_query);
 
-    // Resolve exact file path matches before considering suffix matches; report ambiguity if
-    // suffix-only queries match multiple distinct files.
-    let exact_file_syms: Vec<&Symbol> = graph
-        .symbols
-        .values()
-        .filter(|s| s.file == norm_file)
-        .collect();
-    let candidate_file_syms: Vec<&Symbol> = if !exact_file_syms.is_empty() {
-        exact_file_syms
-    } else {
-        let suffix = format!("/{}", norm_file);
-        let suffix_syms: Vec<&Symbol> = graph
-            .symbols
-            .values()
-            .filter(|s| s.file.ends_with(&suffix))
-            .collect();
-        let mut distinct_files: Vec<&str> = suffix_syms
-            .iter()
-            .map(|s| s.file.as_str())
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        distinct_files.sort_unstable();
-        if distinct_files.len() > 1 {
-            bail!(
-                "ambiguous file path '{}'; matches multiple files: {}",
-                norm_file,
-                distinct_files.join(", ")
-            );
-        }
-        suffix_syms
-    };
-
+    let file_refs = graph.file_doc_refs.iter().map(|r| {
+        (
+            r.from_symbol_id.as_str(),
+            FileAnchor {
+                path: &r.target_file,
+                lang: r.target_lang,
+                is_test: r.target_is_test,
+                confidence: r.confidence,
+            },
+        )
+    });
+    let (candidate_file_syms, file_anchor) = file_candidates(
+        &norm_file,
+        graph.symbols.values(),
+        |s| &s.file,
+        file_refs.clone().map(|(_, anchor)| anchor),
+    )?;
     let is_code_file_query =
         !is_md_query && (effective_query.is_empty() || effective_query == "<file>");
 
     let (target, mut seed_ids): (Symbol, Vec<String>) = if is_code_file_query {
         if candidate_file_syms.is_empty() {
-            // Fallback for indexed files with no extracted symbols (e.g. mod.rs) that still
-            // have file-level Markdown DocRefs targeting them.
-            let exact_fdr = graph
-                .file_doc_refs
-                .iter()
-                .find(|f| f.target_file == norm_file);
-            let matched_fdr = if let Some(f) = exact_fdr {
-                Some((f.target_file.clone(), f.target_lang))
-            } else {
-                let suffix = format!("/{}", norm_file);
-                let mut distinct: Vec<(&str, Language)> = graph
-                    .file_doc_refs
-                    .iter()
-                    .filter(|f| f.target_file.ends_with(&suffix))
-                    .map(|f| (f.target_file.as_str(), f.target_lang))
-                    .collect();
-                distinct.sort_by(|a, b| a.0.cmp(b.0));
-                distinct.dedup_by(|a, b| a.0 == b.0);
-                if distinct.len() > 1 {
-                    let names: Vec<&str> = distinct.iter().map(|(f, _)| *f).collect();
-                    bail!(
-                        "ambiguous file path '{}'; matches multiple files: {}",
-                        norm_file,
-                        names.join(", ")
-                    );
-                }
-                distinct.first().map(|(f, l)| ((*f).to_string(), *l))
-            };
-            let Some((fdr_file, fdr_lang)) = matched_fdr else {
+            let Some(anchor) = file_anchor else {
                 bail!("no symbols found in '{}'", norm_file);
             };
-            (build_empty_file_target(fdr_file, fdr_lang), Vec::new())
+            (build_empty_file_target(anchor), Vec::new())
         } else {
             let mut ordered = candidate_file_syms.clone();
             ordered.sort_by_key(|s| (s.span.start_line, s.id.as_str()));
@@ -304,44 +417,19 @@ pub fn analyze_blast_radius(
     }
 
     let mut impacts = Vec::new();
-    let mut pending_file_doc_refs = matches!(opts.direction, Direction::Callers | Direction::Both)
-        && target.lang != Language::Markdown
-        && opts.include_docs
-        && opts.cross_lang;
+    let mut file_refs = FileRefs::new(file_refs, &target, opts);
 
     loop {
         let next_is_deeper = queue.front().is_none_or(|(_, dist, _)| *dist > 0);
-        if pending_file_doc_refs && next_is_deeper {
-            // File Anchor Rule (ADR-0004 §2): after expanding all direct hop-1 edges on the code
-            // target(s), surface file-level DocRefs targeting its file at hop 1 with
-            // via_bridge = Some("FileRef:<path>") without shadowing direct symbol DocRefs or
-            // fanning out to sibling symbols. Also runs when seed_ids is empty (e.g. test-only
-            // file with --no-tests, or symbol-less file referenced by docs).
-            pending_file_doc_refs = false;
-            for fdr in &graph.file_doc_refs {
-                if fdr.target_file != target.file {
-                    continue;
-                }
-                let Some(src_sym) = graph.symbols.get(&fdr.from_symbol_id) else {
-                    continue;
-                };
-                if !opts.include_tests && src_sym.is_test {
-                    continue;
-                }
-                if visited.insert((src_sym.id.clone(), "caller")) {
-                    impacts.push(ImpactItem {
-                        hop: 1,
-                        direction: "caller".to_string(),
-                        symbol: src_sym.qualified_name.clone(),
-                        file: src_sym.file.clone(),
-                        lang: src_sym.lang,
-                        span: src_sym.span,
-                        edge_kind: EdgeKind::DocRef,
-                        confidence: fdr.confidence,
-                        cross_lang: true,
-                        via_bridge: Some(format!("FileRef:{}", target.file)),
-                        is_test: src_sym.is_test,
-                    });
+        if !file_refs.callers.is_empty() && next_is_deeper {
+            // Prefer direct symbol evidence, then add file owners at hop 1.
+            // This also handles targets with no seed symbols.
+            for (id, anchor) in file_refs.callers.drain(..) {
+                if let Some(src_sym) = graph.symbols.get(id)
+                    && let Some(impact) = anchor.caller(src_sym, opts)
+                    && visited.insert((src_sym.id.clone(), "caller"))
+                {
+                    impacts.push(impact);
                     queue.push_back((src_sym.id.clone(), 1, "caller"));
                 }
             }
@@ -376,38 +464,12 @@ pub fn analyze_blast_radius(
             }
         }
 
-        // When traversing callees from a Markdown node, also surface file-level FileDocRefs
-        if dir == "callee"
-            && opts.cross_lang
-            && let Some(curr_sym) = graph.symbols.get(&curr_id)
-            && curr_sym.lang == Language::Markdown
-        {
-            for fdr in &graph.file_doc_refs {
-                if !expanded_ids.iter().any(|eid| eid == &fdr.from_symbol_id) {
-                    continue;
-                }
-                let anchor_key = format!("FileRef:{}", fdr.target_file);
-                if visited.insert((anchor_key.clone(), "callee")) {
-                    impacts.push(ImpactItem {
-                        hop: dist + 1,
-                        direction: "callee".to_string(),
-                        symbol: fdr.target_file.clone(),
-                        file: fdr.target_file.clone(),
-                        lang: fdr.target_lang,
-                        span: Span {
-                            start_line: 1,
-                            end_line: 1,
-                        },
-                        edge_kind: EdgeKind::DocRef,
-                        confidence: fdr.confidence,
-                        cross_lang: true,
-                        via_bridge: Some(anchor_key),
-                        is_test: false,
-                    });
-                }
-            }
-        }
         for eid in &expanded_ids {
+            if dir == "callee"
+                && let Some(owner) = graph.symbols.get(eid)
+            {
+                file_refs.visit_callees(owner.id.as_str(), owner.lang, dist + 1, &mut impacts);
+            }
             let edge_indices = if dir == "caller" {
                 graph.incoming.get(eid)
             } else {
@@ -542,42 +604,13 @@ pub(super) fn snapshot_file_symbols<'a>(
     snap: &'a GraphSnapshot,
     norm_file: &str,
 ) -> Result<Vec<(u32, &'a Symbol)>> {
-    let exact_file_syms: Vec<(u32, &Symbol)> = snap
-        .symbols
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.file == norm_file)
-        .map(|(i, s)| (i as u32, s))
-        .collect();
-    let candidate_file_syms: Vec<(u32, &Symbol)> = if !exact_file_syms.is_empty() {
-        exact_file_syms
-    } else {
-        let suffix = format!("/{}", norm_file);
-        let suffix_syms: Vec<(u32, &Symbol)> = snap
-            .symbols
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.file.ends_with(&suffix))
-            .map(|(i, s)| (i as u32, s))
-            .collect();
-        let mut distinct_files: Vec<&str> = suffix_syms
-            .iter()
-            .map(|(_, s)| s.file.as_str())
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        distinct_files.sort_unstable();
-        if distinct_files.len() > 1 {
-            bail!(
-                "ambiguous file path '{}'; matches multiple files: {}",
-                norm_file,
-                distinct_files.join(", ")
-            );
-        }
-        suffix_syms
-    };
-
-    Ok(candidate_file_syms)
+    let (symbols, _) = file_candidates(
+        norm_file,
+        snap.symbols.iter().enumerate().map(|(i, s)| (i as u32, s)),
+        |(_, s)| &s.file,
+        std::iter::empty(),
+    )?;
+    Ok(symbols)
 }
 
 pub(super) fn analyze_grouped_snapshot(
@@ -598,49 +631,34 @@ pub(super) fn analyze_grouped_snapshot(
     let stripped_hash = effective_query.strip_prefix('#').unwrap_or(effective_query);
     let matches_name = exact_symbol_match(effective_query, is_md_query);
 
-    let candidate_file_syms = snapshot_file_symbols(snap, &norm_file)?;
-
+    let file_refs = snap.file_doc_refs.iter().filter_map(|r| {
+        let path = snap.files.get(r.target_file_idx as usize)?;
+        Some((
+            r.from,
+            FileAnchor {
+                path,
+                lang: r.target_lang,
+                is_test: r.target_is_test,
+                confidence: r.confidence,
+            },
+        ))
+    });
+    let (candidate_file_syms, file_anchor) = file_candidates(
+        &norm_file,
+        snap.symbols.iter().enumerate().map(|(i, s)| (i as u32, s)),
+        |(_, s)| &s.file,
+        file_refs.clone().map(|(_, anchor)| anchor),
+    )?;
     let is_code_file_query =
         !is_md_query && (effective_query.is_empty() || effective_query == "<file>");
 
     let (target, target_idx_opt, mut seed_indices): (Symbol, Option<u32>, Vec<u32>) =
         if is_code_file_query {
             if candidate_file_syms.is_empty() {
-                let exact_fdr = snap.file_doc_refs.iter().find(|f| {
-                    snap.files
-                        .get(f.target_file_idx as usize)
-                        .is_some_and(|tf| tf == &norm_file)
-                });
-                let matched_fdr = if let Some(f) = exact_fdr {
-                    snap.files
-                        .get(f.target_file_idx as usize)
-                        .map(|tf| (tf.clone(), f.target_lang))
-                } else {
-                    let suffix = format!("/{}", norm_file);
-                    let mut distinct: Vec<(&str, Language)> = snap
-                        .file_doc_refs
-                        .iter()
-                        .filter_map(|f| {
-                            let tf = snap.files.get(f.target_file_idx as usize)?;
-                            tf.ends_with(&suffix).then_some((tf.as_str(), f.target_lang))
-                        })
-                        .collect();
-                    distinct.sort_by(|a, b| a.0.cmp(b.0));
-                    distinct.dedup_by(|a, b| a.0 == b.0);
-                    if distinct.len() > 1 {
-                        let names: Vec<&str> = distinct.iter().map(|(f, _)| *f).collect();
-                        bail!(
-                            "ambiguous file path '{}'; matches multiple files: {}",
-                            norm_file,
-                            names.join(", ")
-                        );
-                    }
-                    distinct.first().map(|(f, l)| ((*f).to_string(), *l))
-                };
-                let Some((fdr_file, fdr_lang)) = matched_fdr else {
+                let Some(anchor) = file_anchor else {
                     bail!("no symbols found in '{}'", norm_file);
                 };
-                (build_empty_file_target(fdr_file, fdr_lang), None, Vec::new())
+                (build_empty_file_target(anchor), None, Vec::new())
             } else {
                 let mut ordered = candidate_file_syms.clone();
                 ordered.sort_by_key(|(_, s)| (s.span.start_line, s.id.as_str()));
@@ -716,7 +734,6 @@ pub(super) fn analyze_grouped_snapshot(
     const DIR_CALLER: u8 = 0;
     const DIR_CALLEE: u8 = 1;
     let mut visited: FxHashSet<(u32, u8)> = FxHashSet::default();
-    let mut visited_file_refs: FxHashSet<u32> = FxHashSet::default();
 
     if target.lang == Language::Markdown {
         match target.kind {
@@ -767,43 +784,20 @@ pub(super) fn analyze_grouped_snapshot(
     }
 
     let mut impacts = Vec::new();
-    let mut pending_file_doc_refs = need_callers
-        && target.lang != Language::Markdown
-        && opts.include_docs
-        && opts.cross_lang;
+    let mut file_refs = FileRefs::new(file_refs, &target, opts);
 
     loop {
         let next_is_deeper = queue.front().is_none_or(|(_, dist, _)| *dist > 0);
-        if pending_file_doc_refs && next_is_deeper {
-            pending_file_doc_refs = false;
-            for fdr in &snap.file_doc_refs {
-                let Some(target_file) = snap.files.get(fdr.target_file_idx as usize) else {
-                    continue;
-                };
-                if target_file != &target.file {
-                    continue;
-                }
-                let Some(src_sym) = snap.symbols.get(fdr.from as usize) else {
-                    continue;
-                };
-                if !opts.include_tests && src_sym.is_test {
-                    continue;
-                }
-                if visited.insert((fdr.from, DIR_CALLER)) {
-                    impacts.push(ImpactItem {
-                        hop: 1,
-                        direction: "caller".to_string(),
-                        symbol: src_sym.qualified_name.clone(),
-                        file: src_sym.file.clone(),
-                        lang: src_sym.lang,
-                        span: src_sym.span,
-                        edge_kind: EdgeKind::DocRef,
-                        confidence: fdr.confidence,
-                        cross_lang: true,
-                        via_bridge: Some(format!("FileRef:{}", target.file)),
-                        is_test: src_sym.is_test,
-                    });
-                    queue.push_back((fdr.from, 1, DIR_CALLER));
+        if !file_refs.callers.is_empty() && next_is_deeper {
+            // Prefer direct symbol evidence, then add file owners at hop 1.
+            // This also handles targets with no seed symbols.
+            for (id, anchor) in file_refs.callers.drain(..) {
+                if let Some(src_sym) = snap.symbols.get(id as usize)
+                    && let Some(impact) = anchor.caller(src_sym, opts)
+                    && visited.insert((id, DIR_CALLER))
+                {
+                    impacts.push(impact);
+                    queue.push_back((id, 1, DIR_CALLER));
                 }
             }
         }
@@ -837,37 +831,11 @@ pub(super) fn analyze_grouped_snapshot(
             }
         }
 
-        if dir == DIR_CALLEE && opts.cross_lang && curr_sym.lang == Language::Markdown {
-            for fdr in &snap.file_doc_refs {
-                if !expanded_ids.contains(&fdr.from) {
-                    continue;
-                }
-                if visited_file_refs.insert(fdr.target_file_idx) {
-                    let Some(target_file) = snap.files.get(fdr.target_file_idx as usize) else {
-                        continue;
-                    };
-                    impacts.push(ImpactItem {
-                        hop: dist + 1,
-                        direction: "callee".to_string(),
-                        symbol: target_file.clone(),
-                        file: target_file.clone(),
-                        lang: fdr.target_lang,
-                        span: Span {
-                            start_line: 1,
-                            end_line: 1,
-                        },
-                        edge_kind: EdgeKind::DocRef,
-                        confidence: fdr.confidence,
-                        cross_lang: true,
-                        via_bridge: Some(format!("FileRef:{}", target_file)),
-                        is_test: false,
-                    });
-                }
-            }
-        }
-
         let dir_str = if dir == DIR_CALLER { "caller" } else { "callee" };
         for &eid in &expanded_ids {
+            if dir == DIR_CALLEE {
+                file_refs.visit_callees(eid, curr_sym.lang, dist + 1, &mut impacts);
+            }
             let mut merged = Vec::new();
             let edge_indices = if dir == DIR_CALLER {
                 let direct = &incoming[eid as usize];

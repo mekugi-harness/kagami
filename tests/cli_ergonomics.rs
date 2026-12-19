@@ -306,6 +306,144 @@ fn test_app_caller() {
 }
 
 #[test]
+fn rust_include_callers_follow_scope_filters_and_warm_edits() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let cache = TempDir::new().unwrap();
+    git(root, &["init", "-q"]);
+    write_file(
+        root,
+        ".kagami.toml",
+        "test_paths = ['src/mock.js']\nignore = ['src/ignored.js']\n",
+    );
+    write_file(
+        root,
+        "src/utils.js",
+        "function edit() {}\nfunction sibling() {}\n",
+    );
+    write_file(root, "src/another.js", "function other() {}\n");
+    write_file(root, "src/mock.js", "function helper() {}\n");
+    write_file(root, "src/ignored.js", "function ignored() {}\n");
+    write_file(root, "src/data.bin", "bytes");
+    write_file(
+        root,
+        "src/globals.rs",
+        r##"fn install_globals() {
+    let _ = concat!("", include_str!("utils.js"), include_str!("./utils.js"));
+    let _ = include_str!("mock.js");
+    let _ = include_str!("ignored.js");
+    let _ = include_bytes!("data.bin");
+}
+static BYTES: &[u8] = std::r#include_bytes![
+    /* path */ r#"utils.js"#,
+];
+#[test]
+fn also_embeds() { let _ = include_str!("utils.js"); }
+fn start() { install_globals(); }
+"##,
+    );
+    let replay = r#"fn install_prefix_hooks() { let _ = concat!("", include_str!("utils.js")); }"#;
+    write_file(root, "src/replay.rs", replay);
+    write_file(root, "guide.md", "[Utilities](src/utils.js)\n");
+
+    let blast = |file: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_kagami"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .arg("--root")
+            .arg(root)
+            .arg("--cache-dir")
+            .arg(cache.path())
+            .args(["blast-radius", file, "--format", "json"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let query = |file, args: &[&str]| -> serde_json::Value {
+        let result = blast(file, args);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        serde_json::from_slice(&result.stdout).unwrap()
+    };
+    let callers = |extra: &[&str]| {
+        let mut args = vec!["--direction", "callers", "--no-docs"];
+        args.extend_from_slice(extra);
+        query("src/utils.js", &args)
+    };
+    let cold = callers(&[]);
+    assert_eq!(cold["target"]["name"], "<file>");
+    let rows = cold["impacts"].as_array().unwrap();
+    assert_eq!(rows.len(), 5, "{cold}");
+    for (row, (file, name)) in rows.iter().zip([
+        ("src/globals.rs", "install_globals"),
+        ("src/globals.rs", "BYTES"),
+        ("src/globals.rs", "also_embeds"),
+        ("src/replay.rs", "install_prefix_hooks"),
+    ]) {
+        assert_eq!(row["file"], file);
+        assert_eq!(row["symbol"], name);
+        assert_eq!(row["hop"], 1);
+        assert_eq!(row["direction"], "caller");
+        assert_eq!(row["edge_kind"], "imports");
+        assert_eq!(row["confidence"], "exact");
+        assert_eq!(row["via_bridge"], "FileRef:src/utils.js");
+        assert_eq!(row["cross_lang"], true);
+    }
+    assert_eq!(rows[4]["symbol"], "start");
+    assert_eq!(rows[4]["hop"], 2);
+    assert_eq!(cold, callers(&[]));
+    assert_eq!(cold, callers(&["--no-cache"]));
+    assert_eq!(cold, callers(&["--path", "src"]));
+    assert_eq!(
+        callers(&["--no-cross-lang"])["impacts"],
+        serde_json::json!([])
+    );
+    let scoped = callers(&[
+        "--depth",
+        "1",
+        "--no-tests",
+        "--path",
+        "src/globals.rs",
+        "src/utils.js",
+    ]);
+    assert_eq!(scoped["impacts"], serde_json::json!([rows[0], rows[1]]));
+
+    let named = query("src/utils.js", &["edit", "--direction", "callers"]);
+    let named_rows = named["impacts"].as_array().unwrap();
+    assert_eq!(named_rows[0]["file"], "guide.md");
+    assert_eq!(named_rows[0]["edge_kind"], "doc_ref");
+    assert_eq!(&named_rows[1..], rows);
+    let outgoing = query(
+        "src/globals.rs",
+        &["install_globals", "--direction", "callees", "--no-tests"],
+    );
+    let files = outgoing["impacts"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{outgoing}");
+    assert_eq!(files[0]["symbol"], "src/utils.js");
+    assert_eq!(files[0]["edge_kind"], "imports");
+    assert_eq!(files[0]["via_bridge"], "FileRef:src/utils.js");
+    assert_eq!(blast("src/data.bin", &[]).status.code(), Some(2));
+
+    write_file(
+        root,
+        "src/replay.rs",
+        &replay.replace("utils.js", "another.js"),
+    );
+    let old = callers(&[]);
+    assert_eq!(
+        old["impacts"],
+        serde_json::json!([rows[0], rows[1], rows[2], rows[4]])
+    );
+    let new = query("src/another.js", &["--direction", "callers"]);
+    assert_eq!(new["impacts"].as_array().unwrap().len(), 1);
+    assert_eq!(new["impacts"][0]["symbol"], "install_prefix_hooks");
+    assert_eq!(new["impacts"][0]["via_bridge"], "FileRef:src/another.js");
+}
+
+#[test]
 fn test_multi_value_path_flag_across_subcommands() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();

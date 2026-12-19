@@ -143,6 +143,11 @@ impl QueryGraph {
                         sym.is_test = true;
                     }
                 }
+                for anchor in &mut snap.graph.file_doc_refs {
+                    if let Some(path) = snap.graph.files.get(anchor.target_file_idx as usize) {
+                        anchor.target_is_test |= test_paths.is_match(path);
+                    }
+                }
             }
         }
     }
@@ -212,6 +217,7 @@ pub struct CodeGraph {
     pub incoming: HashMap<String, Vec<usize>>,
     pub interface_impls: Vec<InterfaceImpl>,
     pub unresolved_doc_links: Vec<UnresolvedDocLink>,
+    /// File anchors for Markdown links and Rust includes of indexed code.
     pub file_doc_refs: Vec<FileDocRef>,
     pub watched_paths: Vec<(String, bool)>,
     pub go_build_tagged_files: HashSet<String>,
@@ -809,6 +815,9 @@ impl CodeGraph {
             if test_paths.is_match(&sym.file) {
                 sym.is_test = true;
             }
+        }
+        for anchor in &mut self.file_doc_refs {
+            anchor.target_is_test |= test_paths.is_match(&anchor.target_file);
         }
         for ext in &mut self.extracts {
             if test_paths.is_match(&ext.file) {

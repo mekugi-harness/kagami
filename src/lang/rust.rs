@@ -19,6 +19,7 @@ struct RustExtractCtx<'a> {
     pkg: &'a str,
     imports: Vec<String>,
     symbols: Vec<Symbol>,
+    includes: Vec<(usize, MarkdownImportRef)>,
     refs: Vec<RawRef>,
     bridges: Vec<BridgeHint>,
     ir_funcs: Vec<IrFunc>,
@@ -38,6 +39,24 @@ struct RustExtractCtx<'a> {
     symbol_mod_scopes: HashMap<String, String>,
     mod_dir_scopes: Vec<(String, bool)>,
     control: ParseControl<'a>,
+}
+
+impl RustExtractCtx<'_> {
+    // Bind includes by byte range so adjacent items on the same line stay
+    // distinct. Fields and variants can refine their container's ownership.
+    fn bind_includes(&mut self, item: Node<'_>, attrs: &[Node<'_>], id: &str) {
+        if self.includes.is_empty() {
+            return;
+        }
+        let start = attrs.first().unwrap_or(&item).start_byte();
+        let first = self.includes.partition_point(|(offset, _)| *offset < start);
+        for (offset, import) in &mut self.includes[first..] {
+            if *offset >= item.end_byte() {
+                break;
+            }
+            import.from_symbol_id = Some(id.to_string());
+        }
+    }
 }
 
 /// Lexical scope stack for Rust local variables and inferred receiver chains.
@@ -166,6 +185,7 @@ pub fn extract_with_control(
         pkg: &pkg,
         imports: Vec::new(),
         symbols: Vec::new(),
+        includes: extract_rust_includes(tree.root_node(), src),
         refs: Vec::new(),
         bridges: Vec::new(),
         ir_funcs: Vec::new(),
@@ -202,7 +222,21 @@ pub fn extract_with_control(
         return Err(CancelledError.into());
     }
 
-    let md_imports = extract_rust_md_imports(tree.root_node(), src, &ctx.symbols);
+    let md_imports = ctx
+        .includes
+        .into_iter()
+        .filter_map(|(_, mut import)| {
+            if import.from_symbol_id.is_none() {
+                // Preserve the existing document owner for crate-level doc attributes.
+                if !super::is_markdown_path(&import.raw_path) {
+                    return None;
+                }
+                import.from_symbol_id =
+                    super::find_enclosing_or_next_symbol(&ctx.symbols, import.line);
+            }
+            Some(import)
+        })
+        .collect();
     Ok(FileExtract {
         file: rel_path.to_string(),
         lang: Language::Rust,
@@ -240,22 +274,18 @@ pub fn extract_with_control(
     })
 }
 
-fn extract_rust_md_imports(
-    root: Node<'_>,
-    src: &str,
-    symbols: &[Symbol],
-) -> Vec<MarkdownImportRef> {
+fn extract_rust_includes(root: Node<'_>, src: &str) -> Vec<(usize, MarkdownImportRef)> {
     let mut out = Vec::new();
     // Locate candidates cheaply, then check the parsed tokens. Nested macro
     // calls inside another macro's token tree have no macro_invocation node.
-    for (start, prefix) in src.match_indices("include_") {
+    for (start, prefix) in src.match_indices("include") {
         let Some(name) = root.descendant_for_byte_range(start, start + prefix.len()) else {
             continue;
         };
         if name.kind() != "identifier"
             || !matches!(
                 node_text(name, src).trim_start_matches("r#"),
-                "include_str" | "include_bytes"
+                "include" | "include_str" | "include_bytes"
             )
         {
             continue;
@@ -271,27 +301,38 @@ fn extract_rust_md_imports(
         let (Some(bang), Some(args)) = (tokens.next(), tokens.next()) else {
             continue;
         };
-        if bang.kind() != "!" || args.kind() != "token_tree" {
+        if bang.kind() != "!" || args.kind() != "token_tree" || args.has_error() {
             continue;
         }
         let mut cursor = args.walk();
-        let mut values = args.named_children(&mut cursor).filter(|n| !n.is_extra());
-        let (Some(literal), None) = (values.next(), values.next()) else {
+        // Only the opening delimiter, one string, an optional trailing
+        // comma and the closing delimiter are allowed. Check punctuation too.
+        let mut values = args
+            .children(&mut cursor)
+            .filter(|n| !n.is_extra())
+            .skip(1)
+            .peekable();
+        let Some(literal) = values.next() else {
             continue;
         };
-        if !matches!(literal.kind(), "string_literal" | "raw_string_literal") {
+        values.next_if(|n| n.kind() == ",");
+        if values.count() != 1 || !matches!(literal.kind(), "string_literal" | "raw_string_literal")
+        {
             continue;
         }
-        let raw_path = strip_rust_string_literal(node_text(literal, src));
-        if super::is_markdown_path(raw_path) {
-            let line = name.start_position().row + 1;
-            out.push(MarkdownImportRef {
-                from_symbol_id: super::find_enclosing_or_next_symbol(symbols, line),
-                raw_path: raw_path.to_string(),
-                line,
-                confidence: Confidence::Exact,
-            });
+        let text = node_text(literal, src);
+        if !text.starts_with(['"', 'r']) || text.contains('\\') {
+            continue;
         }
+        out.push((
+            start,
+            MarkdownImportRef {
+                from_symbol_id: None,
+                raw_path: strip_rust_string_literal(text).to_string(),
+                line: name.start_position().row + 1,
+                confidence: Confidence::Exact,
+            },
+        ));
     }
     out
 }
@@ -1627,6 +1668,7 @@ fn walk_rust_items(
                         ctx.symbol_mod_scopes
                             .insert(id.clone(), mod_path.to_string());
                     }
+                    ctx.bind_includes(child, &attrs, &id);
                     ctx.symbols.push(Symbol {
                         id: id.clone(),
                         name: macro_sym_name.clone(),
@@ -1706,6 +1748,7 @@ fn walk_rust_items(
                                 ctx.symbol_mod_scopes
                                     .insert(inv_id.clone(), mod_path.to_string());
                             }
+                            ctx.bind_includes(mcall, &attrs, &inv_id);
                             ctx.symbols.push(Symbol {
                                 id: inv_id.clone(),
                                 name: inv_name.clone(),
@@ -1779,6 +1822,7 @@ fn walk_rust_items(
                             ctx.symbol_mod_scopes
                                 .insert(id.clone(), mod_path.to_string());
                         }
+                        ctx.bind_includes(child, &attrs, &id);
                         ctx.symbols.push(Symbol {
                             id: id.clone(),
                             name,
@@ -1860,6 +1904,7 @@ fn walk_rust_items(
                             .insert(id.clone(), mod_path.to_string());
                     }
                     collected_methods.push(id.clone());
+                    ctx.bind_includes(child, &attrs, &id);
                     ctx.symbols.push(Symbol {
                         id: id.clone(),
                         name: name.clone(),
@@ -2016,6 +2061,7 @@ fn walk_rust_items(
                         ctx.symbol_mod_scopes
                             .insert(id.clone(), mod_path.to_string());
                     }
+                    ctx.bind_includes(child, &attrs, &id);
                     ctx.symbols.push(Symbol {
                         id: id.clone(),
                         name: name.clone(),
@@ -2261,6 +2307,7 @@ fn emit_rust_struct_field_symbols(
                         .insert(id.clone(), mod_path.to_string());
                 }
                 let vis = min_visibility(container_vis, rust_visibility(ch, ctx.src));
+                ctx.bind_includes(ch, &attrs, &id);
                 ctx.symbols.push(Symbol {
                     id,
                     name: fname.to_string(),
@@ -2341,6 +2388,7 @@ fn emit_rust_enum_variant_symbols(
                     ctx.symbol_mod_scopes
                         .insert(id.clone(), mod_path.to_string());
                 }
+                ctx.bind_includes(ch, &attrs, &id);
                 ctx.symbols.push(Symbol {
                     id,
                     name: vname.to_string(),

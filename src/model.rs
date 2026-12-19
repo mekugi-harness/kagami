@@ -326,7 +326,7 @@ pub struct FileExtract {
     /// Canonicalized Markdown prose units (Document + Sections) for `kagami similar`.
     #[serde(default)]
     pub doc_units: Vec<DocUnit>,
-    /// Code -> Markdown reverse imports/embeds (`include_str!`, `//go:embed`, TS/Svelte imports, shell/just args).
+    /// Code imports of Markdown files and literal Rust includes of indexed code.
     #[serde(default)]
     pub md_imports: Vec<MarkdownImportRef>,
 }
@@ -389,11 +389,15 @@ pub struct UnresolvedDocLink {
     pub confidence: Confidence,
 }
 
+/// A file-level reference. Markdown owners supply a DocRef and Rust
+/// owners supply an Imports dependency without marking any symbols live.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FileDocRef {
     pub from_symbol_id: String,
     pub target_file: String,
     pub target_lang: Language,
+    #[serde(default)]
+    pub target_is_test: bool,
     pub line: usize,
     pub confidence: Confidence,
 }
