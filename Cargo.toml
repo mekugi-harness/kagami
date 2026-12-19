@@ -1,6 +1,6 @@
 [package]
 name = "kagami"
-version = "0.12.3"
+version = "0.12.4"
 edition = "2024"
 description = "Polyglot code-graph & canonical-IR analyzer (blast-radius, dead code, structural similarity)"
 
