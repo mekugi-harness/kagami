@@ -101,7 +101,7 @@ explanations also include `confidence`.
 The following options apply to `dead`.
 
 - `--scope <prod|all>`: `prod` excludes test callers from keeping production code alive (default: `prod`); `all` treats tests as live roots.
-- `--lang <go,rust,ts,js,svelte,just,sh,md>`: Restrict reported symbols to selected languages (passing `md` auto-enables `--kinds docs` when `--kinds` is omitted).
+- `--lang <go,rust,ts,js,svelte,just,sh,md,php,swift>`: Restrict reported symbols to selected languages (passing `md` auto-enables `--kinds docs` when `--kinds` is omitted).
 - `--allowlist <path>`: Allowlist file (auto-detects `.deadcode-allowlist` at the effective repo root if present; when re-rooted to a nested worktree or submodule, an explicit relative `--allowlist` that exists under the original `--root` takes precedence before falling back to the nested root).
 - `--no-clusters` hides `unreachable_cluster` findings. An explanation for
   such a symbol reports `excluded` with reason `no_clusters`.
@@ -111,7 +111,7 @@ The following options apply to `dead`.
 
 ### 3. `kagami similar`
 Returns a JSON array or Markdown table of structurally similar functions/recipes, duplicated Markdown sections/documents, and duplicated fenced code blocks.
-- `--lang <go,rust,ts,js,svelte,just,sh,md>`: Restrict compared units to selected languages (default: all indexed languages, including Markdown).
+- `--lang <go,rust,ts,js,svelte,just,sh,md,php,swift>`: Restrict compared units to selected languages (default: all indexed languages, including Markdown).
 - `--no-docs`: Exclude Markdown prose sections and fenced code blocks from similarity comparison.
 - `--no-tests`: Exclude test functions and `.kagami.toml` `test_paths` files from similarity comparison.
 - `--min-similarity <0.0-1.0>`: Minimum similarity score (default: `0.85`).

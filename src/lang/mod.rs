@@ -2,6 +2,7 @@ pub mod bash;
 pub mod go;
 pub mod justfile;
 pub mod markdown;
+mod php_swift;
 pub mod rust;
 pub mod svelte;
 pub mod ts_js;
@@ -176,6 +177,9 @@ pub fn extract_file_with_options(
         return Err(CancelledError.into());
     }
     let mut ext = match lang {
+        Language::Php | Language::Swift => {
+            php_swift::extract(rel_path, src, blake3_hex, lang, control)
+        }
         Language::Go => go::extract_with_control(rel_path, src, blake3_hex, control),
         Language::Rust => rust::extract_with_control(rel_path, src, blake3_hex, control),
         Language::TypeScript => {
@@ -218,9 +222,14 @@ pub fn is_generated_source(rel_path: &str, lang: Language, src: &str) -> bool {
 
     let allows_c_comments = matches!(
         lang,
-        Language::Go | Language::Rust | Language::TypeScript | Language::JavaScript
+        Language::Go
+            | Language::Rust
+            | Language::TypeScript
+            | Language::JavaScript
+            | Language::Php
+            | Language::Swift
     );
-    let allows_hash_comments = matches!(lang, Language::Bash | Language::Just);
+    let allows_hash_comments = matches!(lang, Language::Bash | Language::Just | Language::Php);
     let allows_html_comments = matches!(lang, Language::Svelte | Language::Markdown);
 
     let mut header_comments = String::new();
@@ -252,7 +261,7 @@ pub fn is_generated_source(rel_path: &str, lang: Language, src: &str) -> bool {
         bytes_seen += slice.len().saturating_add(1);
 
         let trimmed = slice.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || (!saw_non_empty && lang == Language::Php && trimmed == "<?php") {
             continue;
         }
         if in_yaml_frontmatter {
@@ -372,7 +381,7 @@ pub fn make_symbol_id(file: &str, qualified_name: &str, start_line: usize) -> St
     format!("{}::{}@{}", file, qualified_name, start_line)
 }
 
-pub fn node_text<'a>(node: Node<'a>, src: &'a str) -> &'a str {
+pub fn node_text<'a>(node: Node<'_>, src: &'a str) -> &'a str {
     node.utf8_text(src.as_bytes()).unwrap_or("")
 }
 

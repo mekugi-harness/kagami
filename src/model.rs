@@ -14,6 +14,8 @@ pub enum Language {
     Bash,
     JsonSchema,
     Markdown,
+    Php,
+    Swift,
 }
 
 impl Language {
@@ -28,6 +30,8 @@ impl Language {
             Language::Bash => "sh",
             Language::JsonSchema => "json-schema",
             Language::Markdown => "md",
+            Language::Php => "php",
+            Language::Swift => "swift",
         }
     }
 
@@ -42,6 +46,8 @@ impl Language {
             "sh" | "bash" | "shell" => Some(Language::Bash),
             "json" | "json-schema" => Some(Language::JsonSchema),
             "md" | "markdown" => Some(Language::Markdown),
+            "php" => Some(Language::Php),
+            "swift" => Some(Language::Swift),
             _ => None,
         }
     }

@@ -987,8 +987,28 @@ fn extract_fenced_code_block(
                 }
             }
         }
-        "rust" | "rs" | "go" | "ts" | "tsx" | "typescript" | "js" | "jsx" | "javascript" => {
+        "php" | "swift" | "rust" | "rs" | "go" | "ts" | "tsx" | "typescript" | "js" | "jsx"
+        | "javascript" => {
             let (fence_lang, sub_res) = match lang_lower.as_str() {
+                "php" | "swift" => {
+                    let lang = if lang_lower == "php" {
+                        Language::Php
+                    } else {
+                        Language::Swift
+                    };
+                    // Keep the first source line unchanged for fence spans.
+                    let prefixed;
+                    let body = if lang == Language::Php && !body.trim_start().starts_with("<?") {
+                        prefixed = format!("<?php {body}");
+                        &prefixed
+                    } else {
+                        body
+                    };
+                    (
+                        lang,
+                        super::php_swift::extract(rel_path, body, String::new(), lang, control),
+                    )
+                }
                 "rust" | "rs" => (
                     Language::Rust,
                     rust::extract_with_control(rel_path, body, String::new(), control),
@@ -1196,6 +1216,15 @@ fn lower_statement_only_code_fence(
     control: ParseControl<'_>,
 ) -> Result<Option<IrFunc>> {
     let wrapped = match lang {
+        Language::Swift => format!("func __kagami_fence__() {{\n{body}\n}}"),
+        Language::Php => format!(
+            "<?php function __kagami_fence__() {{\n{}\n}}",
+            body.trim_start()
+                .strip_prefix("<?php")
+                .unwrap_or(body)
+                .trim_end()
+                .trim_end_matches("?>")
+        ),
         Language::Rust => format!("fn __kagami_fence__() {{\n{}\n}}\n", body),
         Language::Go => format!("package main\nfunc __kagami_fence__() {{\n{}\n}}\n", body),
         Language::TypeScript | Language::JavaScript => {
@@ -1204,6 +1233,9 @@ fn lower_statement_only_code_fence(
         _ => return Ok(None),
     };
     let sub_res = match lang {
+        Language::Swift | Language::Php => {
+            super::php_swift::extract(rel_path, &wrapped, String::new(), lang, control)
+        }
         Language::Rust => rust::extract_with_control(rel_path, &wrapped, String::new(), control),
         Language::Go => go::extract_with_control(rel_path, &wrapped, String::new(), control),
         Language::TypeScript => {

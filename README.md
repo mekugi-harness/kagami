@@ -4,8 +4,15 @@ Polyglot static analysis CLI and Rust library for **cross-language blast
 radius**, **dead-code reachability**, and **canonical-IR structural
 similarity**.
 
-Supports Go, Rust, JavaScript/TypeScript (including JSX/TSX), Svelte,
+Supports Go, Rust, JavaScript/TypeScript (including JSX/TSX), Svelte, PHP, Swift,
 `justfile`, Bash/POSIX shell scripts, and Markdown (`.md`/`.markdown`).
+
+PHP (`.php`, `.phtml`) and Swift (`.swift`) are parsed offline, including in
+the in-memory library. PHP follows namespaced functions, imports, and calls
+through known receiver types. Swift understands types, protocols, extensions,
+and SwiftPM source/test modules. Both lower function bodies to the shared
+similarity IR. Dynamic PHP calls and unknown receiver methods are not guessed;
+Swift overload candidates are heuristic, not compiler type-checking.
 
 ## Installation
 

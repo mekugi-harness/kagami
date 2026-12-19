@@ -1121,8 +1121,20 @@ impl CodeGraph {
             &mut seen_go_mod_watched,
         );
 
+        let mut native_qnames: HashMap<(Language, String), Vec<String>> = HashMap::new();
         for ext in &extracts {
             for sym in &ext.symbols {
+                if matches!(sym.lang, Language::Php | Language::Swift) {
+                    let key = native_name_key(
+                        sym.lang,
+                        &sym.qualified_name,
+                        sym.kind == SymbolKind::Field,
+                    );
+                    native_qnames
+                        .entry((sym.lang, key))
+                        .or_default()
+                        .push(sym.id.clone());
+                }
                 if matches!(sym.kind, SymbolKind::Field | SymbolKind::Variant) {
                     continue;
                 }
@@ -1350,6 +1362,7 @@ impl CodeGraph {
                             &by_pkg_name,
                             &by_lang_name,
                             &by_lang_qname,
+                            &native_qnames,
                             &go_index,
                             &rust_index,
                             &ts_index,
@@ -3377,6 +3390,17 @@ fn resolve_typed_field(
     None
 }
 
+// PHP class, namespace, function and method names are ASCII case-insensitive.
+fn native_name_key(lang: Language, name: &str, field: bool) -> String {
+    if lang != Language::Php {
+        return name.into();
+    }
+    if field && let Some((owner, property)) = name.rsplit_once("::") {
+        return format!("{}::{property}", owner.to_ascii_lowercase());
+    }
+    name.to_ascii_lowercase()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_ref(
     ext: &FileExtract,
@@ -3390,6 +3414,7 @@ fn resolve_ref(
     by_pkg_name: &HashMap<(Language, &str, &str), Vec<String>>,
     by_lang_name: &HashMap<(Language, &str), Vec<String>>,
     by_lang_qname: &HashMap<(Language, &str), Vec<String>>,
+    native_qnames: &HashMap<(Language, String), Vec<String>>,
     go_index: &GoTypeIndex<'_>,
     rust_index: &RustTypeIndex<'_>,
     ts_index: &TsClassIndex,
@@ -3405,6 +3430,65 @@ fn resolve_ref(
         return vec![(r.target_name.clone(), Confidence::Resolved)];
     }
 
+    if matches!(ext.lang, Language::Php | Language::Swift) {
+        // Frontends emit qualified lexical targets and, only where the
+        // language allows it, a fallback (PHP global function / Swift module).
+        for name in std::iter::once(&r.target_name).chain(r.qualifier.iter()) {
+            let Some(ids) = native_qnames.get(&(
+                ext.lang,
+                native_name_key(ext.lang, name, r.kind == EdgeKind::FieldRead),
+            )) else {
+                continue;
+            };
+            let candidates: Vec<_> = ids
+                .iter()
+                .filter(|id| {
+                    let s = &symbols[*id];
+                    let visible = ext.lang != Language::Swift
+                        || s.file == ext.file
+                        || (s.visibility != Visibility::Private
+                            && (ext.package_or_module == s.package_or_module
+                                || (s.visibility == Visibility::Public
+                                    && ext.imports.contains(&s.package_or_module))));
+                    visible
+                        && match r.kind {
+                            EdgeKind::Calls => {
+                                matches!(s.kind, SymbolKind::Function | SymbolKind::Method)
+                                    || (ext.lang == Language::Swift
+                                        && matches!(
+                                            s.kind,
+                                            SymbolKind::Type
+                                                | SymbolKind::Struct
+                                                | SymbolKind::Enum
+                                        ))
+                            }
+                            EdgeKind::FieldRead => s.kind == SymbolKind::Field,
+                            EdgeKind::TypeRef | EdgeKind::Implements => matches!(
+                                s.kind,
+                                SymbolKind::Type
+                                    | SymbolKind::Trait
+                                    | SymbolKind::Struct
+                                    | SymbolKind::Enum
+                                    | SymbolKind::Interface
+                            ),
+                            _ => false,
+                        }
+                })
+                .collect();
+            if !candidates.is_empty() {
+                let confidence = if candidates.len() == 1 {
+                    Confidence::Resolved
+                } else {
+                    Confidence::Heuristic
+                };
+                return candidates
+                    .into_iter()
+                    .map(|id| (id.clone(), confidence))
+                    .collect();
+            }
+        }
+        return Vec::new();
+    }
     if ext.lang == Language::Rust && r.kind == EdgeKind::VariantConstruct {
         let caller_is_test = symbols
             .get(&r.from_symbol_id)

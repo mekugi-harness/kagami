@@ -176,7 +176,7 @@ enum Commands {
         /// Reachability scope (prod excludes test callers)
         #[arg(long, value_enum, default_value = "prod")]
         scope: CliDeadScope,
-        /// Comma-separated language filter (go,rust,ts,js,svelte,just,sh,md)
+        /// Comma-separated language filter (go,rust,ts,js,svelte,just,sh,md,php,swift)
         #[arg(long)]
         lang: Option<String>,
         /// Explicit allowlist path (defaults to .deadcode-allowlist if present)
@@ -197,7 +197,7 @@ enum Commands {
     },
     /// Return a JSON/Markdown table of structurally similar functions via canonical IR
     Similar {
-        /// Comma-separated language filter (go,rust,ts,js,svelte,just,sh,md)
+        /// Comma-separated language filter (go,rust,ts,js,svelte,just,sh,md,php,swift)
         #[arg(long)]
         lang: Option<String>,
         /// Exclude Markdown prose sections and fenced code blocks
