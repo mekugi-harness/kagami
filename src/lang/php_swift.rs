@@ -13,6 +13,7 @@ use std::{
 };
 use tree_sitter::{Node, Parser};
 
+use std::rc::Rc;
 mod ir;
 
 fn children(n: Node<'_>) -> impl Iterator<Item = Node<'_>> {
@@ -78,6 +79,7 @@ pub(super) fn extract(
         test,
         control,
         module: &package,
+        bases: HashMap::new(),
         ids: HashSet::new(),
         symbols: Vec::new(),
         refs: Vec::new(),
@@ -105,6 +107,7 @@ pub(super) fn extract(
         refs,
         ir_funcs,
         imports,
+        bases,
         ..
     } = state;
     Ok(FileExtract {
@@ -120,7 +123,7 @@ pub(super) fn extract(
         bridges: vec![],
         ir_funcs,
         interface_methods: std::collections::HashMap::new(),
-        embedded_types: std::collections::HashMap::new(),
+        embedded_types: bases,
         struct_fields: std::collections::HashMap::new(),
         func_return_types: std::collections::HashMap::new(),
         trait_impls: Vec::new(),
@@ -153,7 +156,7 @@ struct Scope {
     in_func: bool,
     types: HashMap<String, String>,
     // PHP aliases have separate function/type namespaces.
-    aliases: HashMap<(bool, String), String>,
+    aliases: Rc<HashMap<(bool, String), String>>,
 }
 impl Scope {
     fn php_name(&self, raw: &str, func: bool) -> String {
@@ -186,6 +189,7 @@ struct Extractor<'a> {
     test: bool,
     module: &'a str,
     control: ParseControl<'a>,
+    bases: HashMap<String, Vec<String>>,
     ids: HashSet<String>,
     symbols: Vec<Symbol>,
     refs: Vec<RawRef>,
@@ -281,7 +285,7 @@ impl Extractor<'_> {
                     )
                 } else {
                     s.ns = ns;
-                    s.aliases.clear();
+                    s.aliases = Rc::default();
                 }
             } else if c.kind() == "namespace_use_declaration" {
                 let prefix = children(c)
@@ -309,7 +313,7 @@ impl Extractor<'_> {
                             .iter()
                             .filter_map(|x| field(*x, "type"))
                             .any(|x| self.txt(x) == "function");
-                        s.aliases.insert((func, alias), full);
+                        Rc::make_mut(&mut s.aliases).insert((func, alias), full);
                     }
                 }
             } else {
@@ -423,14 +427,14 @@ impl Extractor<'_> {
                     raw.clone()
                 };
                 let vis = visibility(n, self.src, php);
-                let parent_main = !php
+                let main_type =
+                    !php && kind == "class_declaration" && has_main_attribute(n, self.src);
+                let main_method = !php
                     && raw == "main"
-                    && n.parent().and_then(|p| p.parent()).is_some_and(|ty| {
-                        children(ty)
-                            .filter(|m| m.kind() == "modifiers")
-                            .any(|m| children(m).any(|a| self.txt(a) == "@main"))
-                    });
-                let id = self.declare(n, &raw, &q, k, vis, parent_main);
+                    && n.parent()
+                        .and_then(|p| p.parent())
+                        .is_some_and(|p| has_main_attribute(p, self.src));
+                let id = self.declare(n, &raw, &q, k, vis, main_type || main_method);
                 let mut inner = s.clone();
                 inner.owner = id.clone();
                 if matches!(k, SymbolKind::Method | SymbolKind::Function) {
@@ -492,6 +496,9 @@ impl Extractor<'_> {
                     } else {
                         None
                     };
+                    if let Some(base) = &inner.parent_type {
+                        self.bases.insert(inner.owner.clone(), vec![base.clone()]);
+                    }
                 }
                 self.sequence(n, &mut inner);
                 return;
@@ -684,6 +691,11 @@ impl Extractor<'_> {
 }
 // The Swift grammar can attach a trailing call suffix to the whole binary
 // expression (e.g. a() + b()). Parenthesized callable expressions remain distinct.
+fn has_main_attribute(n: Node<'_>, src: &str) -> bool {
+    children(n)
+        .filter(|m| m.kind() == "modifiers")
+        .any(|m| children(m).any(|a| node_text(a, src) == "@main"))
+}
 fn swift_callee(mut n: Node<'_>) -> Node<'_> {
     while field(n, "op").is_some()
         && let Some(rhs) = field(n, "rhs")
@@ -711,15 +723,12 @@ fn parameters(n: Node<'_>, php: bool) -> Vec<Node<'_>> {
 }
 fn visibility(n: Node<'_>, src: &str, php: bool) -> Visibility {
     let vis = children(n)
-        .flat_map(|x| {
-            if x.kind() == "modifiers" {
-                children(x).collect()
-            } else {
-                vec![x]
-            }
+        .find_map(|x| match x.kind() {
+            "visibility_modifier" => Some(x),
+            "modifiers" => children(x).find(|v| v.kind() == "visibility_modifier"),
+            _ => None,
         })
-        .find(|x| x.kind() == "visibility_modifier")
-        .map(|x| node_text(x, src));
+        .map(|v| node_text(v, src));
     match vis {
         Some("private" | "fileprivate") => Visibility::Private,
         Some("public" | "open") => Visibility::Public,

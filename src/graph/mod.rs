@@ -1121,19 +1121,11 @@ impl CodeGraph {
             &mut seen_go_mod_watched,
         );
 
-        let mut native_qnames: HashMap<(Language, String), Vec<String>> = HashMap::new();
+        let mut native_qnames = PhpSwiftIndex::default();
         for ext in &extracts {
             for sym in &ext.symbols {
                 if matches!(sym.lang, Language::Php | Language::Swift) {
-                    let key = native_name_key(
-                        sym.lang,
-                        &sym.qualified_name,
-                        sym.kind == SymbolKind::Field,
-                    );
-                    native_qnames
-                        .entry((sym.lang, key))
-                        .or_default()
-                        .push(sym.id.clone());
+                    native_qnames.add(sym, ext);
                 }
                 if matches!(sym.kind, SymbolKind::Field | SymbolKind::Variant) {
                     continue;
@@ -3390,15 +3382,60 @@ fn resolve_typed_field(
     None
 }
 
-// PHP class, namespace, function and method names are ASCII case-insensitive.
-fn native_name_key(lang: Language, name: &str, field: bool) -> String {
-    if lang != Language::Php {
-        return name.into();
+#[derive(Default)]
+struct PhpSwiftIndex {
+    names: HashMap<Language, HashMap<String, Vec<String>>>,
+    // A PHP class has a single superclass. Resolve inherited members only
+    // when the receiver itself has no declaration, never through interfaces.
+    php_bases: HashMap<String, String>,
+}
+impl PhpSwiftIndex {
+    fn add(&mut self, s: &Symbol, ext: &FileExtract) {
+        let key = Self::key(s.lang, &s.qualified_name, s.kind == SymbolKind::Field).into_owned();
+        if s.lang == Language::Php
+            && let Some(base) = ext.embedded_types.get(&s.id).and_then(|v| v.first())
+        {
+            self.php_bases
+                .insert(key.clone(), base.to_ascii_lowercase());
+        }
+        self.names
+            .entry(s.lang)
+            .or_default()
+            .entry(key)
+            .or_default()
+            .push(s.id.clone());
     }
-    if field && let Some((owner, property)) = name.rsplit_once("::") {
-        return format!("{}::{property}", owner.to_ascii_lowercase());
+    fn key(lang: Language, name: &str, field: bool) -> std::borrow::Cow<'_, str> {
+        if lang != Language::Php {
+            return name.into();
+        }
+        if field && let Some((owner, property)) = name.rsplit_once("::") {
+            return format!("{}::{property}", owner.to_ascii_lowercase()).into();
+        }
+        name.to_ascii_lowercase().into()
     }
-    name.to_ascii_lowercase()
+    fn candidates(&self, lang: Language, name: &str, field: bool) -> Option<&Vec<String>> {
+        let map = self.names.get(&lang)?;
+        let key = Self::key(lang, name, field);
+        if let Some(ids) = map.get(key.as_ref()) {
+            return Some(ids);
+        }
+        if lang != Language::Php {
+            return None;
+        }
+        let (mut owner, member) = key.rsplit_once("::")?;
+        let mut seen = HashSet::new();
+        while let Some(base) = self.php_bases.get(owner) {
+            if !seen.insert(base) {
+                break;
+            }
+            if let Some(ids) = map.get(&format!("{base}::{member}")) {
+                return Some(ids);
+            }
+            owner = base;
+        }
+        None
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3414,7 +3451,7 @@ fn resolve_ref(
     by_pkg_name: &HashMap<(Language, &str, &str), Vec<String>>,
     by_lang_name: &HashMap<(Language, &str), Vec<String>>,
     by_lang_qname: &HashMap<(Language, &str), Vec<String>>,
-    native_qnames: &HashMap<(Language, String), Vec<String>>,
+    native_qnames: &PhpSwiftIndex,
     go_index: &GoTypeIndex<'_>,
     rust_index: &RustTypeIndex<'_>,
     ts_index: &TsClassIndex,
@@ -3434,10 +3471,7 @@ fn resolve_ref(
         // Frontends emit qualified lexical targets and, only where the
         // language allows it, a fallback (PHP global function / Swift module).
         for name in std::iter::once(&r.target_name).chain(r.qualifier.iter()) {
-            let Some(ids) = native_qnames.get(&(
-                ext.lang,
-                native_name_key(ext.lang, name, r.kind == EdgeKind::FieldRead),
-            )) else {
+            let Some(ids) = native_qnames.candidates(ext.lang, name, r.kind == EdgeKind::FieldRead) else {
                 continue;
             };
             let candidates: Vec<_> = ids

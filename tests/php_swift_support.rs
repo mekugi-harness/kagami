@@ -308,3 +308,30 @@ func second(){ apply(1) { return 0 } done: { if ready { return 2 } else { return
         .any(|p| p.match_kind == "exact-ir")
     );
 }
+
+#[test]
+fn type_roots_inherited_constructors_and_fluent_receivers() {
+    let graph=CodeGraph::build_from_sources(&[
+        ("main.swift",b"@main struct Demo: App { var body: some Scene { WindowGroup { ContentView() } } }".as_slice()),
+        ("base.php",br"<?php namespace Lib; class Base {function __construct(){}}"),
+        ("app.php",br"<?php namespace App; use Lib\Base; class Mid extends Base {} class Leaf extends Mid {} new Leaf();
+function plain($x){return $x->count();} function filtered($x){return $x->filter()->count();}"),
+    ],&Default::default()).unwrap();
+    assert!(
+        graph
+            .symbols
+            .values()
+            .any(|s| s.qualified_name == "Demo" && s.is_entrypoint)
+    );
+    assert!(graph.edges.iter().any(|e| e.kind == EdgeKind::Calls
+        && graph.symbols[&e.from].file == "app.php"
+        && graph.symbols[&e.to].qualified_name == r"Lib\Base::__construct"));
+    let irs: Vec<_> = graph
+        .extracts
+        .iter()
+        .flat_map(|e| &e.ir_funcs)
+        .filter(|f| f.file == "app.php")
+        .collect();
+    assert_eq!(irs.len(), 2);
+    assert_ne!(irs[0].body, irs[1].body);
+}

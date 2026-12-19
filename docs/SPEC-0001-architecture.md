@@ -13,7 +13,7 @@
    - `justfile.rs`: recipes, dependencies, aliases, variables, exported env vars; delegates recipe bodies to `bash.rs`.
    - `markdown.rs` *(ADR-0004)*: CommonMark/GFM + YAML frontmatter via `pulldown-cmark`; emits `Document` and `Section` symbols (GitHub anchor slugs), relative `DocLink`/`DocRef` links, frontmatter/directive refs, backtick path/symbol spans, `DocUnit` prose units, and delegates fenced code blocks to `bash.rs` (bridges) and `rust.rs`/`go.rs`/`ts_js.rs`/`php_swift.rs` (reference-only mode + IR lowering).
 4. **Graph & Bridges (`graph/`)**:
-   - Resolves intra-language references by file-local scope → package/module/import scope → global unique-name fallback (tagged `heuristic`).
+   - Resolves intra-language references by file-local scope → package/module/import scope → global unique-name fallback (tagged `heuristic`). PHP and Swift instead resolve lexically qualified targets with explicit language-specific fallbacks; unknown dynamic receivers do not acquire global short-name edges.
    - Materializes `WireContract`, `ExecTarget`, and `EnvKey` bridge nodes linking symbols across languages.
    - Resolves Markdown `DocLink` / `DocRef` deterministically (exact link/frontmatter → section-scoped → unique global code-shaped ident; file-only code refs via file anchors without sibling fan-out) and Code → Markdown `Imports` (`include_str!`, `//go:embed`, TS/Svelte `.md` imports, shell/just `.md` args).
    - Rust literal includes of indexed code produce file anchors with

@@ -92,9 +92,16 @@ pub(super) fn lower(n: Node<'_>, src: &str) -> I {
         "function_call_expression"
         | "call_expression"
         | "member_call_expression"
+        | "nullsafe_member_call_expression"
         | "scoped_call_expression" => {
             let callee = field(n, "function").or_else(|| field(n, "name")).or(first);
-            let mut args = Vec::new();
+            // Kagami calls have a textual callee. Include the receiver expression
+            // as the leading operand so fluent chains retain every call.
+            let mut args: Vec<_> = field(n, "object")
+                .or_else(|| field(n, "scope"))
+                .into_iter()
+                .map(sub)
+                .collect();
             if let Some(a) = field(n, "arguments") {
                 args.extend(children(a).filter(|x| !x.is_extra()).map(sub));
             } else if let Some(suffix) = children(n).find(|x| x.kind() == "call_suffix") {
