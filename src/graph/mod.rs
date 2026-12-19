@@ -140,6 +140,26 @@ impl QueryGraph {
         }
     }
 
+    /// Explain one symbol using the same compact traversal as a cached dead query.
+    pub fn explain_dead(
+        &self,
+        file: &str,
+        symbol: &str,
+        opts: &dead::DeadOptions,
+    ) -> Result<dead::DeadExplanation> {
+        let compact;
+        let (graph, groups) = match self {
+            Self::Snapshot(snapshot) => (&snapshot.graph, snapshot.field_groups.as_slice()),
+            Self::Full(graph) => {
+                compact = graph
+                    .snapshot([0; 32])
+                    .ok_or_else(|| anyhow::anyhow!("unindexed graph endpoint"))?;
+                (&compact, &[][..])
+            }
+        };
+        dead::explain_snapshot(graph, groups, file, symbol, opts)
+    }
+
     pub fn dead(&self, opts: &dead::DeadOptions) -> dead::DeadReport {
         match self {
             Self::Full(graph) => dead::analyze_dead(graph, opts),
@@ -171,6 +191,18 @@ pub struct CodeGraph {
 }
 
 impl CodeGraph {
+    fn snapshot(&self, fingerprint: [u8; 32]) -> Option<GraphSnapshot> {
+        GraphSnapshot::from_graph_parts(
+            fingerprint,
+            &self.symbols,
+            &self.edges,
+            &self.interface_impls,
+            &self.unresolved_doc_links,
+            &self.file_doc_refs,
+            &self.go_build_tagged_files,
+        )
+    }
+
     pub fn build(root: &Path, files: &[DiscoveredFile], use_cache: bool) -> Result<Self> {
         Self::build_internal(root, files, use_cache, false, &MarkdownConfig::default())
     }
@@ -696,15 +728,8 @@ impl CodeGraph {
         };
         let grouped = !groups.reads.is_empty();
         let result = if (manifest.is_some() || grouped)
-            && let Some(snap) = GraphSnapshot::from_graph_parts(
-                manifest.as_ref().map_or([0; 32], |m| m.fingerprint),
-                &g.symbols,
-                &g.edges,
-                &g.interface_impls,
-                &g.unresolved_doc_links,
-                &g.file_doc_refs,
-                &g.go_build_tagged_files,
-            ) {
+            && let Some(snap) = g.snapshot(manifest.as_ref().map_or([0; 32], |m| m.fingerprint))
+        {
             let snapshot = QuerySnapshot::new(snap, groups.targets, groups.reads);
             if let Some(manifest) = manifest {
                 store.save_query_snapshot(&snapshot);

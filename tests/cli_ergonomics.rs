@@ -585,6 +585,39 @@ fn test_cross_root_path_error_is_deduplicated_and_actionable() {
     assert_eq!(shell_quote_arg("/tmp/my repo"), "'/tmp/my repo'");
     assert_eq!(shell_quote_arg("a'b"), "'a'\\''b'");
 
+    let explain = [
+        "dead",
+        "--explain",
+        "codex-rs/nested-sub/src/one.rs",
+        "sub_one",
+    ];
+    let nested = Command::new(bin)
+        .current_dir(&parent)
+        .args(["--no-cache", "--format", "json"])
+        .args(explain)
+        .output()
+        .unwrap();
+    assert!(nested.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&nested.stdout).unwrap();
+    assert_eq!(report["target"]["file"], "src/one.rs");
+    assert_eq!(report["reason"], "unreferenced");
+
+    let conflict = Command::new(bin)
+        .current_dir(&parent)
+        .args(["--no-cache", "--path", "codex-rs/core/src/lib.rs"])
+        .args(explain)
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    let retry = String::from_utf8(conflict.stderr).unwrap();
+    assert!(
+        retry.contains(&format!(
+            "kagami --root {} --no-cache dead --explain src/one.rs sub_one",
+            shell_quote_arg(&canon_sub.to_string_lossy())
+        )),
+        "{retry}"
+    );
+
     // Cross-root blast-radius conflict suggests ONLY the owning checkout of <file_path>.
     let blast_conflict = Command::new(bin)
         .current_dir(&parent)

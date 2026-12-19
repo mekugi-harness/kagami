@@ -57,6 +57,18 @@ kagami dead --lang md                    # auto-enables --kinds docs
 kagami dead --kinds all --no-clusters --format json
 ```
 
+To check why a symbol is missing from the dead list, give its file and
+exact name. For example, run this in the Kagami repository.
+
+```bash
+kagami dead --explain src/main.rs normalize_cli_args
+```
+
+The report traces `main` → `normalize_cli_args` and shows the call site
+and confidence. For unreachable symbols, it gives the dead-code finding
+or explains which filter hid it. Compare with `--scope all` to see whether
+tests keep a symbol live. Use `--format json` for structured evidence.
+
 ### Structural Similarity
 
 Find structurally equivalent or near-duplicate functions, recipes, Markdown

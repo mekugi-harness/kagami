@@ -26,10 +26,41 @@ Returns the resolved symbol (or Markdown document/section), its direct reference
 
 ### 2. `kagami dead`
 Returns symbols with no reachable call site (and, for Markdown docs, orphaned documents, broken links/anchors, and stale code references).
+
+With `--explain <FILE> <SYMBOL>`, inspect one symbol using the same
+whole-project reachability analysis. Use an exact name, a qualified
+name such as `Type::method` or `Type.Method`, or a Markdown `<doc>`,
+`#slug` or heading. File paths use the same checkout selection as
+`blast-radius`. Missing and ambiguous targets exit 2 with a diagnostic on
+stderr. A successful explanation exits 0 for each of the outcomes below.
+
+- **Live** shows one deterministic proof from a root. Roots include
+  entrypoints, allowlisted symbols, generated code, virtual symbols and
+  tests under `--scope all`. References include the source location,
+  confidence and any cross-language bridge. Synthetic steps identify
+  Go build-tag siblings, Markdown document/section propagation and the
+  live receiver and interface required by an implementation.
+- **Dead** gives `unreferenced` or `unreachable_cluster` and the
+  confidence of the finding.
+- **Excluded** identifies production-scope tests or the rule that hides
+  an unreachable symbol. Report filters do not remove paths to live
+  symbols. The proof is complete regardless of `--limit`.
+
+JSON includes `target`, `scope` and `status` (`live`, `dead` or `excluded`).
+Live explanations list `steps` in dependency order. Each contains a
+`symbol` and a `via` value. Root steps include a `reason`. The `from`,
+`receiver` and `interface` fields refer to earlier steps, numbered from 1.
+Edge steps include `edge_kind`, `file`, `line`, `confidence`, `cross_lang`
+and `via_bridge`. Dead and excluded explanations include `reason`. Dead
+explanations also include `confidence`.
+
+The following options apply to `dead`.
+
 - `--scope <prod|all>`: `prod` excludes test callers from keeping production code alive (default: `prod`); `all` treats tests as live roots.
 - `--lang <go,rust,ts,js,svelte,just,sh,md>`: Restrict reported symbols to selected languages (passing `md` auto-enables `--kinds docs` when `--kinds` is omitted).
 - `--allowlist <path>`: Allowlist file (auto-detects `.deadcode-allowlist` at the effective repo root if present; when re-rooted to a nested worktree or submodule, an explicit relative `--allowlist` that exists under the original `--root` takes precedence before falling back to the nested root).
-- `--include-clusters`: Also report unreachable call cycles (`unreachable_cluster`, default: `true`).
+- `--no-clusters` hides `unreachable_cluster` findings. An explanation for
+  such a symbol reports `excluded` with reason `no_clusters`.
 - `--min-confidence <heuristic|resolved|exact>`: Minimum confidence level to report (default: `heuristic`; use `resolved` to filter out dynamic-dispatch / interface / trait `Heuristic` candidates; `dead` emits `Heuristic`, `Resolved`, and `Exact` findings such as broken Markdown links/anchors).
 - `--kinds <callables|types|docs|code|all>`: Symbol kinds to report (default: `code`, reporting both `callables` and `types` while excluding Markdown docs; `callables` reports functions, methods, recipes, and components; `types` reports types, structs, interfaces, enums, traits, consts, and vars; `docs` reports orphaned Markdown `Document`s (`unreferenced`/`unreachable_cluster`), `broken_link`/`broken_anchor`, and `stale_ref` findings; `all` reports all categories).
 - `--format <md|json>`: Output format (default: `md`).

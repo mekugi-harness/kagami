@@ -10,7 +10,7 @@ use kagami::graph::scip::{apply_scip_overlay, load_scip_file};
 use kagami::graph::{CodeGraph, QueryGraph};
 use kagami::ir::similar::{SimilarOptions, find_similar_from_sig_cache};
 use kagami::model::{Confidence, Language};
-use kagami::output::{Format, render_blast, render_dead, render_similar};
+use kagami::output::{Format, render_blast, render_dead, render_dead_explanation, render_similar};
 use kagami::walker::{discover_files, discover_files_with_filter, discover_files_with_focus};
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -170,6 +170,9 @@ enum Commands {
     },
     /// Return symbols with no reachable call site
     Dead {
+        /// Explain why one symbol is live, dead or excluded from the report
+        #[arg(long, num_args = 2, value_names = ["FILE", "SYMBOL"])]
+        explain: Option<Vec<String>>,
         /// Reachability scope (prod excludes test callers)
         #[arg(long, value_enum, default_value = "prod")]
         scope: CliDeadScope,
@@ -356,11 +359,13 @@ fn build_multi_root_commands(
         i += 1;
     }
 
-    let blast_idx = tail.iter().position(|a| a == "blast-radius");
+    let file_command = tail
+        .iter()
+        .position(|a| a == "blast-radius" || a == "--explain");
 
-    // For blast-radius (single target file), only suggest the checkout that owns the target file
+    // For single-file queries, suggest only the checkout that owns the target file
     // so retries never target an unrelated checkout.
-    let suggested_roots: Vec<&PathBuf> = if blast_idx.is_some()
+    let suggested_roots: Vec<&PathBuf> = if file_command.is_some()
         && let Some(ref file_root) = mre.target_file_root
     {
         vec![file_root]
@@ -372,13 +377,13 @@ fn build_multi_root_commands(
         .iter()
         .map(|target_root| {
             let mut root_tail = tail.clone();
-            if let Some(bi) = blast_idx
+            if let Some(bi) = file_command
                 && let Ok(rel_prefix) = target_root.strip_prefix(base_root)
             {
                 let prefix_str = rel_prefix.to_string_lossy().replace('\\', "/");
                 if !prefix_str.is_empty() {
                     let prefix_slash = format!("{prefix_str}/");
-                    // Find first non-flag positional argument after `blast-radius` (the file path)
+                    // The file follows --explain directly or blast-radius options.
                     let mut j = bi + 1;
                     while j < root_tail.len() {
                         let tok = &root_tail[j];
@@ -432,6 +437,10 @@ fn main() -> Result<()> {
     let base_root = cli.root.canonicalize().unwrap_or(cli.root.clone());
     let target_file = match &cli.command {
         Commands::BlastRadius { file_path, .. } => Some(file_path.as_str()),
+        Commands::Dead {
+            explain: Some(args),
+            ..
+        } => Some(args[0].as_str()),
         _ => None,
     };
     let target = match resolve_target_root(&base_root, &cli.paths, target_file) {
@@ -546,6 +555,7 @@ fn main() -> Result<()> {
             print!("{}", render_blast(&report, fmt, limit)?);
         }
         Commands::Dead {
+            explain,
             scope,
             lang,
             allowlist,
@@ -600,6 +610,18 @@ fn main() -> Result<()> {
             let t_build = t0.elapsed();
             apply_overlays(&mut query)?;
             let t_pre_dead = t0.elapsed();
+            if let Some(args) = explain {
+                let file = target.file_path.as_deref().unwrap_or(&args[0]);
+                let report = match query.explain_dead(file, &args[1], &dead_opts) {
+                    Ok(report) => report,
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        std::process::exit(2);
+                    }
+                };
+                print!("{}", render_dead_explanation(&report, fmt)?);
+                return Ok(());
+            }
             let report = query.dead(&dead_opts);
             if prof {
                 let t_dead = t0.elapsed() - t_pre_dead;

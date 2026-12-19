@@ -110,6 +110,19 @@ fn build_empty_file_target(file: String, lang: Language) -> Symbol {
     }
 }
 
+pub(super) fn exact_symbol_match(query: &str, is_md: bool) -> impl Fn(&Symbol) -> bool + '_ {
+    let heading = query.strip_prefix('#').unwrap_or(query);
+    let slug = (is_md && query != "<doc>").then(|| github_slug(heading));
+    move |sym| {
+        sym.name == query
+            || sym.qualified_name == query
+            || (is_md && sym.name == heading)
+            || slug
+                .as_deref()
+                .is_some_and(|s| !s.is_empty() && sym.name == s)
+    }
+}
+
 pub fn analyze_blast_radius(
     graph: &CodeGraph,
     file_path: &str,
@@ -125,11 +138,7 @@ pub fn analyze_blast_radius(
         symbol_query.trim()
     };
     let stripped_hash = effective_query.strip_prefix('#').unwrap_or(effective_query);
-    let slug_query = if is_md_query && effective_query != "<doc>" {
-        Some(github_slug(stripped_hash))
-    } else {
-        None
-    };
+    let matches_name = exact_symbol_match(effective_query, is_md_query);
 
     // Resolve exact file path matches before considering suffix matches; report ambiguity if
     // suffix-only queries match multiple distinct files.
@@ -216,14 +225,7 @@ pub fn analyze_blast_radius(
         let mut matches: Vec<&Symbol> = candidate_file_syms
             .iter()
             .copied()
-            .filter(|s| {
-                s.name == effective_query
-                    || s.qualified_name == effective_query
-                    || (is_md_query && s.name == stripped_hash)
-                    || slug_query
-                        .as_deref()
-                        .is_some_and(|sq| !sq.is_empty() && s.name == sq)
-            })
+            .filter(|s| matches_name(s))
             .collect();
 
         if matches.is_empty() && !is_md_query {
@@ -484,7 +486,7 @@ pub fn analyze_blast_radius(
     })
 }
 
-fn format_symbol_not_found(
+pub(super) fn format_symbol_not_found(
     effective_query: &str,
     norm_file: &str,
     candidate_file_syms: &[&Symbol],
@@ -536,28 +538,10 @@ pub fn analyze_blast_snapshot(
     analyze_grouped_snapshot(snap, &[], file_path, symbol_query, opts)
 }
 
-pub(super) fn analyze_grouped_snapshot(
-    snap: &GraphSnapshot,
-    field_groups: &[Vec<u32>],
-    file_path: &str,
-    symbol_query: &str,
-    opts: &BlastOptions,
-) -> Result<BlastRadiusReport> {
-    let norm_file = file_path.trim_start_matches("./").replace('\\', "/");
-    let is_md_query = norm_file.to_ascii_lowercase().ends_with(".md")
-        || norm_file.to_ascii_lowercase().ends_with(".markdown");
-    let effective_query = if is_md_query && symbol_query.trim().is_empty() {
-        "<doc>"
-    } else {
-        symbol_query.trim()
-    };
-    let stripped_hash = effective_query.strip_prefix('#').unwrap_or(effective_query);
-    let slug_query = if is_md_query && effective_query != "<doc>" {
-        Some(github_slug(stripped_hash))
-    } else {
-        None
-    };
-
+pub(super) fn snapshot_file_symbols<'a>(
+    snap: &'a GraphSnapshot,
+    norm_file: &str,
+) -> Result<Vec<(u32, &'a Symbol)>> {
     let exact_file_syms: Vec<(u32, &Symbol)> = snap
         .symbols
         .iter()
@@ -592,6 +576,29 @@ pub(super) fn analyze_grouped_snapshot(
         }
         suffix_syms
     };
+
+    Ok(candidate_file_syms)
+}
+
+pub(super) fn analyze_grouped_snapshot(
+    snap: &GraphSnapshot,
+    field_groups: &[Vec<u32>],
+    file_path: &str,
+    symbol_query: &str,
+    opts: &BlastOptions,
+) -> Result<BlastRadiusReport> {
+    let norm_file = file_path.trim_start_matches("./").replace('\\', "/");
+    let is_md_query = norm_file.to_ascii_lowercase().ends_with(".md")
+        || norm_file.to_ascii_lowercase().ends_with(".markdown");
+    let effective_query = if is_md_query && symbol_query.trim().is_empty() {
+        "<doc>"
+    } else {
+        symbol_query.trim()
+    };
+    let stripped_hash = effective_query.strip_prefix('#').unwrap_or(effective_query);
+    let matches_name = exact_symbol_match(effective_query, is_md_query);
+
+    let candidate_file_syms = snapshot_file_symbols(snap, &norm_file)?;
 
     let is_code_file_query =
         !is_md_query && (effective_query.is_empty() || effective_query == "<file>");
@@ -650,14 +657,7 @@ pub(super) fn analyze_grouped_snapshot(
             let mut matches: Vec<(u32, &Symbol)> = candidate_file_syms
                 .iter()
                 .copied()
-                .filter(|(_, s)| {
-                    s.name == effective_query
-                        || s.qualified_name == effective_query
-                        || (is_md_query && s.name == stripped_hash)
-                        || slug_query
-                            .as_deref()
-                            .is_some_and(|sq| !sq.is_empty() && s.name == sq)
-                })
+                .filter(|(_, s)| matches_name(s))
                 .collect();
 
             if matches.is_empty() && !is_md_query {

@@ -3,13 +3,18 @@ use crate::config::matches_path_scope;
 use crate::graph::CodeGraph;
 use crate::graph::bridges::is_virtual_kind;
 use crate::lang::markdown::is_test_markdown_path;
-use crate::model::{Confidence, EdgeKind, Language, Span, SymbolKind, Visibility};
+use crate::model::{Confidence, EdgeKind, Language, Span, Symbol, SymbolKind, Visibility};
 use globset::GlobSet;
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 use std::collections::{HashSet, VecDeque};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+mod explain;
+pub(super) use explain::explain_snapshot;
+pub use explain::{DeadExplanation, Evidence, ExplanationStatus, ProofStep};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DeadScope {
     Prod,
     All,
@@ -162,6 +167,30 @@ where
     siblings
 }
 
+fn root_reason(sym: &Symbol, opts: &DeadOptions) -> Option<&'static str> {
+    if sym.is_test {
+        return (opts.scope == DeadScope::All).then_some("test");
+    }
+    if sym.is_entrypoint {
+        Some("entrypoint")
+    } else if is_virtual_kind(sym.kind) {
+        Some("virtual")
+    } else if sym.is_generated && sym.lang != Language::Markdown {
+        Some("generated")
+    } else if !opts.allowlist.is_empty()
+        && (opts.allowlist.contains(&sym.name)
+            || opts.allowlist.contains(&sym.qualified_name)
+            || opts.allowlist.contains(&sym.file)
+            || opts
+                .allowlist
+                .contains(&format!("{}:{}", sym.file, sym.name)))
+    {
+        Some("allowlist")
+    } else {
+        None
+    }
+}
+
 pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
     let n = graph.symbols.len();
     let mut sym_list: Vec<&crate::model::Symbol> = Vec::with_capacity(n);
@@ -179,20 +208,7 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
     let has_allowlist = !opts.allowlist.is_empty();
 
     for (idx, sym) in sym_list.iter().enumerate() {
-        let is_allowlisted = has_allowlist
-            && (opts.allowlist.contains(&sym.name)
-                || opts.allowlist.contains(&sym.qualified_name)
-                || opts.allowlist.contains(&sym.file)
-                || opts
-                    .allowlist
-                    .contains(&format!("{}:{}", sym.file, sym.name)));
-        let is_root = sym.is_entrypoint
-            || is_allowlisted
-            || is_virtual_kind(sym.kind)
-            || (sym.is_generated && sym.lang != Language::Markdown)
-            || (opts.scope == DeadScope::All && sym.is_test);
-
-        if is_root && !(opts.scope == DeadScope::Prod && sym.is_test) && !live[idx] {
+        if root_reason(sym, opts).is_some() {
             live[idx] = true;
             queue.push_back(idx);
         }
@@ -321,40 +337,12 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
     let mut unreachable_clusters = 0usize;
 
     for (idx, sym) in sym_list.iter().enumerate() {
-        if is_virtual_kind(sym.kind) || sym.is_entrypoint || sym.is_generated || sym.name == "_" {
-            continue;
-        }
-        // Skip internal Rust macro_rules! symbols (stored as Const with trailing '!')
-        if sym.lang == Language::Rust && sym.name.ends_with('!') {
-            continue;
-        }
-        if !opts.kinds.matches(sym.kind) {
-            continue;
-        }
-        if opts.scope == DeadScope::Prod && sym.is_test {
-            continue;
-        }
-        if let Some(ref langs) = opts.langs {
-            if !langs.contains(&sym.lang) {
-                continue;
-            }
-        }
-        if !opts.matches_path(&sym.file) {
-            continue;
-        }
         if live[idx] {
             continue;
         }
-        // Suppress orphan reporting for non-entrypoint Markdown files under test/fixture dirs,
-        // without overloading is_test (so designated roots like tests/AGENTS.md still propagate
-        // liveness and fixtures never become live roots under --scope all).
-        if opts.scope == DeadScope::Prod
-            && sym.lang == Language::Markdown
-            && sym.kind == SymbolKind::Document
-            && is_test_markdown_path(&sym.file)
-        {
+        let Ok(confidence) = eligible_finding(sym, opts) else {
             continue;
-        }
+        };
 
         // Count active incoming references (excluding self-edges, EnvRef, and Implements)
         let count_incoming = |target_id: &str, target_file: &str, is_doc: bool| -> usize {
@@ -415,25 +403,14 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
             }
         }
 
-        let confidence = if sym.is_dynamic_candidate {
-            Confidence::Heuristic
-        } else {
-            Confidence::Resolved
-        };
-        if confidence < opts.min_confidence {
+        let Ok(reason) = dead_reason(caller_count, opts) else {
             continue;
-        }
-
-        let reason = if caller_count == 0 {
-            unreferenced += 1;
-            "unreferenced".to_string()
-        } else {
-            if !opts.include_clusters {
-                continue;
-            }
-            unreachable_clusters += 1;
-            "unreachable_cluster".to_string()
         };
+        if caller_count == 0 {
+            unreferenced += 1;
+        } else {
+            unreachable_clusters += 1;
+        }
 
         dead_list.push((
             dead_visibility_tier(sym.visibility),
@@ -443,7 +420,7 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
                 lang: sym.lang,
                 file: sym.file.clone(),
                 span: sym.span,
-                reason,
+                reason: reason.to_string(),
                 confidence,
             },
         ));
@@ -586,31 +563,70 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
     analyze_grouped_snapshot(snap, &[], opts)
 }
 
-pub(super) fn analyze_grouped_snapshot(
+enum Cause {
+    Root(&'static str),
+    Edge(usize),
+    Markdown(usize),
+    GoBuildSibling(usize),
+    Implementation { receiver: usize, interface: usize },
+}
+
+fn follow_edges(
     snap: &GraphSnapshot,
     field_groups: &[Vec<u32>],
+    edges: &[usize],
+    live: &mut [bool],
+    mut visit: impl FnMut(usize, usize),
+) {
+    let n = snap.symbols.len();
+    for &edge_idx in edges {
+        let to = snap.edges[edge_idx].to as usize;
+        if live[to] {
+            continue;
+        }
+        live[to] = true;
+        if to < n {
+            visit(to, edge_idx);
+        } else {
+            // A group is traversal-only. Fan out once and attribute
+            // the original read directly to each newly reached field.
+            for &field in &field_groups[to - n] {
+                let idx = field as usize;
+                if !live[idx] {
+                    live[idx] = true;
+                    visit(idx, edge_idx);
+                }
+            }
+        }
+    }
+}
+
+struct Reachability<'a> {
+    live: Vec<bool>,
+    outgoing: Vec<Vec<usize>>,
+    caller_counts: Vec<usize>,
+    doc_idx_by_file: FxHashMap<&'a str, usize>,
+}
+
+// Explanations retain first discoveries. Ordinary dead reports need no trace.
+fn mark_snapshot<'a>(
+    snap: &'a GraphSnapshot,
+    field_groups: &[Vec<u32>],
     opts: &DeadOptions,
-) -> DeadReport {
+    mut trace: Option<&mut Vec<(usize, Cause)>>,
+) -> Reachability<'a> {
+    let explain = trace.is_some();
+    let mut record = |idx, cause| {
+        if let Some(steps) = &mut trace {
+            steps.push((idx, cause));
+        }
+    };
     let n = snap.symbols.len();
     let mut live: Vec<bool> = vec![false; n + field_groups.len()];
     let mut queue: VecDeque<usize> = VecDeque::new();
-    let has_allowlist = !opts.allowlist.is_empty();
-
     for (idx, sym) in snap.symbols.iter().enumerate() {
-        let is_allowlisted = has_allowlist
-            && (opts.allowlist.contains(&sym.name)
-                || opts.allowlist.contains(&sym.qualified_name)
-                || opts.allowlist.contains(&sym.file)
-                || opts
-                    .allowlist
-                    .contains(&format!("{}:{}", sym.file, sym.name)));
-        let is_root = sym.is_entrypoint
-            || is_allowlisted
-            || is_virtual_kind(sym.kind)
-            || (sym.is_generated && sym.lang != Language::Markdown)
-            || (opts.scope == DeadScope::All && sym.is_test);
-
-        if is_root && !(opts.scope == DeadScope::Prod && sym.is_test) && !live[idx] {
+        if let Some(reason) = root_reason(sym, opts) {
+            record(idx, Cause::Root(reason));
             live[idx] = true;
             queue.push_back(idx);
         }
@@ -642,19 +658,13 @@ pub(super) fn analyze_grouped_snapshot(
         .collect();
     let go_build_siblings = build_go_build_tag_siblings(snap.symbols.iter(), &go_tagged_files);
 
-    // A group is a traversal-only node. Marking it once fans out to
-    // all of its fields, even if many live functions read that name.
+    // Store edge indices so a proof can name the original reference site.
     let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); n];
-    outgoing.extend(
-        field_groups
-            .iter()
-            .map(|ids| ids.iter().map(|&i| i as usize).collect()),
-    );
-    let mut caller_counts: Vec<usize> = vec![0; outgoing.len()];
-    for ce in &snap.edges {
+    let mut caller_counts: Vec<usize> = vec![0; live.len()];
+    for (edge_idx, ce) in snap.edges.iter().enumerate() {
         let from = ce.from as usize;
         let to = ce.to as usize;
-        if from >= n || to >= outgoing.len() {
+        if from >= n || to >= live.len() {
             continue;
         }
         let from_is_md = snap.symbols[from].lang == Language::Markdown;
@@ -662,21 +672,36 @@ pub(super) fn analyze_grouped_snapshot(
             || ce.kind == EdgeKind::DocRef
             || (from_is_md && matches!(ce.kind, EdgeKind::WireRpc | EdgeKind::CliExec));
         if !skip_for_liveness {
-            outgoing[from].push(to);
+            outgoing[from].push(edge_idx);
         }
+    }
+
+    // Symbols are ordered by ID. Stabilize discovery when several edges or
+    // interface implementations can account for the same live symbol.
+    let mut impl_order = Vec::new();
+    if explain {
+        for edges in &mut outgoing {
+            edges.sort_unstable_by_key(|&i| {
+                let edge = &snap.edges[i];
+                (edge.line, edge.to, edge.kind as u8)
+            });
+        }
+        impl_order.extend(snap.interface_impls.iter());
+        impl_order.sort_unstable_by_key(|imp| (imp.receiver_type_idx, imp.interface_idx));
     }
 
     loop {
         while let Some(curr_idx) = queue.pop_front() {
-            let curr_sym = snap.symbols.get(curr_idx);
-            if opts.scope == DeadScope::Prod && curr_sym.is_some_and(|s| s.is_test) {
+            let curr_sym = &snap.symbols[curr_idx];
+            if opts.scope == DeadScope::Prod && curr_sym.is_test {
                 continue;
             }
-            if let Some(curr_sym) = curr_sym.filter(|s| s.lang == Language::Markdown) {
+            if curr_sym.lang == Language::Markdown {
                 if curr_sym.kind == SymbolKind::Document {
                     if let Some(secs) = section_idxs_by_file.get(curr_sym.file.as_str()) {
                         for &s_idx in secs {
                             if !live[s_idx] {
+                                record(s_idx, Cause::Markdown(curr_idx));
                                 live[s_idx] = true;
                                 queue.push_back(s_idx);
                             }
@@ -686,6 +711,7 @@ pub(super) fn analyze_grouped_snapshot(
                     && let Some(&d_idx) = doc_idx_by_file.get(curr_sym.file.as_str())
                     && !live[d_idx]
                 {
+                    record(d_idx, Cause::Markdown(curr_idx));
                     live[d_idx] = true;
                     queue.push_back(d_idx);
                 }
@@ -693,26 +719,39 @@ pub(super) fn analyze_grouped_snapshot(
             if let Some(siblings) = go_build_siblings.get(&curr_idx) {
                 for &sib_idx in siblings {
                     if !live[sib_idx] {
+                        record(sib_idx, Cause::GoBuildSibling(curr_idx));
                         live[sib_idx] = true;
                         queue.push_back(sib_idx);
                     }
                 }
             }
-            for &to_idx in &outgoing[curr_idx] {
-                if !live[to_idx] {
-                    live[to_idx] = true;
-                    queue.push_back(to_idx);
-                }
-            }
+            follow_edges(
+                snap,
+                field_groups,
+                &outgoing[curr_idx],
+                &mut live,
+                |idx, edge| {
+                    record(idx, Cause::Edge(edge));
+                    queue.push_back(idx);
+                },
+            );
         }
         let mut added = false;
-        for imp in &snap.interface_impls {
+        for (i, original) in snap.interface_impls.iter().enumerate() {
+            let imp = if explain { impl_order[i] } else { original };
             let r_idx = imp.receiver_type_idx as usize;
             let i_idx = imp.interface_idx as usize;
             if r_idx < n && i_idx < n && live[r_idx] && live[i_idx] {
                 for &m_u32 in &imp.method_indices {
                     let m_idx = m_u32 as usize;
                     if m_idx < n && !live[m_idx] {
+                        record(
+                            m_idx,
+                            Cause::Implementation {
+                                receiver: r_idx,
+                                interface: i_idx,
+                            },
+                        );
                         live[m_idx] = true;
                         queue.push_back(m_idx);
                         added = true;
@@ -723,12 +762,15 @@ pub(super) fn analyze_grouped_snapshot(
         if !added {
             break;
         }
+        if explain {
+            queue.make_contiguous().sort_unstable();
+        }
     }
 
     for ce in &snap.edges {
         let from = ce.from as usize;
         let to = ce.to as usize;
-        if from >= n || to >= outgoing.len() || from == to {
+        if from >= n || to >= live.len() || from == to {
             continue;
         }
         let from_is_md = snap.symbols[from].lang == Language::Markdown;
@@ -767,61 +809,115 @@ pub(super) fn analyze_grouped_snapshot(
         }
     }
 
+    Reachability {
+        live,
+        outgoing,
+        caller_counts,
+        doc_idx_by_file,
+    }
+}
+
+// Report eligibility is distinct from reachability. Explain the same
+// exclusions that suppress a finding in the ordinary dead report.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeadExclusion {
+    TestScope,
+    InternalOrGenerated,
+    RustMacro,
+    Kind,
+    Language,
+    Path,
+    TestPath,
+    MinConfidence,
+    NoClusters,
+}
+
+fn eligible_finding(sym: &Symbol, opts: &DeadOptions) -> Result<Confidence, DeadExclusion> {
+    if opts.scope == DeadScope::Prod && sym.is_test {
+        return Err(DeadExclusion::TestScope);
+    }
+    if is_virtual_kind(sym.kind) || sym.is_entrypoint || sym.is_generated || sym.name == "_" {
+        return Err(DeadExclusion::InternalOrGenerated);
+    }
+    // Internal macro_rules! symbols are stored as constants ending in '!'.
+    if sym.lang == Language::Rust && sym.name.ends_with('!') {
+        return Err(DeadExclusion::RustMacro);
+    }
+    if !opts.kinds.matches(sym.kind) {
+        return Err(DeadExclusion::Kind);
+    }
+    if opts
+        .langs
+        .as_ref()
+        .is_some_and(|langs| !langs.contains(&sym.lang))
+    {
+        return Err(DeadExclusion::Language);
+    }
+    if !opts.matches_path(&sym.file) {
+        return Err(DeadExclusion::Path);
+    }
+    // Suppress fixture orphans without making test directories live roots.
+    if opts.scope == DeadScope::Prod
+        && sym.lang == Language::Markdown
+        && sym.kind == SymbolKind::Document
+        && is_test_markdown_path(&sym.file)
+    {
+        return Err(DeadExclusion::TestPath);
+    }
+    let confidence = if sym.is_dynamic_candidate {
+        Confidence::Heuristic
+    } else {
+        Confidence::Resolved
+    };
+    if confidence < opts.min_confidence {
+        return Err(DeadExclusion::MinConfidence);
+    }
+    Ok(confidence)
+}
+
+fn dead_reason(callers: usize, opts: &DeadOptions) -> Result<&'static str, DeadExclusion> {
+    if callers == 0 {
+        Ok("unreferenced")
+    } else if opts.include_clusters {
+        Ok("unreachable_cluster")
+    } else {
+        Err(DeadExclusion::NoClusters)
+    }
+}
+
+pub(super) fn analyze_grouped_snapshot(
+    snap: &GraphSnapshot,
+    field_groups: &[Vec<u32>],
+    opts: &DeadOptions,
+) -> DeadReport {
+    let n = snap.symbols.len();
+    let has_allowlist = !opts.allowlist.is_empty();
+    let Reachability {
+        live,
+        outgoing,
+        caller_counts,
+        doc_idx_by_file,
+    } = mark_snapshot(snap, field_groups, opts, None);
     let mut dead_list = Vec::new();
     let mut unreferenced = 0usize;
     let mut unreachable_clusters = 0usize;
 
     for (idx, sym) in snap.symbols.iter().enumerate() {
-        if is_virtual_kind(sym.kind) || sym.is_entrypoint || sym.is_generated || sym.name == "_" {
-            continue;
-        }
-        if sym.lang == Language::Rust && sym.name.ends_with('!') {
-            continue;
-        }
-        if !opts.kinds.matches(sym.kind) {
-            continue;
-        }
-        if opts.scope == DeadScope::Prod && sym.is_test {
-            continue;
-        }
-        if let Some(ref langs) = opts.langs
-            && !langs.contains(&sym.lang)
-        {
-            continue;
-        }
-        if !opts.matches_path(&sym.file) {
-            continue;
-        }
         if live[idx] {
             continue;
         }
-        if opts.scope == DeadScope::Prod
-            && sym.lang == Language::Markdown
-            && sym.kind == SymbolKind::Document
-            && is_test_markdown_path(&sym.file)
-        {
+        let Ok(confidence) = eligible_finding(sym, opts) else {
             continue;
-        }
-
-        let confidence = if sym.is_dynamic_candidate {
-            Confidence::Heuristic
-        } else {
-            Confidence::Resolved
         };
-        if confidence < opts.min_confidence {
+        let Ok(reason) = dead_reason(caller_counts[idx], opts) else {
             continue;
-        }
-
-        let reason = if caller_counts[idx] == 0 {
+        };
+        if caller_counts[idx] == 0 {
             unreferenced += 1;
-            "unreferenced".to_string()
         } else {
-            if !opts.include_clusters {
-                continue;
-            }
             unreachable_clusters += 1;
-            "unreachable_cluster".to_string()
-        };
+        }
 
         dead_list.push((
             dead_visibility_tier(sym.visibility),
@@ -831,7 +927,7 @@ pub(super) fn analyze_grouped_snapshot(
                 lang: sym.lang,
                 file: sym.file.clone(),
                 span: sym.span,
-                reason,
+                reason: reason.to_string(),
                 confidence,
             },
         ));
@@ -885,7 +981,7 @@ pub(super) fn analyze_grouped_snapshot(
         }
 
         let live_from_tests = if opts.scope == DeadScope::Prod {
-            compute_test_reachable_snapshot(snap, &outgoing)
+            compute_test_reachable_snapshot(snap, &outgoing, field_groups)
         } else {
             Vec::new()
         };
@@ -1017,8 +1113,12 @@ fn compute_test_reachable_graph(
     seen
 }
 
-fn compute_test_reachable_snapshot(snap: &GraphSnapshot, outgoing: &[Vec<usize>]) -> Vec<bool> {
-    let mut seen = vec![false; outgoing.len()];
+fn compute_test_reachable_snapshot(
+    snap: &GraphSnapshot,
+    outgoing: &[Vec<usize>],
+    field_groups: &[Vec<u32>],
+) -> Vec<bool> {
+    let mut seen = vec![false; outgoing.len() + field_groups.len()];
     let mut queue = VecDeque::new();
     for (idx, sym) in snap.symbols.iter().enumerate() {
         if is_known_test_entrypoint(sym) {
@@ -1034,12 +1134,13 @@ fn compute_test_reachable_snapshot(snap: &GraphSnapshot, outgoing: &[Vec<usize>]
         {
             continue;
         }
-        for &to_idx in &outgoing[curr_idx] {
-            if !seen[to_idx] {
-                seen[to_idx] = true;
-                queue.push_back(to_idx);
-            }
-        }
+        follow_edges(
+            snap,
+            field_groups,
+            &outgoing[curr_idx],
+            &mut seen,
+            |idx, _| queue.push_back(idx),
+        );
     }
     seen
 }

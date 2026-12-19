@@ -72,6 +72,29 @@ fn main() { typed_first(A { start: 0, end: 1 }, 0..1); }
                 );
             }
         }
+        for (field, line) in [("A::start", 6), ("B::start", 7)] {
+            let proof = query
+                .explain_dead("src/main.rs", field, &DeadOptions::default())
+                .unwrap();
+            let proof = serde_json::to_value(proof).unwrap();
+            assert_eq!(proof["status"], "live");
+            let steps = proof["steps"].as_array().unwrap();
+            assert_eq!(steps.len(), 3);
+            assert_eq!(steps[1]["symbol"]["name"], "typed_first");
+            assert_eq!(steps[2]["symbol"]["qualified_name"], field);
+            assert_eq!(steps[2]["edge_kind"], "field_read");
+            assert_eq!(steps[2]["line"], line);
+        }
+        let fallback = DeadOptions {
+            allowlist: ["fallback_first".to_owned()].into(),
+            ..DeadOptions::default()
+        };
+        let proof = query
+            .explain_dead("src/main.rs", "A::start", &fallback)
+            .unwrap();
+        let proof = serde_json::to_value(proof).unwrap();
+        assert_eq!(proof["steps"][1]["line"], 10);
+        assert_eq!(proof["steps"][1]["confidence"], "heuristic");
         for scope in [DeadScope::Prod, DeadScope::All] {
             let opts = DeadOptions {
                 scope,

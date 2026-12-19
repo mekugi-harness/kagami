@@ -1,5 +1,5 @@
 use crate::graph::blast::BlastRadiusReport;
-use crate::graph::dead::DeadReport;
+use crate::graph::dead::{DeadExplanation, DeadReport, Evidence, ExplanationStatus};
 use crate::ir::similar::SimilarPair;
 use crate::model::Span;
 use anyhow::Result;
@@ -115,6 +115,113 @@ pub fn render_dead(report: &DeadReport, fmt: Format, limit: usize) -> Result<Str
             Ok(out)
         }
     }
+}
+
+pub fn render_dead_explanation(report: &DeadExplanation, fmt: Format) -> Result<String> {
+    use crate::graph::dead::DeadExclusion;
+    use std::fmt::Write;
+
+    if fmt == Format::Json {
+        return Ok(serde_json::to_string_pretty(report)?);
+    }
+    let target = &report.target;
+    let location = format_location(&target.file, target.span);
+    let mut out = String::new();
+    let name = &target.qualified_name;
+    match &report.status {
+        ExplanationStatus::Live { steps } => {
+            // Joining both branches of an interface proof would imply a
+            // direct reference between the receiver and the interface.
+            if steps
+                .iter()
+                .any(|s| matches!(s.evidence, Evidence::Implementation { .. }))
+            {
+                writeln!(out, "## Live · `{name}`")?;
+            } else {
+                let path: Vec<_> = steps
+                    .iter()
+                    .map(|s| s.symbol.qualified_name.as_str())
+                    .collect();
+                writeln!(out, "## Live · `{}`", path.join("` → `"))?;
+            }
+            writeln!(out)?;
+            for (i, step) in steps.iter().enumerate() {
+                let sym = &step.symbol;
+                write!(
+                    out,
+                    "{}. `{}` at `{}` · ",
+                    i + 1,
+                    sym.qualified_name,
+                    format_location(&sym.file, sym.span)
+                )?;
+                match &step.evidence {
+                    Evidence::Root { reason } => writeln!(out, "{reason} root")?,
+                    Evidence::Edge {
+                        from,
+                        edge_kind,
+                        confidence,
+                        file,
+                        line,
+                        via_bridge,
+                        ..
+                    } => {
+                        write!(
+                            out,
+                            "{edge_kind:?} from step {from} at `{file}:{line}` · {confidence:?}"
+                        )?;
+                        if let Some(bridge) = via_bridge {
+                            write!(out, " · `{bridge}`")?;
+                        }
+                        writeln!(out)?;
+                    }
+                    Evidence::Markdown { from } => {
+                        writeln!(out, "Markdown document/section from step {from}")?
+                    }
+                    Evidence::GoBuildSibling { from } => {
+                        writeln!(out, "Go build-tag sibling of step {from}")?
+                    }
+                    Evidence::Implementation {
+                        receiver,
+                        interface,
+                    } => writeln!(
+                        out,
+                        "implementation for receiver in step {receiver} and interface in step {interface}"
+                    )?,
+                }
+            }
+        }
+        ExplanationStatus::Dead { reason, confidence } => {
+            let detail = if *reason == "unreferenced" {
+                "No eligible incoming references."
+            } else {
+                "Incoming references exist, but no live root reaches this symbol."
+            };
+            writeln!(
+                out,
+                "## Dead · `{name}`\n\n`{location}` · {reason} · {confidence:?}\n\n{detail}"
+            )?;
+        }
+        ExplanationStatus::Excluded { reason } => {
+            let detail = match *reason {
+                DeadExclusion::TestScope | DeadExclusion::TestPath => {
+                    "Production scope excludes tests. Try --scope all."
+                }
+                DeadExclusion::Kind => "The symbol kind is outside --kinds.",
+                DeadExclusion::Language => "The language is outside --lang.",
+                DeadExclusion::Path => "The file is outside --path.",
+                DeadExclusion::MinConfidence => "The finding is below --min-confidence.",
+                DeadExclusion::NoClusters => {
+                    "--no-clusters hides unreachable symbols with incoming references."
+                }
+                DeadExclusion::RustMacro => "Internal Rust macros are omitted from dead reports.",
+                DeadExclusion::InternalOrGenerated => {
+                    "Internal or generated symbols are omitted from dead reports."
+                }
+            };
+            writeln!(out, "## Excluded · `{name}`\n\n`{location}` · {detail}")?;
+        }
+    }
+    Ok(out)
 }
 
 pub fn render_similar(pairs: &[SimilarPair], fmt: Format) -> Result<String> {
