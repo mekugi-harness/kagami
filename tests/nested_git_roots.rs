@@ -59,6 +59,129 @@ pub fn compute_metric(items: &[i32], bias: i32) -> i32 {
 "#;
 
 #[test]
+fn empty_git_directory_keeps_scoped_queries_in_the_parent_checkout() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-b", "main"]);
+    fs::create_dir_all(root.join("helper/.git")).unwrap();
+    write_file(root, ".kagami.toml", "ignore = [\"helper/ignored.rs\"]\n");
+    write_file(root, ".deadcode-allowlist", "registered\n");
+    write_file(root, "helper/ignored.rs", "fn ignored() {}\n");
+    write_file(
+        root,
+        "helper/mod.rs",
+        &format!("pub fn registered() {{}}\nfn orphan() {{}}\n{DUP_BODY_RUST}"),
+    );
+    write_file(
+        root,
+        "main.rs",
+        "mod helper;\nfn main() { helper::compute_metric(&[1], 2); }\n",
+    );
+    write_file(root, "peer.rs", DUP_BODY_RUST);
+
+    let cache = TempDir::new().unwrap();
+    let run = |cwd: &Path, args: &[&str]| -> serde_json::Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_kagami"))
+            .current_dir(cwd)
+            .arg("--cache-dir")
+            .arg(cache.path())
+            .args(["--format", "json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let file = "helper/mod.rs";
+    for scope in [file, "help*/mod.rs"] {
+        let blast = run(
+            root,
+            &[
+                "blast-radius",
+                file,
+                "compute_metric",
+                "--path",
+                scope,
+                "main.rs",
+            ],
+        );
+        assert_eq!(blast["target"]["file"], file);
+        assert_eq!(blast["impacts"][0]["file"], "main.rs");
+        assert_eq!(blast["impacts"][0]["symbol"], "main");
+    }
+
+    let helper = root.join("helper");
+    let parent_store = CacheStore::with_base_dir(root, Some(cache.path()));
+    let helper_store = CacheStore::with_base_dir(&helper, Some(cache.path()));
+    assert!(parent_store.shared_blobs_dir().unwrap().is_dir());
+    for scope in ["helper", "help*/*.rs"] {
+        let dead = run(root, &["dead", "--path", scope]);
+        let symbols = dead["symbols"].as_array().unwrap();
+        assert_eq!(symbols.len(), 1, "{dead}");
+        assert_eq!(symbols[0]["symbol"], "orphan");
+        assert_eq!(symbols[0]["file"], file);
+    }
+    assert!(parent_store.graph_path().is_file());
+    assert!(!helper_store.dir().exists());
+
+    let explain = run(root, &["dead", "--explain", file, "compute_metric"]);
+    assert_eq!(explain["status"], "live");
+    assert_eq!(explain["target"]["file"], file);
+    let pairs = run(
+        root,
+        &["similar", "--path", "help*/mod.rs", "--min-nodes", "8"],
+    );
+    assert!(
+        pairs.as_array().unwrap().iter().any(|pair| {
+            let files = [&pair["file_a"], &pair["file_b"]];
+            files.iter().any(|f| *f == file) && files.iter().any(|f| *f == "peer.rs")
+        }),
+        "{pairs}"
+    );
+
+    // An explicit non-Git root still owns its own scoped extract cache.
+    let local = run(
+        &helper,
+        &[
+            "blast-radius",
+            "mod.rs",
+            "compute_metric",
+            "--path",
+            "mod.rs",
+        ],
+    );
+    assert_eq!(local["target"]["file"], "mod.rs");
+    assert!(helper_store.cache_path().is_file());
+    assert!(helper_store.shared_blobs_dir().is_none());
+}
+
+#[test]
+fn incomplete_git_directories_do_not_hide_a_real_nested_checkout() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-b", "main", "nested"]);
+    let nested = root.join("nested").canonicalize().unwrap();
+    write_file(root, "nested/helper/.git/HEAD", "ref: refs/heads/main\n");
+    fs::create_dir_all(nested.join("helper/.git/objects")).unwrap();
+    let target = "nested/helper/missing.rs";
+    let resolved = resolve_target_root(root, &[], Some(target)).unwrap();
+    assert_eq!(resolved.root, nested);
+    assert_eq!(resolved.file_path.as_deref(), Some("helper/missing.rs"));
+
+    write_file(root, "nested/helper/.git/commondir", "../../.git\n");
+    write_file(root, "other/.git", "gitdir: missing\n");
+    for path in [target, "other/missing.rs"] {
+        let err = resolve_target_root(root, &["nested/main.rs".into()], Some(path)).unwrap_err();
+        assert!(err.to_string().contains("multiple git roots"), "{err}");
+    }
+}
+
+#[test]
 fn test_worktree_dead_similar_blast_radius_isolation_and_configs() {
     let dir = TempDir::new().unwrap();
     let parent = dir.path().join("repo");

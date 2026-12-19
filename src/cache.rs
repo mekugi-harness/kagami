@@ -100,7 +100,8 @@ pub fn detect_git_common_dir(root: &Path) -> Option<PathBuf> {
     let dot_git = root.join(".git");
     let meta = fs::metadata(&dot_git).ok()?;
     if meta.is_dir() {
-        return Some(fs::canonicalize(&dot_git).unwrap_or(dot_git));
+        return crate::config::has_git_dir_layout(&dot_git)
+            .then(|| fs::canonicalize(&dot_git).unwrap_or(dot_git));
     }
     if !meta.is_file() {
         return None;

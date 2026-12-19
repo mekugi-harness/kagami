@@ -2,7 +2,26 @@
 
 ## Global Flags
 - `--root <dir>`: Repository root (default: current directory).
-- `--path <path-or-glob>...`: Repeatable and multi-value (`num_args = 1..`) relative path or glob filter restricting reported results (or indexed scope for `blast-radius`), supporting both `--path a --path b` and `--path a b c` (including shell brace expansion). For `blast-radius`, pass `--path` before `blast-radius` or after `<file_path> [symbol]` (or use `--path=<val>` / `--`) so variadic path values do not consume positional arguments. Literal paths containing glob metacharacters (such as SvelteKit/Next.js `[id]` routes) are matched literally. For `dead` and `similar`, the full repository is indexed and `--path` is applied as a post-filter so callers and duplicate helpers outside `--path` remain visible. When `--path` (or `blast-radius <file_path>`) resolves inside a nested git worktree or submodule strictly below `--root` (detected via a `.git` file or directory), analysis re-roots to that nested repository—isolating the `CodeGraph`, `.kagami.toml`, `.deadcode-allowlist`, and per-checkout cache—and rebases target paths relative to it. Passing targets that span multiple distinct git roots returns a non-zero error listing deduplicated root mappings and copy-pasteable `kagami --root <path> ...` commands for each detected root (or for `blast-radius`, the owning checkout of `<file_path>`).
+- `--path <path-or-glob>...` accepts repeated flags or multiple relative
+  paths and globs, including shell brace expansion. Both `--path a --path b`
+  and `--path a b` work. For `blast-radius`, put the flag before the command
+  or after `<file_path> [symbol]`. You can also use `--path=<val>` or `--` to
+  keep positional arguments separate. Existing paths with glob characters
+  (such as SvelteKit or Next.js `[id]` routes) match literally.
+  `blast-radius` indexes only the selected scope. `dead` and `similar` index
+  the full repository before filtering results so callers and duplicate
+  helpers outside the scope remain visible.
+
+  A path or target file inside a nested Git checkout below `--root` selects
+  that checkout's graph, `.kagami.toml`, `.deadcode-allowlist`, and cache.
+  Paths are rebased to the selected checkout. A `.git` file marks a boundary,
+  as in linked worktrees and submodules. A `.git` directory needs `HEAD` and
+  either both `objects` and `refs` directories or a `commondir` file. An
+  empty `.git` directory leaves the surrounding checkout in control.
+
+  Targets spanning distinct roots produce a non-zero exit with deduplicated
+  root mappings and a `kagami --root <path> ...` command for each root.
+  For `blast-radius` only the target file's checkout gets a command.
 - `--no-cache`: Bypass externalized zstd-compressed binary caches (`cache.bin`, `manifest.bin`, `graph.bin`, `ir_sig.bin`, `ir_manifest.bin`).
 - `--cache-dir <dir>`: Override the external cache base directory (default: `$KAGAMI_CACHE_DIR`, `$XDG_CACHE_HOME/kagami`, or `$HOME/.cache/kagami`). Per-file extracts are shared across git worktrees under the same `git-common-dir`; working trees are never written to.
 - `--scip <path>`: Repeatable path to SCIP index files (`.scip` protobuf or `.scip.json`) to overlay compiler-exact edges (`Confidence::Exact`).

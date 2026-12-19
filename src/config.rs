@@ -307,8 +307,25 @@ fn strip_path_under_base(base_root: &Path, raw: &str) -> Option<(String, bool)> 
     Some((cleaned, trailing_slash))
 }
 
+/// A helper can leave an empty or partial .git directory in a checkout.
+/// Check its layout without opening files or following links to their targets.
+pub(crate) fn has_git_dir_layout(dot_git: &Path) -> bool {
+    let has = |name: &str, kind: fn(&fs::Metadata) -> bool| {
+        match fs::symlink_metadata(dot_git.join(name)) {
+            // HEAD can point to an unborn branch.
+            Ok(meta) => meta.is_symlink() || kind(&meta),
+            // An unreadable checkout must retain its boundary.
+            Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+        }
+    };
+    has("HEAD", fs::Metadata::is_file)
+        && (has("commondir", fs::Metadata::is_file)
+            || (has("objects", fs::Metadata::is_dir) && has("refs", fs::Metadata::is_dir)))
+}
+
 fn strict_nested_git_root(base_root: &Path, dir: &Path) -> Option<PathBuf> {
-    if !dir.join(".git").exists() {
+    let dot_git = dir.join(".git");
+    if fs::metadata(&dot_git).ok()?.is_dir() && !has_git_dir_layout(&dot_git) {
         return None;
     }
     let canon = dir.canonicalize().ok()?;
