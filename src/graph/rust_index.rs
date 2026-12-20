@@ -486,6 +486,98 @@ pub fn propagate_rust_cfg_test_modules(
             ext.cfg_gated_symbols.clear();
         }
     }
+
+    mark_rust_library_public_methods(extracts, &lib_roots, &prod_children, &target_roots);
+}
+
+/// Mark `pub` methods on `pub` structs, enums, and traits reachable from an active Cargo
+/// library crate root (`src/lib.rs` or explicit `[lib].path`) as entrypoints so heuristic
+/// dead-symbol analysis does not flag public library API methods as unreferenced.
+fn mark_rust_library_public_methods(
+    extracts: &mut [FileExtract],
+    lib_roots: &FxHashSet<&str>,
+    prod_children: &FxHashMap<String, Vec<String>>,
+    target_roots: &FxHashSet<String>,
+) {
+    if lib_roots.is_empty() {
+        return;
+    }
+
+    let file_to_idx: FxHashMap<String, usize> = extracts
+        .iter()
+        .enumerate()
+        .filter(|(_, ext)| ext.lang == Language::Rust && !ext.is_test_file)
+        .map(|(idx, ext)| (ext.file.clone(), idx))
+        .collect();
+
+    let mut active_lib_roots: Vec<&str> = lib_roots
+        .iter()
+        .copied()
+        .filter(|root| file_to_idx.contains_key(*root))
+        .collect();
+    if active_lib_roots.is_empty() {
+        return;
+    }
+    active_lib_roots.sort_unstable();
+
+    for lib_root in active_lib_roots {
+        let mut visited: FxHashSet<String> = FxHashSet::default();
+        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        visited.insert(lib_root.to_string());
+        queue.push_back(lib_root.to_string());
+
+        while let Some(curr) = queue.pop_front() {
+            if let Some(children) = prod_children.get(&curr) {
+                for ch in children {
+                    let is_other_target = ch != lib_root
+                        && (target_roots.contains(ch) || ch.ends_with("/main.rs") || ch == "main.rs");
+                    if !is_other_target && file_to_idx.contains_key(ch) && visited.insert(ch.clone()) {
+                        queue.push_back(ch.clone());
+                    }
+                }
+            }
+        }
+
+        let mut lib_indices: Vec<usize> = visited
+            .iter()
+            .filter_map(|f| file_to_idx.get(f).copied())
+            .collect();
+        lib_indices.sort_unstable();
+
+        let mut pub_types: FxHashSet<String> = FxHashSet::default();
+        for &idx in &lib_indices {
+            for sym in &extracts[idx].symbols {
+                if !sym.is_test
+                    && sym.visibility == Visibility::Public
+                    && matches!(
+                        sym.kind,
+                        SymbolKind::Struct | SymbolKind::Enum | SymbolKind::Trait
+                    )
+                {
+                    pub_types.insert(sym.name.clone());
+                }
+            }
+        }
+
+        if pub_types.is_empty() {
+            continue;
+        }
+
+        for &idx in &lib_indices {
+            for sym in &mut extracts[idx].symbols {
+                if !sym.is_test
+                    && sym.kind == SymbolKind::Method
+                    && sym.visibility == Visibility::Public
+                    && let Some((owner, _)) = sym.qualified_name.rsplit_once("::")
+                {
+                    let owner_base = owner.split('<').next().unwrap_or(owner).trim();
+                    if pub_types.contains(owner_base) {
+                        sym.is_entrypoint = true;
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]

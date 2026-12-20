@@ -437,3 +437,182 @@ fn main() {
         "let snapshot inside macro must not mark file_audio::snapshot alive; dead={dead:?}"
     );
 }
+
+#[test]
+fn rust_lib_crate_pub_methods_on_pub_types_are_live_while_internal_and_bin_stay_dead() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        r#"[package]
+name = "imgpack_like"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "imgpack_like"
+path = "src/lib.rs"
+
+[[bin]]
+name = "imgpack_like"
+path = "src/main.rs"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"
+mod sub;
+
+pub struct Gallery {
+    count: usize,
+}
+
+impl Gallery {
+    pub fn archive_count(&self) -> usize {
+        self.count
+    }
+
+    pub fn list(&self) -> usize {
+        self.list_filtered()
+    }
+
+    fn list_filtered(&self) -> usize {
+        self.count
+    }
+
+    fn genuinely_dead_private(&self) {}
+    pub(crate) fn genuinely_dead_internal(&self) {}
+}
+
+pub(crate) struct InternalWorker;
+
+impl InternalWorker {
+    pub fn internal_worker_pub_method(&self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_gallery_list() {
+        let g = Gallery { count: 1 };
+        assert_eq!(g.list(), 1);
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/sub.rs"),
+        r#"
+use crate::Gallery;
+
+impl Gallery {
+    pub fn sub_api(&self) -> usize {
+        self.count
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        r#"
+pub struct BinOnlyStruct;
+
+impl BinOnlyStruct {
+    pub fn bin_unused_pub_method(&self) {}
+}
+
+fn main() {}
+"#,
+    )
+    .unwrap();
+
+    let graph = build_test_graph(root);
+    let report = analyze_dead(
+        &graph,
+        &DeadOptions {
+            scope: DeadScope::Prod,
+            kinds: DeadKinds::Callables,
+            ..Default::default()
+        },
+    );
+    let dead: HashSet<&str> = report.symbols.iter().map(|s| s.symbol.as_str()).collect();
+
+    assert!(
+        !dead.contains("Gallery::archive_count"),
+        "pub method on pub struct in lib.rs must not be flagged dead: {dead:?}"
+    );
+    assert!(
+        !dead.contains("Gallery::list"),
+        "pub method on pub struct in lib.rs (also called by tests) must not be flagged dead: {dead:?}"
+    );
+    assert!(
+        !dead.contains("Gallery::list_filtered"),
+        "private helper called by pub lib method must stay live: {dead:?}"
+    );
+    assert!(
+        !dead.contains("Gallery::sub_api"),
+        "pub method on pub library struct defined in submodule must not be flagged dead: {dead:?}"
+    );
+    assert!(
+        dead.contains("Gallery::genuinely_dead_private"),
+        "private dead method on pub struct must remain dead: {dead:?}"
+    );
+    assert!(
+        dead.contains("Gallery::genuinely_dead_internal"),
+        "pub(crate) dead method on pub struct must remain dead: {dead:?}"
+    );
+    assert!(
+        dead.contains("InternalWorker::internal_worker_pub_method"),
+        "pub method on pub(crate) struct must remain dead: {dead:?}"
+    );
+    assert!(
+        dead.contains("BinOnlyStruct::bin_unused_pub_method"),
+        "pub method on bin-target struct in src/main.rs must remain dead: {dead:?}"
+    );
+}
+
+#[test]
+fn rust_bin_only_crate_pub_methods_stay_dead() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"bin_only\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        r#"
+pub struct CliHelper;
+
+impl CliHelper {
+    pub fn unused(&self) {}
+}
+
+fn main() {}
+"#,
+    )
+    .unwrap();
+
+    let graph = build_test_graph(root);
+    let report = analyze_dead(
+        &graph,
+        &DeadOptions {
+            scope: DeadScope::Prod,
+            kinds: DeadKinds::Callables,
+            ..Default::default()
+        },
+    );
+    let dead: HashSet<&str> = report.symbols.iter().map(|s| s.symbol.as_str()).collect();
+    assert!(
+        dead.contains("CliHelper::unused"),
+        "pub method in bin-only crate must remain flagged dead: {dead:?}"
+    );
+}
