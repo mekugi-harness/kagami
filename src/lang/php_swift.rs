@@ -360,7 +360,19 @@ impl Extractor<'_> {
                 if st.kind() == "property_declaration"
                     && let Some(name) = field(st, "name").and_then(|p| field(p, "bound_identifier"))
                 {
-                    block.locals.insert(self.txt(name).to_string());
+                    let key = self.txt(name).to_string();
+                    block.locals.insert(key.clone());
+                    // Always clear any outer type binding so shadowing cannot reuse it.
+                    block.types.remove(&key);
+                    if let Some(t) = children(st)
+                        .find(|x| x.kind() == "type_annotation")
+                        .and_then(|ann| field(ann, "type").or_else(|| field(ann, "name")))
+                    {
+                        let value = self.txt(t);
+                        if !value.contains(['?', '<', '|', '&', '[', ' ']) {
+                            block.types.insert(key, value.into());
+                        }
+                    }
                 }
             }
             return;
@@ -429,12 +441,19 @@ impl Extractor<'_> {
                 let vis = visibility(n, self.src, php);
                 let main_type =
                     !php && kind == "class_declaration" && has_main_attribute(n, self.src);
-                let main_method = !php
-                    && raw == "main"
+                let main_owner = !php
                     && n.parent()
                         .and_then(|p| p.parent())
                         .is_some_and(|p| has_main_attribute(p, self.src));
-                let id = self.declare(n, &raw, &q, k, vis, main_type || main_method);
+                let main_method = main_owner && raw == "main";
+                let main_body = main_owner
+                    && kind == "property_declaration"
+                    && raw == "body"
+                    && field(n, "computed_value").is_some()
+                    && n.parent()
+                        .and_then(|p| p.parent())
+                        .is_some_and(|p| has_app_conformance(p, self.src));
+                let id = self.declare(n, &raw, &q, k, vis, main_type || main_method || main_body);
                 let mut inner = s.clone();
                 inner.owner = id.clone();
                 if matches!(k, SymbolKind::Method | SymbolKind::Function) {
@@ -695,6 +714,15 @@ fn has_main_attribute(n: Node<'_>, src: &str) -> bool {
     children(n)
         .filter(|m| m.kind() == "modifiers")
         .any(|m| children(m).any(|a| node_text(a, src) == "@main"))
+}
+fn has_app_conformance(n: Node<'_>, src: &str) -> bool {
+    children(n)
+        .filter(|c| c.kind() == "inheritance_specifier")
+        .filter_map(|c| field(c, "inherits_from"))
+        .any(|t| {
+            let name = node_text(t, src);
+            name == "App" || name.ends_with(".App")
+        })
 }
 fn swift_callee(mut n: Node<'_>) -> Node<'_> {
     while field(n, "op").is_some()

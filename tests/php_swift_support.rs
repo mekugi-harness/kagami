@@ -335,3 +335,256 @@ function plain($x){return $x->count();} function filtered($x){return $x->filter(
     assert_eq!(irs.len(), 2);
     assert_ne!(irs[0].body, irs[1].body);
 }
+
+#[test]
+fn swift_typed_locals_emit_calls_and_respect_shadowing() {
+    let src = r#"struct Holder {
+    func read() -> Int { return 1 }
+}
+struct Other {
+    func read() -> Int { return 2 }
+}
+func start() {
+    let holder: Holder = Holder()
+    holder.read()
+}
+func shadowed() {
+    let holder: Holder = Holder()
+    if true {
+        let holder = Other()
+        holder.read()
+    }
+}
+func retyped() {
+    let holder: Holder = Holder()
+    if true {
+        let holder: Other = Other()
+        holder.read()
+    }
+}
+"#;
+    let g =
+        CodeGraph::build_from_sources(&[("Sources/App/locals.swift", src.as_bytes())], &Default::default())
+            .unwrap();
+    let calls = |from: &str, to: &str| {
+        g.edges.iter().any(|e| {
+            e.kind == EdgeKind::Calls
+                && g.symbols[&e.from].qualified_name == from
+                && g.symbols[&e.to].qualified_name == to
+        })
+    };
+    assert!(calls("start", "Holder.read"), "expected start -> Holder.read");
+    assert!(
+        !calls("shadowed", "Holder.read"),
+        "shadowed untyped local must not resolve to outer Holder"
+    );
+    assert!(
+        calls("retyped", "Other.read"),
+        "expected retyped -> Other.read"
+    );
+    assert!(
+        !calls("retyped", "Holder.read"),
+        "retyped local must not resolve to outer Holder"
+    );
+}
+
+#[test]
+fn swiftui_app_body_keeps_startup_helper_live_without_marking_unrelated_roots() {
+    let src = r#"@main
+struct Demo: App {
+    var body: some Scene {
+        WindowGroup {
+            makeRootView()
+        }
+    }
+    var unrelated: Int { return unrelatedHelper() }
+}
+func makeRootView() -> Int { return 1 }
+func unrelatedHelper() -> Int { return 2 }
+"#;
+    let g =
+        CodeGraph::build_from_sources(&[("Sources/App/Demo.swift", src.as_bytes())], &Default::default())
+            .unwrap();
+    assert!(
+        g.symbols
+            .values()
+            .any(|s| s.qualified_name == "Demo.body" && s.is_entrypoint)
+    );
+    assert!(
+        !g.symbols
+            .values()
+            .any(|s| s.qualified_name == "Demo.unrelated" && s.is_entrypoint)
+    );
+    assert!(
+        !g.symbols
+            .values()
+            .any(|s| s.qualified_name == "unrelatedHelper" && s.is_entrypoint)
+    );
+    assert!(g.edges.iter().any(|e| e.kind == EdgeKind::Calls
+        && g.symbols[&e.from].qualified_name == "Demo.body"
+        && g.symbols[&e.to].qualified_name == "makeRootView"));
+}
+
+#[test]
+fn php_elseif_and_final_else_are_preserved_in_source_order() {
+    let src = r#"<?php
+function withLoop($x) {
+    if ($x === 1) {
+        return 1;
+    } elseif ($x === 2) {
+        return 2;
+    } elseif ($x === 3) {
+        return 3;
+    } else {
+        while ($x > 0) {
+            $x = $x - 1;
+        }
+        return 0;
+    }
+}
+function withoutLoop($x) {
+    if ($x === 1) {
+        return 1;
+    } elseif ($x === 2) {
+        return 2;
+    } elseif ($x === 3) {
+        return 3;
+    } else {
+        return 0;
+    }
+}
+function distinctMiddle($x) {
+    if ($x === 1) {
+        return 1;
+    } elseif ($x === 2) {
+        return $x + 2;
+    } elseif ($x === 3) {
+        return 3;
+    } else {
+        return 0;
+    }
+}
+"#;
+    let g = CodeGraph::build_from_sources(&[("branches.php", src.as_bytes())], &Default::default())
+        .unwrap();
+    let funcs = &g.extracts[0].ir_funcs;
+    assert_eq!(funcs.len(), 3);
+    assert_ne!(funcs[0].body, funcs[1].body);
+    assert_ne!(funcs[1].body, funcs[2].body);
+    // Verify source-order nesting: if -> elseif -> elseif -> else
+    let root = match &funcs[0].body {
+        kagami::ir::IrNode::Seq(items) if items.len() == 1 => &items[0],
+        other => other,
+    };
+    let kagami::ir::IrNode::Branch {
+        else_br: Some(b1), ..
+    } = root
+    else {
+        panic!("expected outer Branch: {:?}", funcs[0].body);
+    };
+    let kagami::ir::IrNode::Branch {
+        else_br: Some(b2), ..
+    } = b1.as_ref()
+    else {
+        panic!("expected first elseif Branch: {:?}", b1);
+    };
+    let kagami::ir::IrNode::Branch {
+        else_br: Some(final_else),
+        ..
+    } = b2.as_ref()
+    else {
+        panic!("expected second elseif Branch: {:?}", b2);
+    };
+    assert!(
+        matches!(
+            final_else.as_ref(),
+            kagami::ir::IrNode::Seq(items)
+                if matches!(items.first(), Some(kagami::ir::IrNode::Loop { .. }))
+        ),
+        "expected final else with loop, got: {final_else:?}"
+    );
+    let pairs = find_similar(
+        funcs,
+        &SimilarOptions {
+            min_nodes: 2,
+            min_similarity: 1.0,
+            ..Default::default()
+        },
+    );
+    assert!(
+        !pairs.iter().any(|p| p.match_kind == "exact-ir"),
+        "distinct elseif/else chains must not match as exact-ir: {pairs:?}"
+    );
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn cli_swiftui_dead_and_typed_local_blast_radius() {
+    use std::{fs, process::Command};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("App.swift"),
+        r#"@main
+struct Demo: App {
+    var body: some Scene {
+        WindowGroup {
+            makeRootView()
+        }
+    }
+    var unusedProp: Int { return unusedHelper() }
+}
+func makeRootView() -> Int { return 1 }
+func unusedHelper() -> Int { return 2 }
+struct Holder {
+    func read() -> Int { return 3 }
+}
+func start() {
+    let holder: Holder = Holder()
+    holder.read()
+}
+"#,
+    )
+    .unwrap();
+    let cli = |args: &[&str]| -> serde_json::Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_kagami"))
+            .arg("--root")
+            .arg(root)
+            .args(["--no-cache", "--format", "json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let dead = cli(&["dead", "--lang", "swift"]);
+    let dead_names: Vec<&str> = dead["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["symbol"].as_str())
+        .collect();
+    assert!(
+        !dead_names.contains(&"makeRootView"),
+        "makeRootView must stay live: {dead_names:?}"
+    );
+    assert!(
+        dead_names.contains(&"unusedHelper"),
+        "unusedHelper must remain dead: {dead_names:?}"
+    );
+    let blast = cli(&["blast-radius", "App.swift", "Holder.read"]);
+    let impacted: Vec<&str> = blast["impacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["symbol"].as_str())
+        .collect();
+    assert!(
+        impacted.contains(&"start"),
+        "expected start in Holder.read blast-radius: {blast}"
+    );
+}

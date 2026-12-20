@@ -52,14 +52,37 @@ pub(super) fn lower(n: Node<'_>, src: &str) -> I {
             let mut bodies = children(n).filter(|x| x.kind() == "statements");
             let cond = field(n, "condition");
             let then = field(n, "body").or_else(|| bodies.next());
-            let alt = field(n, "alternative")
-                .or_else(|| bodies.next())
-                .or_else(|| children(n).find(|x| x.kind() == "if_statement"));
+            let mut cursor = n.walk();
+            let alts: Vec<_> = n.children_by_field_name("alternative", &mut cursor).collect();
+            let else_br = if !alts.is_empty() {
+                alts.into_iter().rev().fold(None, |acc, alt| match alt.kind() {
+                    "else_if_clause" => {
+                        let c = field(alt, "condition");
+                        let t = field(alt, "body");
+                        if let (Some(c), Some(t)) = (c, t) {
+                            Some(Box::new(I::Branch {
+                                cond: bx(c),
+                                then_br: bx(t),
+                                else_br: acc,
+                            }))
+                        } else {
+                            Some(bx(alt))
+                        }
+                    }
+                    "else_clause" => Some(Box::new(field(alt, "body").map_or_else(opaque, sub))),
+                    _ => Some(bx(alt)),
+                })
+            } else {
+                bodies
+                    .next()
+                    .or_else(|| children(n).find(|x| x.kind() == "if_statement"))
+                    .map(bx)
+            };
             if let (Some(c), Some(t)) = (cond, then) {
                 I::Branch {
                     cond: bx(c),
                     then_br: bx(t),
-                    else_br: alt.map(bx),
+                    else_br,
                 }
             } else {
                 opaque()
