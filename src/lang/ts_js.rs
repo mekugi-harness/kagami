@@ -644,6 +644,7 @@ fn extract_with_context_inner(
         is_sveltekit_route,
         is_nextjs_app: lang != Language::Svelte && is_nextjs_app_file(rel_path),
         is_js_config: lang != Language::Svelte && is_js_config_file(rel_path),
+        is_storybook_story: lang != Language::Svelte && is_storybook_story_file(rel_path),
     };
     let is_test_file = rel_path.contains(".test.")
         || rel_path.contains(".spec.")
@@ -858,7 +859,11 @@ fn extract_with_context_inner(
                                     for sym in symbols.iter_mut() {
                                         if sym.name == ident {
                                             sym.visibility = Visibility::Public;
-                                            if !is_test_file && entry_flags.is_nextjs_app && is_nextjs_named_export(ident) {
+                                            if !is_test_file
+                                                && (entry_flags.is_storybook_story
+                                                    || (entry_flags.is_nextjs_app
+                                                        && is_nextjs_named_export(ident)))
+                                            {
                                                 sym.is_entrypoint = true;
                                             }
                                         }
@@ -944,6 +949,7 @@ struct TsFileEntryFlags {
     is_sveltekit_route: bool,
     is_nextjs_app: bool,
     is_js_config: bool,
+    is_storybook_story: bool,
 }
 
 fn is_nextjs_app_file(rel_path: &str) -> bool {
@@ -1014,6 +1020,16 @@ fn is_js_config_file(rel_path: &str) -> bool {
     matches!(ext, "js" | "mjs" | "cjs" | "ts" | "mts" | "cts")
         && stem.ends_with(".config")
         && stem.len() > ".config".len()
+}
+
+fn is_storybook_story_file(rel_path: &str) -> bool {
+    let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    let Some((stem, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts")
+        && ((stem.ends_with(".stories") && stem.len() > ".stories".len())
+            || (stem.ends_with(".story") && stem.len() > ".story".len()))
 }
 
 pub(crate) fn extract_wails_go_target(specifier: &str) -> Option<(String, String)> {
@@ -1554,7 +1570,9 @@ fn walk_ts_nodes(
                         visibility: Visibility::Public,
                         is_test: is_test_file,
                         is_entrypoint: !is_test_file
-                            && (entry_flags.is_nextjs_app || entry_flags.is_js_config),
+                            && (entry_flags.is_nextjs_app
+                                || entry_flags.is_js_config
+                                || entry_flags.is_storybook_story),
                         is_dynamic_candidate: false,
                         is_generated: false,
                         package_or_module: rel_path.to_string(),
@@ -1657,8 +1675,9 @@ fn walk_ts_nodes(
                                     if sym.name == ident {
                                         sym.visibility = Visibility::Public;
                                         if !is_test_file
-                                            && entry_flags.is_nextjs_app
-                                            && is_nextjs_named_export(ident)
+                                            && (entry_flags.is_storybook_story
+                                                || (entry_flags.is_nextjs_app
+                                                    && is_nextjs_named_export(ident)))
                                         {
                                             sym.is_entrypoint = true;
                                         }
@@ -1670,7 +1689,10 @@ fn walk_ts_nodes(
                             let re_id = make_symbol_id(rel_path, export_name, span.start_line);
                             let is_reexport_entry = !is_test_file
                                 && ((export_name == "<default>"
-                                    && (entry_flags.is_nextjs_app || entry_flags.is_js_config))
+                                    && (entry_flags.is_nextjs_app
+                                        || entry_flags.is_js_config
+                                        || entry_flags.is_storybook_story))
+                                    || entry_flags.is_storybook_story
                                     || (entry_flags.is_nextjs_app
                                         && is_nextjs_named_export(export_name)));
                             symbols.push(Symbol {
@@ -1745,9 +1767,10 @@ fn walk_ts_nodes(
                             "load" | "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "actions"
                         ))
                         || (!is_test_file
-                            && entry_flags.is_nextjs_app
                             && exported
-                            && is_nextjs_named_export(&name));
+                            && (entry_flags.is_storybook_story
+                                || (entry_flags.is_nextjs_app
+                                    && is_nextjs_named_export(&name))));
                     symbols.push(Symbol {
                         id: id.clone(),
                         name: name.clone(),
@@ -1813,9 +1836,10 @@ fn walk_ts_nodes(
                                         "load" | "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "actions"
                                     ))
                                     || (!is_test_file
-                                        && entry_flags.is_nextjs_app
                                         && exported
-                                        && is_nextjs_named_export(&name));
+                                        && (entry_flags.is_storybook_story
+                                            || (entry_flags.is_nextjs_app
+                                                && is_nextjs_named_export(&name))));
                                 symbols.push(Symbol {
                                     id: id.clone(),
                                     name: name.clone(),
@@ -1885,9 +1909,10 @@ fn walk_ts_nodes(
                                             | "config"
                                     ))
                                     || (!is_test_file
-                                        && entry_flags.is_nextjs_app
                                         && exported
-                                        && is_nextjs_named_export(&name));
+                                        && (entry_flags.is_storybook_story
+                                            || (entry_flags.is_nextjs_app
+                                                && is_nextjs_named_export(&name))));
                                 let pure_react_wrapper = val_opt
                                     .is_some_and(|v| is_pure_react_wrapper_call(v, src));
                                 let react_hoc_fn = val_opt
@@ -1959,7 +1984,9 @@ fn walk_ts_nodes(
                         span,
                         visibility: if exported { Visibility::Public } else { Visibility::Private },
                         is_test: is_test_file,
-                        is_entrypoint: false,
+                        is_entrypoint: !is_test_file
+                            && exported
+                            && entry_flags.is_storybook_story,
                         is_dynamic_candidate: false,
                         is_generated: false,
                         package_or_module: rel_path.to_string(),

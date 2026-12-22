@@ -35,6 +35,9 @@ pub fn extract_with_control(
         && (comp_name.starts_with("+page")
             || comp_name.starts_with("+layout")
             || comp_name.starts_with("+error"));
+    let is_storybook_story = (comp_name.ends_with(".stories")
+        && comp_name.len() > ".stories".len())
+        || (comp_name.ends_with(".story") && comp_name.len() > ".story".len());
 
     let total_lines = src.lines().count().max(1);
     let comp_id = make_symbol_id(rel_path, &comp_name, 1);
@@ -52,7 +55,7 @@ pub fn extract_with_control(
         },
         visibility: Visibility::Public,
         is_test: false,
-        is_entrypoint: is_route,
+        is_entrypoint: is_route || is_storybook_story,
         is_dynamic_candidate: false,
         is_generated: false,
         package_or_module: rel_path.to_string(),
