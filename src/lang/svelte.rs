@@ -366,6 +366,12 @@ fn scan_template(
                         &mut template_scopes,
                         exprs,
                         control,
+                        ts_js::SnippetTypes {
+                            component: comp_id,
+                            line: start_line,
+                            ctx,
+                            refs,
+                        },
                     )?;
                     line_num += src[i..=close_idx].bytes().filter(|&b| b == b'\n').count();
                     i = close_idx + 1;
@@ -689,6 +695,7 @@ fn push_mustache_exprs(
     template_scopes: &mut Vec<(TemplateScopeKind, HashSet<String>)>,
     exprs: &mut Vec<TemplateExpr>,
     control: ParseControl<'_>,
+    snippet: ts_js::SnippetTypes<'_>,
 ) -> Result<()> {
     if control.is_cancelled() {
         return Err(CancelledError.into());
@@ -877,11 +884,8 @@ fn push_mustache_exprs(
             && let Some(close) = rest.rfind(')')
             && close > open
         {
-            bound.extend(ts_js::extract_ts_binding_names(
-                &rest[open + 1..close],
-                rel_path,
-                control,
-            )?);
+            let params = &rest[open + 1..close];
+            bound = ts_js::extract_ts_bindings(params, rel_path, control, Some(snippet))?;
         }
         template_scopes.push((TemplateScopeKind::Block, bound));
         return Ok(());

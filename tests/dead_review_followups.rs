@@ -699,3 +699,68 @@ fn main() {
         assert!(dead.contains(name), "{dead:?}");
     }
 }
+
+#[test]
+fn svelte_snippet_tracks_local_and_imported_types_not_shadowed_values() {
+    let graph = build(&[
+        (
+            "main.ts",
+            r#"import { mount } from "svelte";
+import App from "./App.svelte";
+mount(App, {target: document.body});"#,
+        ),
+        ("row.ts", "export type Item = {id: string};"),
+        (
+            "App.svelte",
+            r#"<script lang="ts">
+import type { Item as Row } from './row';
+type DisplayRow = {id: string};
+function row() {}
+type Unused = number;
+</script>
+{#snippet activity(row: DisplayRow, others: Row[])}
+  {row.id} {others.length}
+{/snippet}
+{@render activity({id: "yes"}, [])}"#,
+        ),
+    ]);
+    let dead = dead_names(&graph, DeadScope::Prod);
+    for name in ["DisplayRow", "Item"] {
+        assert!(!dead.contains(name), "{dead:?}");
+    }
+    for name in ["row", "Unused"] {
+        assert!(dead.contains(name), "{dead:?}");
+    }
+}
+
+#[test]
+fn web_audio_process_needs_registered_worklet_class() {
+    let graph = build(&[(
+        "recorder.js",
+        r#"
+class Recorder extends AudioWorkletProcessor {
+    process() { this.flush(); return true; }
+    flush() {}
+    unused() {}
+}
+class Other extends AudioWorkletProcessor { process() {} }
+class Plain { process() {} }
+class Static extends AudioWorkletProcessor { static process() {} }
+registerProcessor("pcm", Recorder);
+registerProcessor("plain", Plain);
+registerProcessor("static", Static);
+"#,
+    )]);
+    let dead = dead_names(&graph, DeadScope::Prod);
+    for name in ["Recorder.process", "Recorder.flush"] {
+        assert!(!dead.contains(name), "{dead:?}");
+    }
+    for name in [
+        "Recorder.unused",
+        "Other.process",
+        "Plain.process",
+        "Static.process",
+    ] {
+        assert!(dead.contains(name), "{dead:?}");
+    }
+}

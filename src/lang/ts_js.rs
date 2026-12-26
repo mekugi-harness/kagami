@@ -27,6 +27,7 @@ pub(crate) struct TsRefContext {
     pub(crate) type_namespace_imports: HashMap<String, String>,
     pub(crate) local_callables: HashSet<String>,
     pub(crate) local_classes: HashSet<String>,
+    pub(crate) registered_processors: HashSet<String>,
     pub(crate) svelte_bind_this: HashMap<String, String>,
 }
 
@@ -698,7 +699,8 @@ fn extract_with_context_inner(
         local_classes.extend(extra.local_classes.iter().cloned());
         svelte_bind_this.extend(extra.svelte_bind_this.clone());
     }
-    let ctx = TsRefContext {
+    let mut ctx = TsRefContext {
+        registered_processors: HashSet::new(),
         file: rel_path.to_string(),
         imported_bindings,
         type_imported_bindings,
@@ -752,6 +754,24 @@ fn extract_with_context_inner(
                 | "while_statement"
                 | "try_statement" => {
                     has_top_level_exec = true;
+                    if ch.kind() == "expression_statement"
+                        && let Some(call) = ch.named_child(0)
+                        && call.kind() == "call_expression"
+                        && call
+                            .child_by_field_name("function")
+                            .is_some_and(|f| node_text(f, src) == "registerProcessor")
+                        && !ctx.local_callables.contains("registerProcessor")
+                        && !ctx.imported_bindings.contains_key("registerProcessor")
+                        && let Some(args) = call.child_by_field_name("arguments")
+                        && let Some(class) = args
+                            .named_children(&mut args.walk())
+                            .filter(|n| n.kind() != "comment")
+                            .nth(1)
+                        && class.kind() == "identifier"
+                    {
+                        ctx.registered_processors
+                            .insert(node_text(class, src).to_owned());
+                    }
                     collect_ts_refs_and_bridges(
                         ch,
                         src,
@@ -2031,6 +2051,12 @@ fn walk_ts_nodes(
                                 .or_default()
                                 .push(format!("{}|{}", base_file, base_name));
                         }
+                        let is_worklet = ctx.registered_processors.contains(&cls)
+                            && base_class
+                                .as_ref()
+                                .is_some_and(|(base, _)| base == "AudioWorkletProcessor")
+                            && !ctx.local_classes.contains("AudioWorkletProcessor")
+                            && !ctx.imported_bindings.contains_key("AudioWorkletProcessor");
                         let cls_info = EnclosingClassInfo {
                             name: cls.clone(),
                             declared_methods,
@@ -2083,7 +2109,10 @@ fn walk_ts_nodes(
                                         span: mspan,
                                         visibility: Visibility::Public,
                                         is_test: is_test_file,
-                                        is_entrypoint: m == "constructor",
+                                        is_entrypoint: m == "constructor"
+                                            || (is_worklet
+                                                && m == "process"
+                                                && !has_child_kind(member, "static")),
                                         is_dynamic_candidate: true,
                                         is_generated: false,
                                         package_or_module: rel_path.to_string(),
@@ -2403,6 +2432,22 @@ pub(crate) fn extract_ts_binding_names(
     rel_path: &str,
     control: ParseControl<'_>,
 ) -> Result<HashSet<String>> {
+    extract_ts_bindings(pattern_src, rel_path, control, None)
+}
+
+pub(crate) struct SnippetTypes<'a> {
+    pub component: &'a str,
+    pub line: usize,
+    pub ctx: &'a TsRefContext,
+    pub refs: &'a mut Vec<RawRef>,
+}
+
+pub(crate) fn extract_ts_bindings(
+    pattern_src: &str,
+    rel_path: &str,
+    control: ParseControl<'_>,
+    snippet: Option<SnippetTypes<'_>>,
+) -> Result<HashSet<String>> {
     if control.is_cancelled() {
         return Err(CancelledError.into());
     }
@@ -2435,6 +2480,23 @@ pub(crate) fn extract_ts_binding_names(
             }
             if let Some(plist) = n.child_by_field_name("parameters") {
                 collect_ts_param_bindings(plist, &wrapped, &mut out);
+                if let Some(snippet) = snippet {
+                    for param in plist.named_children(&mut plist.walk()) {
+                        if let Some(ty) = param.child_by_field_name("type") {
+                            collect_ts_refs_and_bridges(
+                                ty,
+                                &wrapped,
+                                snippet.line.saturating_sub(1),
+                                snippet.component,
+                                snippet.ctx,
+                                &[],
+                                None,
+                                snippet.refs,
+                                &mut Vec::new(),
+                            );
+                        }
+                    }
+                }
             }
             break;
         }
