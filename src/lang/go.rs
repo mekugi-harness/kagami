@@ -4,11 +4,11 @@ use crate::lang::{
     node_span, node_text, parse_failure_to_anyhow, parse_with_control, strip_quotes,
 };
 use crate::model::{
-    BridgeHint, BridgeKind, BridgeRole, Confidence, EdgeKind, FileExtract, Language, RawRef,
-    ReceiverStep, Symbol, SymbolKind, Visibility, WailsBind,
+    BridgeHint, BridgeKind, BridgeRole, Confidence, EdgeKind, FileExtract, GoSignature, Language,
+    RawRef, ReceiverStep, Symbol, SymbolKind, Visibility, WailsBind,
 };
 use anyhow::Result;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use tree_sitter::{Node, Parser};
 
 const MAX_RECEIVER_CHAIN_LEN: usize = 12;
@@ -43,6 +43,7 @@ pub fn extract_with_control(
     let mut embedded_types: HashMap<String, Vec<String>> = HashMap::new();
     let mut struct_fields: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut func_return_types: HashMap<String, Vec<String>> = HashMap::new();
+    let mut go_method_signatures = HashMap::new();
     let mut go_blank_var_assertions: Vec<(String, String, usize)> = Vec::new();
     let mut linknames: Vec<GoLinknameDirective> = Vec::new();
 
@@ -57,7 +58,7 @@ pub fn extract_with_control(
             }
         }
     }
-    let pkg_aliases = build_pkg_alias_set(&imports);
+    let pkg_aliases = build_import_alias_map(&imports);
     let has_wails_import = imports.iter().any(|i| i.contains("wails"));
 
     struct GoParsedSegment {
@@ -326,6 +327,8 @@ pub fn extract_with_control(
                             is_generated: false,
                             package_or_module: pkg.clone(),
                         });
+                        go_method_signatures
+                            .insert(id.clone(), go_signature(child, src, &pkg_aliases));
                         let ret_types = extract_go_return_types(child, src);
                         if ret_types.iter().any(|t| !t.is_empty()) {
                             func_return_types.insert(id.clone(), ret_types);
@@ -862,6 +865,7 @@ pub fn extract_with_control(
         cfg_gated_symbols: HashMap::new(),
         go_build_tags,
         go_blank_var_assertions,
+        go_method_signatures,
         type_aliases: HashMap::new(),
         rust_uses: Vec::new(),
         rust_mod_paths: Vec::new(),
@@ -944,22 +948,22 @@ fn collect_var_const_specs<'a>(node: Node<'a>) -> Vec<Node<'a>> {
     specs
 }
 
-fn build_pkg_alias_set(imports: &[String]) -> HashSet<String> {
-    let mut aliases = HashSet::new();
+pub(crate) fn build_import_alias_map(imports: &[String]) -> HashMap<&str, &str> {
+    let mut alias_map = HashMap::new();
     for imp in imports {
-        if let Some((alias, _)) = imp.split_once('=') {
-            aliases.insert(alias.to_string());
+        if let Some((alias, path)) = imp.split_once('=') {
+            alias_map.insert(alias, path);
         } else if let Some(last) = imp.rsplit('/').next() {
-            aliases.insert(last.to_string());
+            alias_map.insert(last, imp.as_str());
             if last.starts_with('v')
                 && last[1..].chars().all(|c| c.is_ascii_digit())
                 && let Some(prev) = imp.rsplit('/').nth(1)
             {
-                aliases.insert(prev.to_string());
+                alias_map.insert(prev, imp.as_str());
             }
         }
     }
-    aliases
+    alias_map
 }
 
 /// Parse Go file-level build constraints (`//go:build` and legacy `// +build`)
@@ -1235,7 +1239,7 @@ fn try_split_generic_method_header(text: &str) -> Option<(&str, &str)> {
 fn prepass_go_pkg_vars(
     root: Node<'_>,
     src: &str,
-    pkg_aliases: &HashSet<String>,
+    pkg_aliases: &HashMap<&str, &str>,
     pkg_var_types: &mut HashMap<String, Vec<ReceiverStep>>,
     has_local_new: &mut bool,
 ) {
@@ -1728,6 +1732,68 @@ fn extract_embedded_type_name(node: Node<'_>, src: &str) -> Option<String> {
     }
 }
 
+fn go_signature(node: Node<'_>, src: &str, imports: &HashMap<&str, &str>) -> GoSignature {
+    // Compare tokens rather than source slices: aliases and trivia may
+    // occur inside a slice, map, pointer or generic argument too.
+    let type_name = |ty: Node<'_>| {
+        let mut name = String::new();
+        let mut cursor = ty.walk();
+        loop {
+            let n = cursor.node();
+            let text = node_text(n, src);
+            match n.kind() {
+                "comment" => {}
+                "package_identifier" => name.push_str(imports.get(text).copied().unwrap_or(text)),
+                "interface_type" if n.named_child_count() == 0 => name.push_str("any"),
+                "type_identifier" if !name.ends_with('.') => {
+                    // The package path is known only during graph construction.
+                    if !is_go_builtin_type(text) {
+                        name.push_str("@.");
+                    }
+                    name.push_str(match text {
+                        "byte" => "uint8",
+                        "rune" => "int32",
+                        other => other,
+                    });
+                }
+                _ if cursor.goto_first_child() => continue,
+                _ => name.push_str(text),
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return name;
+                }
+            }
+        }
+    };
+    let types = |field| {
+        let Some(list) = node.child_by_field_name(field) else {
+            return Vec::new();
+        };
+        if list.kind() != "parameter_list" {
+            return vec![type_name(list)];
+        }
+        let mut types = Vec::new();
+        for param in list.named_children(&mut list.walk()) {
+            if let Some(ty) = param.child_by_field_name("type") {
+                let mut name = type_name(ty);
+                if param.kind() == "variadic_parameter_declaration" {
+                    name.insert_str(0, "...");
+                }
+                let count = param
+                    .children_by_field_name("name", &mut param.walk())
+                    .count();
+                types.extend(std::iter::repeat_n(name, count.max(1)));
+            }
+        }
+        types
+    };
+    GoSignature {
+        params: types("parameters"),
+        results: types("result"),
+    }
+}
+
 fn extract_interface_members(node: Node<'_>, src: &str) -> (Vec<String>, Vec<String>) {
     let mut methods = Vec::new();
     let mut embeds = Vec::new();
@@ -2120,14 +2186,14 @@ fn collect_go_locals(
 }
 
 struct GoLocalEnv<'a> {
-    pkg_aliases: &'a HashSet<String>,
+    pkg_aliases: &'a HashMap<&'a str, &'a str>,
     pkg_var_types: &'a HashMap<String, Vec<ReceiverStep>>,
     locals: HashMap<String, Vec<(usize, usize, Option<Vec<ReceiverStep>>)>>,
 }
 
 impl<'a> GoLocalEnv<'a> {
     fn new(
-        pkg_aliases: &'a HashSet<String>,
+        pkg_aliases: &'a HashMap<&'a str, &'a str>,
         pkg_var_types: &'a HashMap<String, Vec<ReceiverStep>>,
     ) -> Self {
         Self {
@@ -2179,7 +2245,7 @@ impl<'a> GoLocalEnv<'a> {
     }
 
     fn is_pkg_alias(&self, name: &str, pos: usize) -> bool {
-        self.pkg_aliases.contains(name) && !self.is_local_at(name, pos)
+        self.pkg_aliases.contains_key(name) && !self.is_local_at(name, pos)
     }
 
     fn seed_param_list(&mut self, param_list: Node<'_>, src: &str, start: usize, end: usize) {
@@ -2478,10 +2544,24 @@ fn resolve_expr_chain(
             if result_index != 0 {
                 return None;
             }
-            let ty = expr
-                .child_by_field_name("type")
-                .and_then(|t| extract_go_type_name(t, src))?;
-            Some(vec![ReceiverStep::Type(ty)])
+            let ty = expr.child_by_field_name("type")?;
+            if ty.kind() == "interface_type" {
+                let mut methods = Vec::new();
+                for elem in ty.named_children(&mut ty.walk()) {
+                    match elem.kind() {
+                        "method_elem" => {
+                            let name = node_text(elem.child_by_field_name("name")?, src);
+                            methods
+                                .push((name.to_owned(), go_signature(elem, src, env.pkg_aliases)));
+                        }
+                        "comment" => {}
+                        // Do not treat a partial set with unknown embeds as sufficient.
+                        _ => return None,
+                    }
+                }
+                return Some(vec![ReceiverStep::GoInterface(methods)]);
+            }
+            Some(vec![ReceiverStep::Type(extract_go_type_name(ty, src)?)])
         }
         "selector_expression" => {
             if result_index != 0 {

@@ -1507,7 +1507,8 @@ fn go_import_matches_symbol(q: &str, sym: &Symbol, go_modules: &[(String, String
     let dir = sym.file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
     // When go.mod is present for this file, require an exact module import path match so
     // external examples (e.g. `example.com/vendor/tools`) never match local root packages.
-    super::go_module_match(q, dir, go_modules)
+    super::go_package_path(dir, go_modules)
+        .map(|path| q == path)
         .unwrap_or_else(|| !dir.is_empty() && super::import_path_matches_dir(q, dir))
 }
 

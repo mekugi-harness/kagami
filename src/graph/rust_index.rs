@@ -3916,6 +3916,7 @@ impl<'a> RustTypeIndex<'a> {
                         }
                     }
                     ReceiverStep::Type(_)
+                    | ReceiverStep::GoInterface(_)
                     | ReceiverStep::Call { .. }
                     | ReceiverStep::ClosureParam { .. } => {}
                 }

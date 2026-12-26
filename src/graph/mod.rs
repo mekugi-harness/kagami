@@ -1114,12 +1114,20 @@ impl CodeGraph {
         let tsconfig_index = TsConfigIndex::build(&extracts, path_check, &mut watched_paths);
         let mut seen_go_mod_watched: HashSet<String> =
             watched_paths.iter().map(|(p, _)| p.clone()).collect();
-        let go_modules = markdown::discover_go_modules(
+        let module_roots = markdown::discover_go_modules(
             path_check,
             &extracts,
             &mut watched_paths,
             &mut seen_go_mod_watched,
         );
+
+        let mut go_modules = HashMap::new();
+        for ext in extracts.iter().filter(|e| e.lang == Language::Go) {
+            let dir = ext.file.rsplit_once('/').map_or("", |(d, _)| d);
+            go_modules
+                .entry(dir)
+                .or_insert_with(|| go_package_path(dir, &module_roots));
+        }
 
         let mut native_qnames = PhpSwiftIndex::default();
         for ext in &extracts {
@@ -1223,24 +1231,6 @@ impl CodeGraph {
             .filter(|e| !e.ts_star_reexports.is_empty())
             .map(|e| (e.file.as_str(), e.ts_star_reexports.as_slice()))
             .collect();
-        let mut go_linkname_peers: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
-        for ext in &extracts {
-            if ext.lang != Language::Go {
-                continue;
-            }
-            for r in &ext.refs {
-                if let Some(pkg) = r
-                    .qualifier
-                    .as_deref()
-                    .and_then(|q| q.strip_prefix("go:linkname:"))
-                {
-                    go_linkname_peers
-                        .entry((pkg, r.target_name.as_str()))
-                        .or_default()
-                        .push(r.from_symbol_id.as_str());
-                }
-            }
-        }
 
         // Intern all symbol IDs to dense u32 indices for zero-clone resolution & edge dedup.
         let mut sym_ids: Vec<&str> = Vec::with_capacity(symbols.len());
@@ -1272,7 +1262,7 @@ impl CodeGraph {
                 if control.is_cancelled() {
                     return Err(CancelledError.into());
                 }
-                let alias_map = build_import_alias_map(&ext.imports);
+                let alias_map = crate::lang::go::build_import_alias_map(&ext.imports);
                 let mut rel_import_paths: HashSet<String> = HashSet::new();
                 for imp in &ext.imports {
                     if matches!(
@@ -1359,7 +1349,6 @@ impl CodeGraph {
                             &rust_index,
                             &ts_index,
                             &ts_star_reexports,
-                            &go_linkname_peers,
                             &go_modules,
                             &tsconfig_index,
                             &mut mod_spec_cache,
@@ -2087,26 +2076,8 @@ fn is_go_concrete_utility_embed(embed: &str, alias_map: Option<&HashMap<&str, &s
     )
 }
 
-fn build_import_alias_map<'a>(imports: &'a [String]) -> HashMap<&'a str, &'a str> {
-    let mut alias_map: HashMap<&'a str, &'a str> = HashMap::new();
-    for imp in imports {
-        if let Some((alias, path)) = imp.split_once('=') {
-            alias_map.insert(alias, path);
-        } else if let Some(last) = imp.rsplit('/').next() {
-            alias_map.insert(last, imp.as_str());
-            if last.starts_with('v')
-                && last[1..].chars().all(|c| c.is_ascii_digit())
-                && let Some(prev) = imp.rsplit('/').nth(1)
-            {
-                alias_map.insert(prev, imp.as_str());
-            }
-        }
-    }
-    alias_map
-}
-
 fn resolve_go_local_type(
-    modules: &[(String, String)],
+    modules: &HashMap<&str, Option<String>>,
     aliases: Option<&HashMap<&str, &str>>,
     owner_pkg: &str,
     type_name: &str,
@@ -2139,8 +2110,18 @@ fn resolve_go_local_type(
     }
 }
 
+struct GoInlineCall<'a> {
+    line: usize,
+    caller: &'a str,
+    called: &'a str,
+    methods: &'a [(String, crate::model::GoSignature)],
+}
+
 struct GoTypeIndex<'a> {
-    modules: &'a [(String, String)],
+    modules: &'a HashMap<&'a str, Option<String>>,
+    signatures: HashMap<&'a str, &'a crate::model::GoSignature>,
+    inline_calls: Vec<GoInlineCall<'a>>,
+    linkname_peers: HashMap<(&'a str, &'a str), Vec<&'a str>>,
     file_aliases: HashMap<&'a str, HashMap<&'a str, &'a str>>,
     go_types_by_pkg_name: HashMap<(&'a str, &'a str), String>,
     go_methods_by_type: HashMap<String, HashMap<String, String>>,
@@ -2154,7 +2135,7 @@ struct GoTypeIndex<'a> {
 
 impl<'a> GoTypeIndex<'a> {
     fn build(
-        modules: &'a [(String, String)],
+        modules: &'a HashMap<&'a str, Option<String>>,
         extracts: &'a [FileExtract],
         symbols: &HashMap<String, Symbol>,
         by_pkg_name: &HashMap<(Language, &str, &str), Vec<String>>,
@@ -2163,6 +2144,9 @@ impl<'a> GoTypeIndex<'a> {
         let mut go_types_by_pkg_name: HashMap<(&'a str, &'a str), String> = HashMap::new();
         let mut go_methods_by_type: HashMap<String, HashMap<String, String>> = HashMap::new();
         let mut go_test_methods_by_type: HashMap<String, HashMap<String, String>> = HashMap::new();
+        let mut signatures = HashMap::new();
+        let mut inline_calls = Vec::new();
+        let mut linkname_peers: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
         let mut raw_iface_methods: HashMap<String, Vec<String>> = HashMap::new();
         let mut raw_embeds: HashMap<String, Vec<String>> = HashMap::new();
         let mut raw_struct_fields: HashMap<String, HashMap<String, String>> = HashMap::new();
@@ -2172,7 +2156,33 @@ impl<'a> GoTypeIndex<'a> {
             if ext.lang != Language::Go {
                 continue;
             }
-            file_aliases.insert(ext.file.as_str(), build_import_alias_map(&ext.imports));
+            file_aliases.insert(
+                ext.file.as_str(),
+                crate::lang::go::build_import_alias_map(&ext.imports),
+            );
+            for (id, sig) in &ext.go_method_signatures {
+                signatures.insert(id.as_str(), sig);
+            }
+            for r in &ext.refs {
+                if let Some(pkg) = r
+                    .qualifier
+                    .as_deref()
+                    .and_then(|q| q.strip_prefix("go:linkname:"))
+                {
+                    linkname_peers
+                        .entry((pkg, r.target_name.as_str()))
+                        .or_default()
+                        .push(r.from_symbol_id.as_str());
+                }
+                if let Some([ReceiverStep::GoInterface(methods)]) = r.receiver_chain.as_deref() {
+                    inline_calls.push(GoInlineCall {
+                        line: r.line,
+                        caller: &r.from_symbol_id,
+                        called: &r.target_name,
+                        methods,
+                    });
+                }
+            }
             for (k, v) in &ext.interface_methods {
                 raw_iface_methods.insert(k.clone(), v.clone());
             }
@@ -2392,6 +2402,9 @@ impl<'a> GoTypeIndex<'a> {
 
         Self {
             modules,
+            signatures,
+            inline_calls,
+            linkname_peers,
             file_aliases,
             go_types_by_pkg_name,
             go_methods_by_type,
@@ -2402,6 +2415,48 @@ impl<'a> GoTypeIndex<'a> {
             iface_method_sets,
             effective_methods_by_type,
         }
+    }
+
+    fn signature_matches(
+        &self,
+        caller: &Symbol,
+        expected: &crate::model::GoSignature,
+        method: &Symbol,
+    ) -> bool {
+        let Some(actual) = self.signatures.get(method.id.as_str()) else {
+            return false;
+        };
+        let qualify = |ty: &str, sym: &Symbol| {
+            let dir = sym.file.rsplit_once('/').map_or("", |(d, _)| d);
+            let path = self
+                .modules
+                .get(dir)
+                .and_then(Option::as_deref)
+                .unwrap_or(dir);
+            ty.replace("@.", &format!("{path}."))
+        };
+        let same = |left: &[String], right: &[String]| {
+            left.len() == right.len()
+                && left.iter().zip(right).all(|(a, b)| {
+                    if a.contains("@.") || b.contains("@.") {
+                        qualify(a, caller) == qualify(b, method)
+                    } else {
+                        a == b
+                    }
+                })
+        };
+        same(&expected.params, &actual.params) && same(&expected.results, &actual.results)
+    }
+
+    fn is_json_stream_method(&self, name: &str, id: &str) -> bool {
+        let expected = match name {
+            "MarshalJSONTo" => "*encoding/json/jsontext.Encoder",
+            "UnmarshalJSONFrom" => "*encoding/json/jsontext.Decoder",
+            _ => return false,
+        };
+        self.signatures
+            .get(id)
+            .is_some_and(|sig| sig.params == [expected] && sig.results == ["error"])
     }
 
     fn resolve_type_with_slices(
@@ -2645,6 +2700,7 @@ impl<'a> GoTypeIndex<'a> {
                     )?;
                 }
                 ReceiverStep::Type(_)
+                | ReceiverStep::GoInterface(_)
                 | ReceiverStep::Call { .. }
                 | ReceiverStep::ClosureParam { .. }
                 | ReceiverStep::TupleElem(_) => return None,
@@ -2693,6 +2749,7 @@ fn materialize_go_interface_edges(
 
         for (m_name, m_id) in methods {
             let is_stdlib = is_go_stdlib_interface_method(m_name)
+                || go_index.is_json_stream_method(m_name, m_id)
                 || (has_sort && matches!(m_name.as_str(), "Len" | "Less" | "Swap"))
                 || (has_heap && matches!(m_name.as_str(), "Push" | "Pop"))
                 || (has_flag_value && m_name == "Set")
@@ -2803,6 +2860,55 @@ fn materialize_go_interface_edges(
         }
     }
 
+    // For an assertion there is no named interface node. The call site
+    // itself and the receiver must both be reachable for dispatch to fire.
+    for &GoInlineCall {
+        line,
+        caller,
+        called,
+        methods,
+    } in &go_index.inline_calls
+    {
+        let Some(owner) = symbols.get(caller) else {
+            continue;
+        };
+        let Some(candidates) = types_by_method.get(called) else {
+            continue;
+        };
+        for &type_id in candidates {
+            let eff = &go_index.effective_methods_by_type[type_id];
+            let Some(Some(target)) = eff.get(called) else {
+                continue;
+            };
+            if methods.iter().all(|(name, sig)| {
+                (name.starts_with(char::is_uppercase)
+                    || symbols[type_id].package_or_module == owner.package_or_module)
+                    && eff
+                        .get(name)
+                        .and_then(Option::as_deref)
+                        .and_then(|id| symbols.get(id))
+                        .is_some_and(|method| go_index.signature_matches(owner, sig, method))
+            }) {
+                if seen.insert_str(caller, target, EdgeKind::InterfaceCall) {
+                    edges.push(Edge {
+                        from: caller.to_owned(),
+                        to: target.clone(),
+                        kind: EdgeKind::InterfaceCall,
+                        confidence: Confidence::Heuristic,
+                        file: owner.file.clone(),
+                        line,
+                        cross_lang: false,
+                        via_bridge: None,
+                    });
+                }
+                interface_impls.push(InterfaceImpl {
+                    receiver_type_id: type_id.to_string(),
+                    interface_id: caller.to_string(),
+                    method_ids: vec![target.clone()],
+                });
+            }
+        }
+    }
     interface_impls
 }
 
@@ -3458,8 +3564,7 @@ fn resolve_ref(
     rust_index: &RustTypeIndex<'_>,
     ts_index: &TsClassIndex,
     ts_star_reexports: &HashMap<&str, &[String]>,
-    go_linkname_peers: &HashMap<(&str, &str), Vec<&str>>,
-    go_modules: &[(String, String)],
+    go_modules: &HashMap<&str, Option<String>>,
     tsconfig_index: &TsConfigIndex,
     mod_spec_cache: &mut FxHashMap<String, Option<String>>,
     qbuf: &mut String,
@@ -3551,6 +3656,14 @@ fn resolve_ref(
             caller_is_test,
             symbols,
         );
+    }
+
+    // Inline dispatch is conditional, never a name-only fallback edge.
+    if matches!(
+        r.receiver_chain.as_deref(),
+        Some([ReceiverStep::GoInterface(_)])
+    ) {
+        return Vec::new();
     }
 
     // 0b. Precise Go receiver/field/method-return chain resolution
@@ -3713,8 +3826,8 @@ fn resolve_ref(
             let matches_pkg = |s: &Symbol| -> bool {
                 let dir = s.file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
                 if imp_path.contains('/') {
-                    if let Some(matches) = go_module_match(imp_path, dir, go_modules) {
-                        return matches;
+                    if let Some(Some(path)) = go_modules.get(dir) {
+                        return imp_path == path;
                     }
                     if dir.is_empty() {
                         imp_path.split('/').count() <= 3
@@ -3755,7 +3868,10 @@ fn resolve_ref(
                     }
                 }
             }
-            if let Some(peers) = go_linkname_peers.get(&(imp_path, r.target_name.as_str())) {
+            if let Some(peers) = go_index
+                .linkname_peers
+                .get(&(imp_path, r.target_name.as_str()))
+            {
                 for &peer_id in peers {
                     if peer_id != r.from_symbol_id.as_str() && seen.insert(peer_id) {
                         out.push((peer_id.to_string(), Confidence::Resolved));
@@ -4436,7 +4552,7 @@ fn pkg_keys_for_import<'a>(imp_path: &'a str, extra: Option<&'a str>) -> Vec<&'a
 
 // discover_go_modules orders nested modules before their parents. Only
 // fall back to directory suffixes when no manifest covers this package.
-fn go_module_match(import: &str, dir: &str, modules: &[(String, String)]) -> Option<bool> {
+fn go_package_path(dir: &str, modules: &[(String, String)]) -> Option<String> {
     modules.iter().find_map(|(root, path)| {
         let sub = if root.is_empty() {
             dir
@@ -4446,15 +4562,18 @@ fn go_module_match(import: &str, dir: &str, modules: &[(String, String)]) -> Opt
             dir.strip_prefix(root)?.strip_prefix('/')?
         };
         Some(if sub.is_empty() {
-            import == path
+            path.clone()
         } else {
-            import.strip_prefix(path).and_then(|p| p.strip_prefix('/')) == Some(sub)
+            format!("{path}/{sub}")
         })
     })
 }
 
-fn go_import_matches_dir(import: &str, dir: &str, modules: &[(String, String)]) -> bool {
-    go_module_match(import, dir, modules).unwrap_or_else(|| import_path_matches_dir(import, dir))
+fn go_import_matches_dir(import: &str, dir: &str, modules: &HashMap<&str, Option<String>>) -> bool {
+    match modules.get(dir) {
+        Some(Some(path)) => import == path,
+        _ => import_path_matches_dir(import, dir),
+    }
 }
 
 fn import_path_matches_dir(imp_path: &str, dir: &str) -> bool {

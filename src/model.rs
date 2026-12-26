@@ -128,6 +128,8 @@ pub enum EdgeKind {
     /// Reverse liveness edge from an asserted concrete/generic type to a Go `var _`
     /// compile-time assertion. Traversed by dead-code reachability, ignored by blast-radius.
     AssertionLink,
+    /// Possible call for blast radius. Dead analysis uses conditional dispatch instead.
+    InterfaceCall,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -142,6 +144,8 @@ pub enum Confidence {
 pub enum ReceiverStep {
     /// Starting named type in the caller file's scope (e.g. "Main", "pkg.Main", or "[]Item").
     Type(String),
+    /// Method set of a Go interface literal used in a type assertion.
+    GoInterface(Vec<(String, GoSignature)>),
     /// Starting function call or type conversion return value in the caller file's scope.
     Call {
         qualifier: Option<String>,
@@ -249,6 +253,12 @@ pub struct WailsBind {
     pub receiver_chain: Vec<ReceiverStep>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoSignature {
+    pub params: Vec<String>,
+    pub results: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileExtract {
     pub file: String,
@@ -299,6 +309,9 @@ pub struct FileExtract {
     /// keep their assertion's interface/type arguments reachable without reviving dead types.
     #[serde(default)]
     pub go_blank_var_assertions: Vec<(String, String, usize)>,
+    /// Method ID to signature, retaining pointer, builtin and variadic types.
+    #[serde(default)]
+    pub go_method_signatures: HashMap<String, GoSignature>,
     /// Type alias symbol ID -> normalized target type name (e.g. Rust `type Alias = Arc<Target>`).
     #[serde(default)]
     pub type_aliases: HashMap<String, String>,

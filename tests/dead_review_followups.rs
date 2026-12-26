@@ -534,3 +534,138 @@ func main() {
         }
     }
 }
+
+#[test]
+fn go_inline_assertions_require_live_receiver_and_matching_method_set() {
+    for count in [1, 4, 5, 6] {
+        let mut source = String::from("package main\n");
+        let mut values = String::from("Wrong{},Partial{}");
+        for i in 0..count {
+            source.push_str(&format!(
+                "type P{i} struct{{}}
+func (*P{i}) Set(s string) {{}}
+func (*P{i}) Ready() bool {{return true}}
+func (*P{i}) Consume(interface{{}}, []byte) rune {{helper(); return 0}}
+"
+            ));
+            values.push_str(&format!(",&P{i}{{}}"));
+        }
+        source.push_str(&format!(
+            "
+func helper() {{}}
+type Unused struct{{}}
+func (Unused) Set(string) {{}}
+func (Unused) Ready() bool {{return true}}
+type Wrong struct{{}}
+func (Wrong) Set(int) {{}}
+func (Wrong) Ready() bool {{return true}}
+type Partial struct{{}}
+func (Partial) Set(string) {{}}
+func main() {{
+    for _, x := range []any{{{values}}} {{
+        if c, ok := x.(interface{{ Set(string); Ready() bool }}); ok {{
+            c.Set(\"agent\")
+        }}
+        if c, ok := x.(interface{{ Consume(any, []uint8) int32 }}); ok {{
+            c.Consume(nil, nil)
+        }}
+    }}
+}}"
+        ));
+        let dead = dead_names(&build(&[("main.go", &source)]), DeadScope::Prod);
+        for i in 0..count {
+            assert!(!dead.contains(&format!("P{i}.Set")), "{dead:?}");
+            assert!(dead.contains(&format!("P{i}.Ready")));
+            assert!(!dead.contains(&format!("P{i}.Consume")), "{dead:?}");
+        }
+        assert!(!dead.contains("helper"));
+        for name in ["Unused.Set", "Wrong.Set", "Partial.Set"] {
+            assert!(dead.contains(name), "{dead:?}");
+        }
+    }
+}
+
+#[test]
+fn go_asserted_package_types_preserve_blast_callers_without_rooting_unused_receivers() {
+    use kagami::graph::blast::{BlastOptions, Direction, analyze_blast_radius};
+    let graph = build(&[
+        ("go.mod", "module example.org/app"),
+        (
+            "worker/worker.go",
+            r#"package worker
+type Message struct{}
+type Worker struct{}
+func (Worker) Handle(*Message) { helper() }
+func helper() {}
+type Unused struct{}
+func (Unused) Handle(*Message) {}
+"#,
+        ),
+        (
+            "main.go",
+            r#"package main
+import w "example.org/app/worker"
+type Message struct{}
+type Wrong struct{}
+func (Wrong) Handle(*Message) {}
+func main() {
+    for _, x := range []any{w.Worker{}, Wrong{}} {
+        if v, ok := x.(interface{ Handle(*w.Message) }); ok { v.Handle(nil) }
+    }
+}
+"#,
+        ),
+    ]);
+    let dead = dead_names(&graph, DeadScope::Prod);
+    for name in ["Worker.Handle", "helper"] {
+        assert!(!dead.contains(name), "{dead:?}");
+    }
+    for name in ["Wrong.Handle", "Unused.Handle"] {
+        assert!(dead.contains(name), "{dead:?}");
+    }
+    let opts = BlastOptions {
+        depth: 1,
+        direction: Direction::Callers,
+        cross_lang: true,
+        include_env: false,
+        include_tests: false,
+        include_docs: false,
+    };
+    let report = analyze_blast_radius(&graph, "worker/worker.go", "Worker.Handle", &opts).unwrap();
+    assert!(
+        report
+            .impacts
+            .iter()
+            .any(|i| i.file == "main.go" && i.symbol == "main")
+    );
+}
+
+#[test]
+fn go_json_v2_requires_stream_signature_and_live_receiver() {
+    let graph = build(&[(
+        "main.go",
+        r#"package main
+import stream "encoding/json/jsontext"
+type Cell string
+func (*Cell) UnmarshalJSONFrom(d *stream.Decoder) error {return nil}
+func (Cell) MarshalJSONTo(e *stream.Encoder) (err error) {return nil}
+type Wrong string
+func (Wrong) UnmarshalJSONFrom(*stream.Encoder) error {return nil}
+func (Wrong) MarshalJSONTo(*stream.Encoder) {}
+type Unused string
+func (Unused) MarshalJSONTo(*stream.Encoder) error {return nil}
+func main() { var a Cell; var b Wrong; println(a,b) }
+"#,
+    )]);
+    let dead = dead_names(&graph, DeadScope::Prod);
+    for name in ["Cell.MarshalJSONTo", "Cell.UnmarshalJSONFrom"] {
+        assert!(!dead.contains(name), "{dead:?}");
+    }
+    for name in [
+        "Wrong.MarshalJSONTo",
+        "Wrong.UnmarshalJSONFrom",
+        "Unused.MarshalJSONTo",
+    ] {
+        assert!(dead.contains(name), "{dead:?}");
+    }
+}

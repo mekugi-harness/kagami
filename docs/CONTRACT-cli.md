@@ -68,6 +68,10 @@ If the analysis root is a subdirectory without its own `.git` or is
 outside Git, scoped queries reuse extracts in `cache.bin`. Selecting an
 entire nested checkout still allows snapshot reuse.
 
+Go calls through inline interface assertions appear as heuristic
+`interface_call` edges. These show possible callers, not proof of
+liveness. For `dead`, both the caller and the receiver must be live.
+
 ### 2. `kagami dead`
 Returns symbols with no reachable call site (and, for Markdown docs, orphaned documents, broken links/anchors, and stale code references).
 

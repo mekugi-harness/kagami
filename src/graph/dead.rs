@@ -294,7 +294,7 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
             if let Some(out_edges) = graph.outgoing.get(&curr_sym.id) {
                 for &eidx in out_edges {
                     let edge = &graph.edges[eidx];
-                    if edge.kind == EdgeKind::EnvRef {
+                    if matches!(edge.kind, EdgeKind::EnvRef | EdgeKind::InterfaceCall) {
                         continue;
                     }
                     // Non-Interference Invariant (ADR-0004 §3.B):
@@ -355,7 +355,7 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
                         .filter(|&&eidx| {
                             let e = &graph.edges[eidx];
                             if e.from == target_id
-                                || e.kind == EdgeKind::EnvRef
+                                || matches!(e.kind, EdgeKind::EnvRef | EdgeKind::InterfaceCall)
                                 || e.kind == EdgeKind::Implements
                             {
                                 return false;
@@ -668,7 +668,7 @@ fn mark_snapshot<'a>(
             continue;
         }
         let from_is_md = snap.symbols[from].lang == Language::Markdown;
-        let skip_for_liveness = ce.kind == EdgeKind::EnvRef
+        let skip_for_liveness = matches!(ce.kind, EdgeKind::EnvRef | EdgeKind::InterfaceCall)
             || ce.kind == EdgeKind::DocRef
             || (from_is_md && matches!(ce.kind, EdgeKind::WireRpc | EdgeKind::CliExec));
         if !skip_for_liveness {
@@ -775,7 +775,7 @@ fn mark_snapshot<'a>(
         }
         let from_is_md = snap.symbols[from].lang == Language::Markdown;
         let to_is_md = to < n && snap.symbols[to].lang == Language::Markdown;
-        let skip_for_liveness = ce.kind == EdgeKind::EnvRef
+        let skip_for_liveness = matches!(ce.kind, EdgeKind::EnvRef | EdgeKind::InterfaceCall)
             || ce.kind == EdgeKind::DocRef
             || (from_is_md && matches!(ce.kind, EdgeKind::WireRpc | EdgeKind::CliExec));
         if ce.kind == EdgeKind::EnvRef
@@ -1098,7 +1098,10 @@ fn compute_test_reachable_graph(
         if let Some(out_edges) = graph.outgoing.get(&curr_sym.id) {
             for &eidx in out_edges {
                 let edge = &graph.edges[eidx];
-                if matches!(edge.kind, EdgeKind::EnvRef | EdgeKind::DocRef) {
+                if matches!(
+                    edge.kind,
+                    EdgeKind::EnvRef | EdgeKind::DocRef | EdgeKind::InterfaceCall
+                ) {
                     continue;
                 }
                 if let Some(&to_idx) = id_to_idx.get(edge.to.as_str())
