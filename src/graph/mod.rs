@@ -1199,7 +1199,7 @@ impl CodeGraph {
         }
         let t_symmaps = t0.elapsed();
 
-        let go_index = GoTypeIndex::build(&extracts, &symbols, &by_pkg_name);
+        let go_index = GoTypeIndex::build(&go_modules, &extracts, &symbols, &by_pkg_name);
         let t_go = t0.elapsed();
         if control.is_cancelled() {
             return Err(CancelledError.into());
@@ -2106,17 +2106,16 @@ fn build_import_alias_map<'a>(imports: &'a [String]) -> HashMap<&'a str, &'a str
 }
 
 fn resolve_go_local_type(
-    owner_file: &str,
+    modules: &[(String, String)],
+    aliases: Option<&HashMap<&str, &str>>,
     owner_pkg: &str,
     type_name: &str,
-    file_aliases: &HashMap<&str, HashMap<&str, &str>>,
     go_types_by_pkg_name: &HashMap<(&str, &str), String>,
     by_pkg_name: &HashMap<(Language, &str, &str), Vec<String>>,
     symbols: &HashMap<String, Symbol>,
 ) -> Option<String> {
     if let Some((pkg_alias, base_name)) = type_name.split_once('.') {
-        let alias_map = file_aliases.get(owner_file)?;
-        let imp_path = alias_map.get(pkg_alias).copied()?;
+        let imp_path = aliases?.get(pkg_alias).copied()?;
         for pkg_key in pkg_keys_for_import(imp_path, Some(pkg_alias)) {
             if let Some(ids) = by_pkg_name.get(&(Language::Go, pkg_key, base_name)) {
                 for id in ids {
@@ -2127,7 +2126,7 @@ fn resolve_go_local_type(
                         )
                     {
                         let dir = s.file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-                        if import_path_matches_dir(imp_path, dir) {
+                        if go_import_matches_dir(imp_path, dir, modules) {
                             return Some(id.clone());
                         }
                     }
@@ -2141,6 +2140,7 @@ fn resolve_go_local_type(
 }
 
 struct GoTypeIndex<'a> {
+    modules: &'a [(String, String)],
     file_aliases: HashMap<&'a str, HashMap<&'a str, &'a str>>,
     go_types_by_pkg_name: HashMap<(&'a str, &'a str), String>,
     go_methods_by_type: HashMap<String, HashMap<String, String>>,
@@ -2154,6 +2154,7 @@ struct GoTypeIndex<'a> {
 
 impl<'a> GoTypeIndex<'a> {
     fn build(
+        modules: &'a [(String, String)],
         extracts: &'a [FileExtract],
         symbols: &HashMap<String, Symbol>,
         by_pkg_name: &HashMap<(Language, &str, &str), Vec<String>>,
@@ -2242,10 +2243,10 @@ impl<'a> GoTypeIndex<'a> {
                 {
                     for emb in embeds {
                         if let Some(target_id) = resolve_go_local_type(
-                            &owner.file,
+                            modules,
+                            file_aliases.get(owner.file.as_str()),
                             &owner.package_or_module,
                             emb,
-                            &file_aliases,
                             &go_types_by_pkg_name,
                             by_pkg_name,
                             symbols,
@@ -2352,10 +2353,10 @@ impl<'a> GoTypeIndex<'a> {
                 {
                     for emb in embeds {
                         if let Some(target_id) = resolve_go_local_type(
-                            &owner.file,
+                            modules,
+                            file_aliases.get(owner.file.as_str()),
                             &owner.package_or_module,
                             emb,
-                            &file_aliases,
                             &go_types_by_pkg_name,
                             by_pkg_name,
                             symbols,
@@ -2390,6 +2391,7 @@ impl<'a> GoTypeIndex<'a> {
         }
 
         Self {
+            modules,
             file_aliases,
             go_types_by_pkg_name,
             go_methods_by_type,
@@ -2416,10 +2418,10 @@ impl<'a> GoTypeIndex<'a> {
             raw_type = rest;
         }
         let type_id = resolve_go_local_type(
-            owner_file,
+            self.modules,
+            self.file_aliases.get(owner_file),
             owner_pkg,
             raw_type,
-            &self.file_aliases,
             &self.go_types_by_pkg_name,
             by_pkg_name,
             symbols,
@@ -2484,10 +2486,10 @@ impl<'a> GoTypeIndex<'a> {
             if let Some(embeds) = self.raw_embeds.get(&curr_id) {
                 for emb in embeds {
                     if let Some(emb_id) = resolve_go_local_type(
-                        &owner.file,
+                        self.modules,
+                        self.file_aliases.get(owner.file.as_str()),
                         &owner.package_or_module,
                         emb,
-                        &self.file_aliases,
                         &self.go_types_by_pkg_name,
                         by_pkg_name,
                         symbols,
@@ -2537,7 +2539,7 @@ impl<'a> GoTypeIndex<'a> {
                             && s.kind == SymbolKind::Function
                         {
                             let dir = s.file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-                            if import_path_matches_dir(imp_path, dir) {
+                            if go_import_matches_dir(imp_path, dir, self.modules) {
                                 found = Some(id.clone());
                                 break 'outer;
                             }
@@ -2710,10 +2712,10 @@ fn materialize_go_interface_edges(
             let mut embedded_local_iface_methods: HashSet<String> = HashSet::new();
             for emb in embeds {
                 if let Some(target_id) = resolve_go_local_type(
-                    &owner.file,
+                    go_index.modules,
+                    owner_aliases,
                     &owner.package_or_module,
                     emb,
-                    &go_index.file_aliases,
                     &go_index.go_types_by_pkg_name,
                     by_pkg_name,
                     symbols,
@@ -2821,10 +2823,10 @@ fn materialize_go_blank_var_assertion_edges(
                 continue;
             }
             if let Some(type_id) = resolve_go_local_type(
-                &ext.file,
+                go_index.modules,
+                go_index.file_aliases.get(ext.file.as_str()),
                 &ext.package_or_module,
                 type_name,
-                &go_index.file_aliases,
                 &go_index.go_types_by_pkg_name,
                 by_pkg_name,
                 symbols,
@@ -3711,21 +3713,8 @@ fn resolve_ref(
             let matches_pkg = |s: &Symbol| -> bool {
                 let dir = s.file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
                 if imp_path.contains('/') {
-                    for (mod_dir, mod_path) in go_modules {
-                        if mod_dir.is_empty() {
-                            let expected = if dir.is_empty() {
-                                mod_path.clone()
-                            } else {
-                                format!("{}/{}", mod_path, dir)
-                            };
-                            return imp_path == expected;
-                        }
-                        if dir == mod_dir {
-                            return imp_path == mod_path;
-                        }
-                        if let Some(sub) = dir.strip_prefix(&format!("{}/", mod_dir)) {
-                            return imp_path == format!("{}/{}", mod_path, sub);
-                        }
+                    if let Some(matches) = go_module_match(imp_path, dir, go_modules) {
+                        return matches;
                     }
                     if dir.is_empty() {
                         imp_path.split('/').count() <= 3
@@ -4016,7 +4005,11 @@ fn resolve_ref(
                                         return false;
                                     }
                                     let dir = s.file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-                                    import_path_matches_dir(imp_path, dir)
+                                    if ext.lang == Language::Go {
+                                        go_import_matches_dir(imp_path, dir, go_modules)
+                                    } else {
+                                        import_path_matches_dir(imp_path, dir)
+                                    }
                                 })
                                 .unwrap_or(false)
                         })
@@ -4148,7 +4141,11 @@ fn resolve_ref(
                                         return false;
                                     }
                                     let dir = s.file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-                                    import_path_matches_dir(imp_path, dir)
+                                    if ext.lang == Language::Go {
+                                        go_import_matches_dir(imp_path, dir, go_modules)
+                                    } else {
+                                        import_path_matches_dir(imp_path, dir)
+                                    }
                                 })
                                 .unwrap_or(false);
                             if is_matching_method && seen_methods.insert(id.as_str()) {
@@ -4435,6 +4432,29 @@ fn pkg_keys_for_import<'a>(imp_path: &'a str, extra: Option<&'a str>) -> Vec<&'a
         }
     }
     pkg_keys
+}
+
+// discover_go_modules orders nested modules before their parents. Only
+// fall back to directory suffixes when no manifest covers this package.
+fn go_module_match(import: &str, dir: &str, modules: &[(String, String)]) -> Option<bool> {
+    modules.iter().find_map(|(root, path)| {
+        let sub = if root.is_empty() {
+            dir
+        } else if dir == root {
+            ""
+        } else {
+            dir.strip_prefix(root)?.strip_prefix('/')?
+        };
+        Some(if sub.is_empty() {
+            import == path
+        } else {
+            import.strip_prefix(path).and_then(|p| p.strip_prefix('/')) == Some(sub)
+        })
+    })
+}
+
+fn go_import_matches_dir(import: &str, dir: &str, modules: &[(String, String)]) -> bool {
+    go_module_match(import, dir, modules).unwrap_or_else(|| import_path_matches_dir(import, dir))
 }
 
 fn import_path_matches_dir(imp_path: &str, dir: &str) -> bool {

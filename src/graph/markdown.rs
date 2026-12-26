@@ -1507,29 +1507,8 @@ fn go_import_matches_symbol(q: &str, sym: &Symbol, go_modules: &[(String, String
     let dir = sym.file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
     // When go.mod is present for this file, require an exact module import path match so
     // external examples (e.g. `example.com/vendor/tools`) never match local root packages.
-    for (mod_dir, mod_path) in go_modules {
-        if mod_dir.is_empty() {
-            let expected = if dir.is_empty() {
-                mod_path.clone()
-            } else {
-                format!("{}/{}", mod_path, dir)
-            };
-            return q == expected;
-        }
-        if dir == mod_dir {
-            return q == mod_path;
-        }
-        if let Some(sub) = dir.strip_prefix(&format!("{}/", mod_dir)) {
-            return q == format!("{}/{}", mod_path, sub);
-        }
-    }
-    if dir.is_empty() {
-        return false;
-    }
-    let imp_tail = q.split('/').skip(1).collect::<Vec<_>>().join("/");
-    dir == q
-        || (!imp_tail.is_empty() && (dir == imp_tail || dir.ends_with(&format!("/{}", imp_tail))))
-        || q.ends_with(&format!("/{}", dir))
+    super::go_module_match(q, dir, go_modules)
+        .unwrap_or_else(|| !dir.is_empty() && super::import_path_matches_dir(q, dir))
 }
 
 fn resolve_fence_import_target(

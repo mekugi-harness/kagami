@@ -498,3 +498,39 @@ fn test_tsconfig_paths_preserves_declaration_order_for_equal_prefixes() {
         array_dead
     );
 }
+
+#[test]
+fn go_import_uses_nearest_module_for_constructors_and_types() {
+    for other in ["api", "zapi"] {
+        let repo = "package runs
+type Repo struct{}
+func New() Repo { return Repo{} }
+func (Repo) Run() {}
+func (Repo) Wake() {}
+func (Repo) Stop() {}
+";
+        let graph = build(&[
+            ("go.mod", "module outer"),
+            (&format!("{other}/go.mod"), "module api"),
+            (&format!("{other}/internal/runs/repo.go"), repo),
+            ("worker/go.mod", "module worker"),
+            ("worker/internal/runs/repo.go", repo),
+            ("worker/main.go", r#"package main
+import r "worker/internal/runs"
+func main() {
+    x := r.New()
+    x.Run()
+    callback := x.Wake
+    callback()
+    var y r.Repo
+    y.Stop()
+}"#),
+        ]);
+        let dead = analyze_dead(&graph, &DeadOptions::default());
+        for name in ["New", "Repo.Run", "Repo.Wake", "Repo.Stop"] {
+            let files: Vec<_> = dead.symbols.iter().filter(|s| s.symbol == name)
+                .map(|s| s.file.as_str()).collect();
+            assert_eq!(files, [format!("{other}/internal/runs/repo.go")], "{name}");
+        }
+    }
+}
