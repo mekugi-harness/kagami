@@ -89,7 +89,10 @@ stderr. A successful explanation exits 0 for each of the outcomes below.
   Go build-tag siblings, Markdown document/section propagation and the
   live receiver and interface required by an implementation.
 - **Dead** gives `unreferenced` or `unreachable_cluster` and the
-  confidence of the finding.
+  confidence of the finding. An unreachable dynamic candidate and its
+  unreachable dependencies are `Heuristic`, even when the dependency
+  itself has no dynamic callers in the source. Check the upstream
+  entrypoint before removing an entire cluster.
 - **Excluded** identifies production-scope tests or the rule that hides
   an unreachable symbol. Report filters do not remove paths to live
   symbols. The proof is complete regardless of `--limit`.
@@ -109,7 +112,10 @@ The following options apply to `dead`.
 - `--allowlist <path>`: Allowlist file (auto-detects `.deadcode-allowlist` at the effective repo root if present; when re-rooted to a nested worktree or submodule, an explicit relative `--allowlist` that exists under the original `--root` takes precedence before falling back to the nested root).
 - `--no-clusters` hides `unreachable_cluster` findings. An explanation for
   such a symbol reports `excluded` with reason `no_clusters`.
-- `--min-confidence <heuristic|resolved|exact>`: Minimum confidence level to report (default: `heuristic`; use `resolved` to filter out dynamic-dispatch / interface / trait `Heuristic` candidates; `dead` emits `Heuristic`, `Resolved`, and `Exact` findings such as broken Markdown links/anchors).
+- `--min-confidence <heuristic|resolved|exact>` defaults to `heuristic`.
+  Use `resolved` to exclude dynamic candidates and their unreachable
+  dependencies. Use `exact` for exact findings, such as broken Markdown
+  links and anchors.
 - `--kinds <callables|types|docs|code|all>`: Symbol kinds to report (default: `code`, reporting both `callables` and `types` while excluding Markdown docs; `callables` reports functions, methods, recipes, and components; `types` reports types, structs, interfaces, enums, traits, consts, and vars; `docs` reports orphaned Markdown `Document`s (`unreferenced`/`unreachable_cluster`), `broken_link`/`broken_anchor`, and `stale_ref` findings; `all` reports all categories).
 - `--format <md|json>`: Output format (default: `md`).
 

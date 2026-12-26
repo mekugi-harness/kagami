@@ -331,6 +331,10 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
         }
     }
 
+    // A missed dynamic entrypoint also makes its private dependencies
+    // uncertain. Keep this traversal separate from actual liveness.
+    let uncertain = reachable_graph(graph, &sym_list, &id_to_idx, Some((&live, opts.scope)));
+
     // 3. Collect dead symbols matching the requested kind filter
     let mut dead_list = Vec::new();
     let mut unreferenced = 0usize;
@@ -340,7 +344,7 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
         if live[idx] {
             continue;
         }
-        let Ok(confidence) = eligible_finding(sym, opts) else {
+        let Ok(confidence) = eligible_finding(sym, opts, uncertain[idx]) else {
             continue;
         };
 
@@ -478,7 +482,7 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
         // actual test entrypoints (so test-exercised APIs like cargo_bin are not flagged stale,
         // while APIs called only by unused #[cfg(test)] helpers remain flagged).
         let live_from_tests = if opts.scope == DeadScope::Prod {
-            compute_test_reachable_graph(graph, &sym_list, &id_to_idx)
+            reachable_graph(graph, &sym_list, &id_to_idx, None)
         } else {
             Vec::new()
         };
@@ -602,6 +606,7 @@ fn follow_edges(
 }
 
 struct Reachability<'a> {
+    uncertain: Vec<bool>,
     live: Vec<bool>,
     outgoing: Vec<Vec<usize>>,
     caller_counts: Vec<usize>,
@@ -809,7 +814,9 @@ fn mark_snapshot<'a>(
         }
     }
 
+    let uncertain = reachable_snapshot(snap, &outgoing, field_groups, Some((&live, opts.scope)));
     Reachability {
+        uncertain,
         live,
         outgoing,
         caller_counts,
@@ -833,7 +840,11 @@ pub enum DeadExclusion {
     NoClusters,
 }
 
-fn eligible_finding(sym: &Symbol, opts: &DeadOptions) -> Result<Confidence, DeadExclusion> {
+fn eligible_finding(
+    sym: &Symbol,
+    opts: &DeadOptions,
+    uncertain: bool,
+) -> Result<Confidence, DeadExclusion> {
     if opts.scope == DeadScope::Prod && sym.is_test {
         return Err(DeadExclusion::TestScope);
     }
@@ -865,7 +876,7 @@ fn eligible_finding(sym: &Symbol, opts: &DeadOptions) -> Result<Confidence, Dead
     {
         return Err(DeadExclusion::TestPath);
     }
-    let confidence = if sym.is_dynamic_candidate {
+    let confidence = if uncertain {
         Confidence::Heuristic
     } else {
         Confidence::Resolved
@@ -894,6 +905,7 @@ pub(super) fn analyze_grouped_snapshot(
     let n = snap.symbols.len();
     let has_allowlist = !opts.allowlist.is_empty();
     let Reachability {
+        uncertain,
         live,
         outgoing,
         caller_counts,
@@ -907,7 +919,7 @@ pub(super) fn analyze_grouped_snapshot(
         if live[idx] {
             continue;
         }
-        let Ok(confidence) = eligible_finding(sym, opts) else {
+        let Ok(confidence) = eligible_finding(sym, opts, uncertain[idx]) else {
             continue;
         };
         let Ok(reason) = dead_reason(caller_counts[idx], opts) else {
@@ -981,7 +993,7 @@ pub(super) fn analyze_grouped_snapshot(
         }
 
         let live_from_tests = if opts.scope == DeadScope::Prod {
-            compute_test_reachable_snapshot(snap, &outgoing, field_groups)
+            reachable_snapshot(snap, &outgoing, field_groups, None)
         } else {
             Vec::new()
         };
@@ -1076,20 +1088,40 @@ fn is_known_test_entrypoint(sym: &crate::model::Symbol) -> bool {
     }
 }
 
-fn compute_test_reachable_graph(
-    graph: &CodeGraph,
-    sym_list: &[&crate::model::Symbol],
-    id_to_idx: &FxHashMap<&str, usize>,
-) -> Vec<bool> {
-    let n = sym_list.len();
-    let mut seen = vec![false; n];
+// Reuse code-only traversal for test roots and confidence. In confidence
+// mode live nodes and out-of-scope tests act as barriers, not new roots.
+fn traversal_seeds<'a>(
+    symbols: impl Iterator<Item = &'a Symbol>,
+    size: usize,
+    dead: Option<(&[bool], DeadScope)>,
+) -> (Vec<bool>, VecDeque<usize>) {
+    let mut seen = vec![false; size];
     let mut queue = VecDeque::new();
-    for (idx, sym) in sym_list.iter().enumerate() {
-        if is_known_test_entrypoint(sym) {
+    for (idx, sym) in symbols.enumerate() {
+        let root = if let Some((live, scope)) = dead {
+            if live[idx] || (scope == DeadScope::Prod && sym.is_test) {
+                seen[idx] = true;
+                continue;
+            }
+            sym.is_dynamic_candidate
+        } else {
+            is_known_test_entrypoint(sym)
+        };
+        if root {
             seen[idx] = true;
             queue.push_back(idx);
         }
     }
+    (seen, queue)
+}
+
+fn reachable_graph(
+    graph: &CodeGraph,
+    sym_list: &[&Symbol],
+    id_to_idx: &FxHashMap<&str, usize>,
+    dead: Option<(&[bool], DeadScope)>,
+) -> Vec<bool> {
+    let (mut seen, mut queue) = traversal_seeds(sym_list.iter().copied(), sym_list.len(), dead);
     while let Some(curr_idx) = queue.pop_front() {
         let curr_sym = sym_list[curr_idx];
         if curr_sym.lang == Language::Markdown {
@@ -1116,19 +1148,17 @@ fn compute_test_reachable_graph(
     seen
 }
 
-fn compute_test_reachable_snapshot(
+fn reachable_snapshot(
     snap: &GraphSnapshot,
     outgoing: &[Vec<usize>],
     field_groups: &[Vec<u32>],
+    dead: Option<(&[bool], DeadScope)>,
 ) -> Vec<bool> {
-    let mut seen = vec![false; outgoing.len() + field_groups.len()];
-    let mut queue = VecDeque::new();
-    for (idx, sym) in snap.symbols.iter().enumerate() {
-        if is_known_test_entrypoint(sym) {
-            seen[idx] = true;
-            queue.push_back(idx);
-        }
-    }
+    let (mut seen, mut queue) = traversal_seeds(
+        snap.symbols.iter(),
+        outgoing.len() + field_groups.len(),
+        dead,
+    );
     while let Some(curr_idx) = queue.pop_front() {
         if snap
             .symbols

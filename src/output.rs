@@ -193,6 +193,10 @@ pub fn render_dead_explanation(report: &DeadExplanation, fmt: Format) -> Result<
         ExplanationStatus::Dead { reason, confidence } => {
             let detail = if *reason == "unreferenced" {
                 "No eligible incoming references."
+            } else if *confidence == crate::model::Confidence::Heuristic
+                && !target.is_dynamic_candidate
+            {
+                "An unreachable dynamic candidate references this symbol directly or indirectly. Check its callers before deleting."
             } else {
                 "Incoming references exist, but no live root reaches this symbol."
             };

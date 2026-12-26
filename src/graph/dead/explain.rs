@@ -105,9 +105,11 @@ pub(in crate::graph) fn explain_snapshot(
             steps: proof(snap, idx, trace),
         }
     } else {
-        let finding = eligible_finding(target, opts).and_then(|confidence| {
-            dead_reason(reachability.caller_counts[idx], opts).map(|reason| (reason, confidence))
-        });
+        let finding =
+            eligible_finding(target, opts, reachability.uncertain[idx]).and_then(|confidence| {
+                dead_reason(reachability.caller_counts[idx], opts)
+                    .map(|reason| (reason, confidence))
+            });
         match finding {
             Ok((reason, confidence)) => ExplanationStatus::Dead { reason, confidence },
             Err(reason) => ExplanationStatus::Excluded { reason },

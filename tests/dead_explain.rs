@@ -271,3 +271,33 @@ func main() { var x Reader = Worker{}; _ = x }
         assert_eq!(steps[i]["from"], 1);
     }
 }
+
+#[test]
+fn dynamic_uncertainty_flows_to_private_dependencies_only() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("main.go"),
+        r#"package main
+type Worker struct{}
+func (Worker) Callback() { batch() }
+func batch() { helper() }
+func helper() { println(query) }
+const query = 1
+func unused() {}
+func main() { _ = Worker{} }
+"#,
+    )
+    .unwrap();
+    let report = json(root, &["dead", "--min-confidence", "resolved"]);
+    let names: Vec<_> = report["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["symbol"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["unused"]);
+    let d = json(root, &["dead", "--explain", "main.go", "query"]);
+    assert_eq!(d["confidence"], "heuristic");
+    assert_eq!(d["reason"], "unreachable_cluster");
+}
