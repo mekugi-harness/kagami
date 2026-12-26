@@ -669,3 +669,33 @@ func main() { var a Cell; var b Wrong; println(a,b) }
         assert!(dead.contains(name), "{dead:?}");
     }
 }
+
+#[test]
+fn rust_standard_names_are_resolved_only_in_scope() {
+    let graph = build(&[
+        (
+            "src/main.rs",
+            r#"
+mod model;
+use model::Cell;
+type Result<T> = std::result::Result<T, ()>;
+type Path = u8;
+mod other { pub type Option = u8; }
+fn read() -> Result<Cell> { Ok(Cell::Good) }
+fn main() {
+    let _: Option<u8> = None;
+    let _: &std::path::Path = std::path::Path::new(".");
+    if let Ok(Cell::Good) = read() {}
+}
+"#,
+        ),
+        ("src/model.rs", "pub enum Cell { Good, Bad }"),
+    ]);
+    let dead = dead_names(&graph, DeadScope::Prod);
+    for name in ["Result", "Cell", "Cell::Good"] {
+        assert!(!dead.contains(name), "{dead:?}");
+    }
+    for name in ["Path", "Option", "Cell::Bad"] {
+        assert!(dead.contains(name), "{dead:?}");
+    }
+}

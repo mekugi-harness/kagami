@@ -3630,6 +3630,33 @@ fn resolve_ref(
         }
         return Vec::new();
     }
+    // Standard names can be shadowed, but an unresolved prelude type must
+    // never fall through to a same-file sibling module or workspace guess.
+    if ext.lang == Language::Rust
+        && r.kind == EdgeKind::TypeRef
+        && crate::lang::rust::is_rust_builtin_type(&r.target_name)
+    {
+        let test = symbols.get(&r.from_symbol_id).is_some_and(|s| s.is_test);
+        return match &r.qualifier {
+            Some(qual) => rust_index.resolve_qualified_path(
+                &ext.file,
+                &r.from_symbol_id,
+                qual,
+                &r.target_name,
+                test,
+                true,
+                symbols,
+            ),
+            None => rust_index.resolve_bare_call(
+                &ext.file,
+                &r.from_symbol_id,
+                &r.target_name,
+                test,
+                true,
+                symbols,
+            ),
+        };
+    }
     if ext.lang == Language::Rust && r.kind == EdgeKind::VariantConstruct {
         let caller_is_test = symbols
             .get(&r.from_symbol_id)

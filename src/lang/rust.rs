@@ -1194,7 +1194,6 @@ fn emit_scoped_call_ref_opts(
             .chars()
             .next()
             .is_some_and(|c| c.is_ascii_uppercase())
-        && !is_rust_builtin_type(type_seg)
     {
         is_type_scoped = true;
         let type_qual = if prefix_parts.len() >= 2 {
@@ -1314,17 +1313,18 @@ fn emit_scoped_type_ref(
         .copied()
         .filter(|p| *p != "self")
         .collect();
+    if matches!(parts.first(), Some(&"std" | &"core" | &"alloc")) && is_rust_builtin_type(last) {
+        return;
+    }
     if prefix_parts.is_empty() {
-        if !is_rust_builtin_type(last) {
-            refs.push(RawRef {
-                from_symbol_id: from_id.to_string(),
-                target_name: last.to_string(),
-                qualifier: None,
-                kind: EdgeKind::TypeRef,
-                line,
-                receiver_chain: None,
-            });
-        }
+        refs.push(RawRef {
+            from_symbol_id: from_id.to_string(),
+            target_name: last.to_string(),
+            qualifier: None,
+            kind: EdgeKind::TypeRef,
+            line,
+            receiver_chain: None,
+        });
         return;
     }
     if prefix_parts.last() == Some(&"Self") {
@@ -1345,33 +1345,29 @@ fn emit_scoped_type_ref(
     if let Some(&prev) = prefix_parts.last()
         && prev.chars().next().is_some_and(|c| c.is_ascii_uppercase())
     {
-        if !is_rust_builtin_type(prev) {
-            let qual = if prefix_parts.len() >= 2 {
-                Some(prefix_parts[..prefix_parts.len() - 1].join("::"))
-            } else {
-                None
-            };
-            refs.push(RawRef {
-                from_symbol_id: from_id.to_string(),
-                target_name: prev.to_string(),
-                qualifier: qual,
-                kind: EdgeKind::TypeRef,
-                line,
-                receiver_chain: None,
-            });
-        }
-        return;
-    }
-    if !is_rust_builtin_type(last) {
+        let qual = if prefix_parts.len() >= 2 {
+            Some(prefix_parts[..prefix_parts.len() - 1].join("::"))
+        } else {
+            None
+        };
         refs.push(RawRef {
             from_symbol_id: from_id.to_string(),
-            target_name: last.to_string(),
-            qualifier: Some(prefix_parts.join("::")),
+            target_name: prev.to_string(),
+            qualifier: qual,
             kind: EdgeKind::TypeRef,
             line,
             receiver_chain: None,
         });
+        return;
     }
+    refs.push(RawRef {
+        from_symbol_id: from_id.to_string(),
+        target_name: last.to_string(),
+        qualifier: Some(prefix_parts.join("::")),
+        kind: EdgeKind::TypeRef,
+        line,
+        receiver_chain: None,
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1929,7 +1925,6 @@ fn walk_rust_items(
 
                     if let Some(ty) = impl_type
                         && !in_trait_impl
-                        && !is_rust_builtin_type(ty)
                     {
                         ctx.refs.push(RawRef {
                             from_symbol_id: id.clone(),
@@ -3194,7 +3189,7 @@ fn extract_rust_tuple_expr_chains(
     if out.is_empty() { None } else { Some(out) }
 }
 
-fn is_rust_builtin_type(t: &str) -> bool {
+pub(crate) fn is_rust_builtin_type(t: &str) -> bool {
     matches!(
         t,
         "String"
@@ -3977,16 +3972,14 @@ fn collect_type_refs(
             }
             "type_identifier" => {
                 let t = node_text(n, src);
-                if !is_rust_builtin_type(t) {
-                    refs.push(RawRef {
-                        from_symbol_id: from_id.to_string(),
-                        target_name: t.to_string(),
-                        qualifier: None,
-                        kind: EdgeKind::TypeRef,
-                        line: n.start_position().row + 1,
-                        receiver_chain: None,
-                    });
-                }
+                refs.push(RawRef {
+                    from_symbol_id: from_id.to_string(),
+                    target_name: t.to_string(),
+                    qualifier: None,
+                    kind: EdgeKind::TypeRef,
+                    line: n.start_position().row + 1,
+                    receiver_chain: None,
+                });
             }
             "array_type" => {
                 if let Some(elem) = n.child_by_field_name("element") {
@@ -4400,8 +4393,7 @@ fn walk_rust_expr(
                         let is_type_scoped = prefix_parts.last().is_some_and(|&seg| {
                             (seg == "Self" && impl_type.is_some())
                                 || (seg != "Self"
-                                    && seg.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-                                    && !is_rust_builtin_type(seg))
+                                    && seg.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
                         });
                         if is_type_scoped {
                             let qual = if prefix_parts.last() == Some(&"Self") {
@@ -4497,16 +4489,14 @@ fn walk_rust_expr(
         }
         "type_identifier" => {
             let t = node_text(node, src);
-            if !is_rust_builtin_type(t) {
-                refs.push(RawRef {
-                    from_symbol_id: from_id.to_string(),
-                    target_name: t.to_string(),
-                    qualifier: None,
-                    kind: EdgeKind::TypeRef,
-                    line,
-                    receiver_chain: None,
-                });
-            }
+            refs.push(RawRef {
+                from_symbol_id: from_id.to_string(),
+                target_name: t.to_string(),
+                qualifier: None,
+                kind: EdgeKind::TypeRef,
+                line,
+                receiver_chain: None,
+            });
         }
         "string_literal" | "raw_string_literal" => {
             let raw = node_text(node, src);
@@ -5150,22 +5140,19 @@ fn collect_pattern_type_refs(
             }
             "type_identifier" => {
                 let t = node_text(n, src);
-                if !is_rust_builtin_type(t) {
-                    refs.push(RawRef {
-                        from_symbol_id: from_id.to_string(),
-                        target_name: t.to_string(),
-                        qualifier: None,
-                        kind: EdgeKind::TypeRef,
-                        line: n.start_position().row + 1,
-                        receiver_chain: None,
-                    });
-                }
+                refs.push(RawRef {
+                    from_symbol_id: from_id.to_string(),
+                    target_name: t.to_string(),
+                    qualifier: None,
+                    kind: EdgeKind::TypeRef,
+                    line: n.start_position().row + 1,
+                    receiver_chain: None,
+                });
             }
             "scoped_identifier" => {
                 let txt = node_text(n, src);
                 if let Some(first) = txt.split("::").next()
                     && first.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-                    && !is_rust_builtin_type(first)
                 {
                     refs.push(RawRef {
                         from_symbol_id: from_id.to_string(),
