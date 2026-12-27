@@ -40,6 +40,10 @@ check:
     just lint
     just test
 
+# Time in-memory graph construction and dead analysis on a Git checkout
+profile-sources root=".":
+    KAGAMI_PROFILE=1 cargo run --release --no-default-features --example profile_sources -- {{quote(root)}}
+
 # Run kagami against its own repository
 self-check:
     cargo run -- --no-cache blast-radius src/main.rs main

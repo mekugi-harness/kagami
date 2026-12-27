@@ -26,6 +26,13 @@ just self-check   # Run kagami against its own repository
 
 If you do not have `just` installed, run the equivalent `cargo` commands directly (`cargo test`, `cargo clippy --all-targets`, `cargo fmt --all -- --check`).
 
+For embedded graph performance, run `just profile-sources ../checkout`
+on a clean, trusted Git checkout. The example loads tracked sources,
+Cargo manifests, go.mod and tsconfig.json before timing the in-memory
+build and dead analysis. It uses library defaults, not caller-specific
+filters or parse timeouts. Compare repeated runs on the same revision
+with a fixed `RAYON_NUM_THREADS` and check the output counts.
+
 ## Architecture & Contracts
 
 Before changing CLI flags, graph resolution, cross-language bridges, or canonical IR lowering, review the design documents under `docs/`:

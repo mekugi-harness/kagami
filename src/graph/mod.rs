@@ -1534,6 +1534,7 @@ impl CodeGraph {
             &mut edges,
             &mut seen,
         );
+        let t_markdown = t0.elapsed();
         watched_paths.extend(md_res.watched_paths);
         watched_paths.sort();
         watched_paths.dedup();
@@ -1584,8 +1585,12 @@ impl CodeGraph {
                 (t_rust_trait - t_go_iface).as_secs_f64()
             );
             eprintln!(
+                "[profile]     markdown: {:.3}s",
+                (t_markdown - t_rust_trait).as_secs_f64()
+            );
+            eprintln!(
                 "[profile]     adj_lists: {:.3}s",
-                (t0.elapsed() - t_rust_trait).as_secs_f64()
+                (t0.elapsed() - t_markdown).as_secs_f64()
             );
         }
 
