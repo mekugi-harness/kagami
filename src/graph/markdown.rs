@@ -1684,18 +1684,16 @@ fn match_repo_file(
             return Some(matches[0].to_string());
         }
     } else {
-        let suffix = format!("/{}", clean);
-        let mut found: Option<&str> = None;
-        for &kf in known_files {
-            if kf.ends_with(&suffix) {
-                if found.is_some() {
-                    return None;
-                }
-                found = Some(kf);
-            }
-        }
-        if let Some(f) = found {
-            return Some(f.to_string());
+        let basename = clean.rsplit('/').next()?;
+        let suffix = format!("/{clean}");
+        let mut matches = basename_to_files
+            .get(basename)?
+            .iter()
+            .copied()
+            .filter(|path| path.ends_with(&suffix));
+        let first = matches.next()?;
+        if matches.all(|path| path == first) {
+            return Some(first.to_string());
         }
     }
     None

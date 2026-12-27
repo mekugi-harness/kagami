@@ -51,6 +51,30 @@ fn second() {
 }
 
 #[test]
+fn inline_paths_require_a_unique_component_suffix() {
+    let graph = CodeGraph::build_from_sources(
+        &[
+            (
+                "README.md",
+                "`core/api.rs`\n`shared/api.rs`\n`absent/api.rs`",
+            ),
+            ("one/core/api.rs", ""),
+            ("two/score/api.rs", ""),
+            ("one/shared/api.rs", ""),
+            ("two/shared/api.rs", ""),
+        ],
+        &Default::default(),
+    )
+    .unwrap();
+    let files: Vec<_> = graph
+        .file_doc_refs
+        .iter()
+        .map(|r| r.target_file.as_str())
+        .collect();
+    assert_eq!(files, ["one/core/api.rs"]);
+}
+
+#[test]
 fn rust_includes_resolve_only_indexed_literal_files_in_memory() {
     use kagami::cache::GraphSnapshot;
     use kagami::graph::blast::{
