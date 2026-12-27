@@ -1518,6 +1518,7 @@ impl CodeGraph {
             &by_lang_name,
             &by_lang_qname,
             &rust_crate_src_dirs,
+            Some(&module_roots),
             &mut edges,
             &mut seen,
         );

@@ -242,6 +242,7 @@ pub fn resolve_markdown_graph(
         by_lang_name,
         by_lang_qname,
         rust_crate_src_dirs,
+        None,
         edges,
         &mut dedup,
     );
@@ -261,6 +262,7 @@ pub(crate) fn resolve_markdown_graph_with_paths(
     by_lang_name: &HashMap<(Language, &str), Vec<String>>,
     by_lang_qname: &HashMap<(Language, &str), Vec<String>>,
     rust_crate_src_dirs: &HashMap<String, (String, String)>,
+    module_roots: Option<&[(String, String)]>,
     edges: &mut Vec<Edge>,
     seen: &mut crate::graph::EdgeDedup<'_>,
 ) -> MarkdownResolutionResult {
@@ -376,8 +378,15 @@ pub(crate) fn resolve_markdown_graph_with_paths(
         }
     };
 
-    let go_modules =
-        discover_go_modules(path_check, extracts, &mut watched_paths, &mut seen_watched);
+    // Standalone callers have no graph-level module discovery or watch list.
+    let discovered;
+    let go_modules = if let Some(roots) = module_roots {
+        roots
+    } else {
+        discovered =
+            discover_go_modules(path_check, extracts, &mut watched_paths, &mut seen_watched);
+        &discovered
+    };
 
     // 1. Forward linking for every Markdown file
     for ext in extracts {
@@ -1042,7 +1051,7 @@ pub(crate) fn resolve_markdown_graph_with_paths(
                     let cands: Vec<&Symbol> = ids
                         .iter()
                         .filter_map(|id| symbols.get(id))
-                        .filter(|s| go_import_matches_symbol(q, s, &go_modules))
+                        .filter(|s| go_import_matches_symbol(q, s, go_modules))
                         .collect();
                     if let Some(target) = narrow_unique_candidate(
                         &cands,

@@ -131,7 +131,6 @@ where
 {
     let mut crate_roots: HashMap<String, CargoCrateInfo> = HashMap::new();
     let mut checked_dirs: HashSet<String> = HashSet::new();
-    let mut parsed_manifests: HashSet<String> = HashSet::new();
 
     for ext in extracts {
         if ext.lang != Language::Rust {
@@ -146,8 +145,7 @@ where
             if !checked_dirs.insert(dir.clone()) {
                 break;
             }
-            if parsed_manifests.insert(dir.clone())
-                && let Some(content) = load_manifest(&dir)
+            if let Some(content) = load_manifest(&dir)
                 && let Ok(val) = toml::from_str::<toml::Value>(&content)
             {
                 let lib_name = val
