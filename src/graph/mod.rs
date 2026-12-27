@@ -486,9 +486,23 @@ impl CodeGraph {
         let store = CacheStore::new(root);
         let md_fp = md_cfg.fingerprint_bytes();
 
+        // Cargo targets decide which modules are test-only, even when the
+        // source files and their individual extracts haven't changed.
+        let cargo_paths = if use_cache {
+            rust_manifest_paths(root, files)
+        } else {
+            Vec::new()
+        };
         if use_cache
-            && let Some(sig) =
-                try_load_validated_ir_sig(&store, files, &md_fp, strict_literals, prof, t0)
+            && let Some(sig) = try_load_validated_ir_sig(
+                &store,
+                root,
+                files,
+                &cargo_paths,
+                &md_fp,
+                strict_literals,
+                prof.then_some(t0),
+            )
         {
             return Ok(sig);
         }
@@ -504,9 +518,12 @@ impl CodeGraph {
         );
         let t_save = t0.elapsed();
 
+        // Record inputs before consuming them. A concurrent edit must
+        // invalidate the result, not label old targets with a new hash.
+        let cargo = build_cargo_manifest_entries(root, &cargo_paths);
         let crate_roots = discover_cargo_crates(root, &extracts);
         crate::graph::rust_index::propagate_rust_cfg_test_modules(&mut extracts, &crate_roots);
-        let fingerprint = compute_ir_fingerprint(&manifest_entries, &md_fp);
+        let fingerprint = compute_repo_fingerprint(&manifest_entries, &cargo, &md_fp);
         let sig = crate::ir::similar::build_ir_sig_cache(&extracts, fingerprint, strict_literals);
         let t_sig = t0.elapsed();
 
@@ -517,7 +534,7 @@ impl CodeGraph {
                 files: manifest_entries,
             };
             store.save_ir_sig(&sig);
-            store.save_ir_manifest(&manifest);
+            store.save_ir_manifest_parts(&manifest, &cargo);
         }
 
         if prof {
@@ -599,6 +616,7 @@ impl CodeGraph {
         );
         let t_save = t0.elapsed();
 
+        let cargo_entries = cargo_paths.map(|paths| build_cargo_manifest_entries(root, &paths));
         let crate_roots = discover_cargo_crates(root, &extracts);
         let t_crates = t0.elapsed();
         let md_roots = md_cfg.build_roots_globset().ok().flatten();
@@ -613,8 +631,7 @@ impl CodeGraph {
         )?;
         let t_graph = t0.elapsed();
 
-        let manifest = cargo_paths.map(|cargo_paths| {
-            let cargo_entries = build_cargo_manifest_entries(root, &cargo_paths);
+        let manifest = cargo_entries.map(|cargo_entries| {
             let fingerprint = compute_repo_fingerprint(&manifest_entries, &cargo_entries, &md_fp);
             GraphManifest {
                 version: PARSER_VERSION,
@@ -1458,13 +1475,17 @@ impl CodeGraph {
     }
 }
 
-fn collect_repo_manifest_paths(root: &Path, files: &[DiscoveredFile]) -> Vec<String> {
+fn rust_manifest_paths(root: &Path, files: &[DiscoveredFile]) -> Vec<String> {
     let rust_rel_paths: Vec<&str> = files
         .iter()
         .filter(|f| f.lang == Language::Rust)
         .map(|f| f.rel_path.as_str())
         .collect();
-    let mut paths = collect_cargo_manifest_paths(root, &rust_rel_paths);
+    collect_cargo_manifest_paths(root, &rust_rel_paths)
+}
+
+fn collect_repo_manifest_paths(root: &Path, files: &[DiscoveredFile]) -> Vec<String> {
+    let mut paths = rust_manifest_paths(root, files);
 
     let mut checked_go_dirs: FxHashSet<String> = FxHashSet::default();
     for f in files {
@@ -1586,10 +1607,6 @@ fn compute_repo_fingerprint(
     *hasher.finalize().as_bytes()
 }
 
-fn compute_ir_fingerprint(files: &[ManifestEntry], md_fp: &[u8]) -> [u8; 32] {
-    compute_repo_fingerprint(files, &[], md_fp)
-}
-
 /// Return whether the manifest needs refreshed timestamps. Discard it on
 /// any mismatch; none of these updates reach disk until the cache hit is verified.
 fn validate_sources(
@@ -1621,33 +1638,60 @@ fn validate_sources(
         .try_reduce(|| false, |left, right| Some(left || right))
 }
 
+fn validate_manifests(
+    root: &Path,
+    cargo_paths: &[String],
+    entries: &mut [CargoManifestEntry],
+) -> Option<bool> {
+    if entries.len() != cargo_paths.len() {
+        return None;
+    }
+    cargo_paths
+        .par_iter()
+        .zip(entries.par_iter_mut())
+        .map(|(rel, entry)| {
+            if rel != &entry.rel_path {
+                return None;
+            }
+            let abs = root.join(rel);
+            let stat = FileStat::from_path(&abs)?;
+            if stat == entry.stat {
+                return Some(false);
+            }
+            let bytes = fs::read(&abs).ok()?;
+            if blake3::hash(&bytes).to_hex().as_str() != entry.blake3 {
+                return None;
+            }
+            entry.stat = stat;
+            Some(true)
+        })
+        .try_reduce(|| false, |left, right| Some(left || right))
+}
+
 fn try_load_validated_ir_sig(
     store: &CacheStore,
+    root: &Path,
     files: &[DiscoveredFile],
+    cargo_paths: &[String],
     md_fp: &[u8],
     strict_literals: bool,
-    prof: bool,
-    t0: std::time::Instant,
+    profile_start: Option<std::time::Instant>,
 ) -> Option<IrSigCache> {
-    let mut manifest = store.load_ir_manifest()?;
-    let expected_fp = compute_ir_fingerprint(&manifest.files, md_fp);
+    let (mut manifest, mut cargo) = store.load_ir_manifest_parts()?;
+    let expected_fp = compute_repo_fingerprint(&manifest.files, &cargo, md_fp);
     if manifest.fingerprint != expected_fp {
         return None;
     }
-    let manifest_dirty = validate_sources(files, &mut manifest.files, md_fp)?;
-    let t_stat = t0.elapsed();
+    let mut manifest_dirty = validate_sources(files, &mut manifest.files, md_fp)?;
+    manifest_dirty |= validate_manifests(root, cargo_paths, &mut cargo)?;
+    let t_stat = profile_start.map(|start| start.elapsed());
 
     let sig = store.load_ir_sig()?;
     if sig.fingerprint != manifest.fingerprint || sig.strict_literals != strict_literals {
         return None;
     }
-    let t_load = t0.elapsed();
-
-    if manifest_dirty {
-        store.save_ir_manifest(&manifest);
-    }
-
-    if prof {
+    if let (Some(t_stat), Some(t0)) = (t_stat, profile_start) {
+        let t_load = t0.elapsed();
         eprintln!(
             "[profile]   ir_sig HIT: stat={:.3}s load={:.3}s ({} funcs, manifest_dirty={})",
             t_stat.as_secs_f64(),
@@ -1655,6 +1699,9 @@ fn try_load_validated_ir_sig(
             sig.funcs.len(),
             manifest_dirty
         );
+    }
+    if manifest_dirty {
+        store.save_ir_manifest_parts(&manifest, &cargo);
     }
     Some(sig)
 }
@@ -1685,9 +1732,6 @@ fn try_load_validated_snapshot(
     t0: std::time::Instant,
 ) -> Option<QuerySnapshot> {
     let mut manifest = store.load_manifest()?;
-    if manifest.cargo_manifests.len() != cargo_paths.len() {
-        return None;
-    }
     let expected_fp = compute_repo_fingerprint(&manifest.files, &manifest.cargo_manifests, md_fp);
     if manifest.fingerprint != expected_fp {
         return None;
@@ -1698,26 +1742,7 @@ fn try_load_validated_snapshot(
         }
     }
     let mut manifest_dirty = validate_sources(files, &mut manifest.files, md_fp)?;
-    manifest_dirty |= cargo_paths
-        .par_iter()
-        .zip(manifest.cargo_manifests.par_iter_mut())
-        .map(|(rel, entry)| {
-            if rel != &entry.rel_path {
-                return None;
-            }
-            let abs = root.join(rel);
-            let stat = FileStat::from_path(&abs)?;
-            if stat == entry.stat {
-                return Some(false);
-            }
-            let bytes = fs::read(&abs).ok()?;
-            if blake3::hash(&bytes).to_hex().as_str() != entry.blake3 {
-                return None;
-            }
-            entry.stat = stat;
-            Some(true)
-        })
-        .try_reduce(|| false, |left, right| Some(left || right))?;
+    manifest_dirty |= validate_manifests(root, cargo_paths, &mut manifest.cargo_manifests)?;
     let t_stat = t0.elapsed();
 
     let snap = store.load_query_snapshot()?;

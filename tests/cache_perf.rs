@@ -665,6 +665,72 @@ fn cross_worktree_shared_blob_cache() {
 }
 
 #[test]
+fn similar_reclassifies_test_modules_when_only_the_cargo_root_changes() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let cache = TempDir::new().unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    let package = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n";
+    let manifest = root.join("Cargo.toml");
+    fs::write(&manifest, package).unwrap();
+    let code = "pub fn sum(a: i32, b: i32) -> i32 { a * 2 + b * 3 }";
+    fs::write(
+        root.join("src/lib.rs"),
+        format!("#[cfg(test)]\nmod api;\n{code}"),
+    )
+    .unwrap();
+    fs::write(root.join("src/api.rs"), code).unwrap();
+
+    let production_pairs = |extra: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_kagami"))
+            .current_dir(root)
+            .arg("--cache-dir")
+            .arg(cache.path())
+            .args(extra)
+            .args([
+                "similar",
+                "--format",
+                "json",
+                "--min-nodes",
+                "4",
+                "--no-tests",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Vec<serde_json::Value>>(&output.stdout).unwrap()
+    };
+
+    assert!(production_pairs(&[]).is_empty());
+    let store = CacheStore::with_base_dir(root, Some(cache.path()));
+    let sig_time = backdate(store.ir_sig_path());
+    let manifest_time = backdate(store.ir_manifest_path());
+    backdate(&manifest);
+    assert!(production_pairs(&[]).is_empty());
+    let modified = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
+    assert_eq!(modified(store.ir_sig_path()), sig_time);
+    assert_ne!(modified(store.ir_manifest_path()), manifest_time);
+    let refreshed = backdate(store.ir_manifest_path());
+    assert!(production_pairs(&[]).is_empty());
+    assert_eq!(modified(store.ir_manifest_path()), refreshed);
+
+    fs::write(
+        &manifest,
+        format!("{package}[lib]\npath = \"src/api.rs\"\n"),
+    )
+    .unwrap();
+    let uncached = production_pairs(&["--no-cache"]);
+    assert_eq!(uncached.len(), 1);
+    assert_eq!(production_pairs(&[]), uncached);
+    fs::write(manifest, package).unwrap();
+    assert!(production_pairs(&[]).is_empty());
+}
+
+#[test]
 fn similar_uses_ir_sig_cache_without_building_code_graph() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();

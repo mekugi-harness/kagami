@@ -862,13 +862,26 @@ impl CacheStore {
     }
 
     pub fn load_ir_manifest(&self) -> Option<IrManifest> {
+        self.load_ir_manifest_parts().map(|(manifest, _)| manifest)
+    }
+
+    pub(crate) fn load_ir_manifest_parts(&self) -> Option<(IrManifest, Vec<CargoManifestEntry>)> {
         let bytes = fs::read(&self.ir_manifest_path).ok()?;
-        let manifest: IrManifest = Self::decode_framed(&bytes, IR_MANIFEST_MAGIC)?;
-        (manifest.version == PARSER_VERSION).then_some(manifest)
+        let (manifest, cargo): (IrManifest, Vec<CargoManifestEntry>) =
+            Self::decode_framed(&bytes, IR_MANIFEST_MAGIC)?;
+        (manifest.version == PARSER_VERSION).then_some((manifest, cargo))
     }
 
     pub fn save_ir_manifest(&self, manifest: &IrManifest) {
-        if let Some(bytes) = Self::encode_framed(manifest, IR_MANIFEST_MAGIC) {
+        self.save_ir_manifest_parts(manifest, &[]);
+    }
+
+    pub(crate) fn save_ir_manifest_parts(
+        &self,
+        manifest: &IrManifest,
+        cargo: &[CargoManifestEntry],
+    ) {
+        if let Some(bytes) = Self::encode_framed(&(manifest, cargo), IR_MANIFEST_MAGIC) {
             self.write_atomic(&self.ir_manifest_path, &bytes);
         }
     }
