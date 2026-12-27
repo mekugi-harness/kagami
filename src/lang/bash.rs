@@ -178,7 +178,19 @@ fn collect_bash_walk(
                         package_or_module: rel_path.to_string(),
                     });
                     if let Some(body) = ch.child_by_field_name("body") {
-                        collect_bash_walk(body, src, rel_path, line_offset, &id, symbols, refs, bridges, ir_funcs, md_imports, control);
+                        collect_bash_walk(
+                            body,
+                            src,
+                            rel_path,
+                            line_offset,
+                            &id,
+                            symbols,
+                            refs,
+                            bridges,
+                            ir_funcs,
+                            md_imports,
+                            control,
+                        );
                         ir_funcs.push(IrFunc {
                             symbol_id: id,
                             name,
@@ -249,7 +261,19 @@ fn collect_bash_walk(
             }
             _ => {}
         }
-        collect_bash_walk(ch, src, rel_path, line_offset, current_sym, symbols, refs, bridges, ir_funcs, md_imports, control);
+        collect_bash_walk(
+            ch,
+            src,
+            rel_path,
+            line_offset,
+            current_sym,
+            symbols,
+            refs,
+            bridges,
+            ir_funcs,
+            md_imports,
+            control,
+        );
     }
 }
 
@@ -392,7 +416,10 @@ fn emit_bash_exec_bridges(
                 confidence: Confidence::Resolved,
             });
         }
-    } else if matches!(cmd, "mekugi" | "mekugi-app-server" | "codex-code-mode-host" | "codex") {
+    } else if matches!(
+        cmd,
+        "mekugi" | "mekugi-app-server" | "codex-code-mode-host" | "codex"
+    ) {
         bridges.push(BridgeHint {
             from_symbol_id: from_id.to_string(),
             bridge_kind: BridgeKind::ExecTarget,
@@ -452,7 +479,10 @@ pub fn lower_bash_node(node: Node<'_>, src: &str) -> IrNode {
             let mut c = node.walk();
             for ch in node.children(&mut c) {
                 if ch.kind() == "case_item" {
-                    let pat = ch.child_by_field_name("value").map(|v| node_text(v, src).trim().to_string()).unwrap_or_default();
+                    let pat = ch
+                        .child_by_field_name("value")
+                        .map(|v| node_text(v, src).trim().to_string())
+                        .unwrap_or_default();
                     let body = lower_bash_case_body(ch, src);
                     if pat == "*" {
                         default = Some(Box::new(body));
@@ -491,7 +521,9 @@ pub fn lower_bash_node(node: Node<'_>, src: &str) -> IrNode {
                 .map(|b| lower_bash_node(b, src))
                 .unwrap_or_else(|| IrNode::Seq(vec![]));
             IrNode::Loop {
-                kind: LoopKind::While { cond: Box::new(cond) },
+                kind: LoopKind::While {
+                    cond: Box::new(cond),
+                },
                 var: None,
                 body: Box::new(body),
             }
@@ -504,7 +536,9 @@ pub fn lower_bash_node(node: Node<'_>, src: &str) -> IrNode {
             let mut args = Vec::new();
             let mut c = node.walk();
             for ch in node.children(&mut c) {
-                if ch.is_named() && node.child_by_field_name("name").map(|n| n.id()) != Some(ch.id()) {
+                if ch.is_named()
+                    && node.child_by_field_name("name").map(|n| n.id()) != Some(ch.id())
+                {
                     args.push(lower_bash_node(ch, src));
                 }
             }

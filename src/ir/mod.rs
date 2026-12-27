@@ -168,7 +168,11 @@ impl IrNode {
                     + else_br.as_ref().map_or(0, |e| e.node_count())
             }
             IrNode::Return(v) => 1 + v.as_ref().map_or(0, |x| x.node_count()),
-            IrNode::Break | IrNode::Continue | IrNode::Var(_) | IrNode::Lit(_) | IrNode::Opaque(_) => 1,
+            IrNode::Break
+            | IrNode::Continue
+            | IrNode::Var(_)
+            | IrNode::Lit(_)
+            | IrNode::Opaque(_) => 1,
             IrNode::PropagateErr(e) | IrNode::UnOp { expr: e, .. } => 1 + e.node_count(),
             IrNode::Assign { val, .. } => 1 + val.node_count(),
             IrNode::Call { args, .. } => 1 + args.iter().map(IrNode::node_count).sum::<usize>(),

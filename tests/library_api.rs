@@ -1,12 +1,12 @@
-use kagami::config::{build_path_filter, parse_allowlist, KagamiConfig, MarkdownConfig};
-use kagami::graph::dead::{analyze_dead, DeadKinds, DeadOptions, DeadScope};
+use kagami::config::{KagamiConfig, MarkdownConfig, build_path_filter, parse_allowlist};
+use kagami::graph::dead::{DeadKinds, DeadOptions, DeadScope, analyze_dead};
 use kagami::graph::{CodeGraph, SourceBuildOptions};
-use kagami::ir::similar::{find_similar_all, find_similar_all_cancellable, SimilarOptions};
-use kagami::lang::{extract_file_with_options, CancelledError, ParseControl, ParseTimeoutError};
+use kagami::ir::similar::{SimilarOptions, find_similar_all, find_similar_all_cancellable};
+use kagami::lang::{CancelledError, ParseControl, ParseTimeoutError, extract_file_with_options};
 use kagami::model::Language;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 #[test]

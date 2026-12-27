@@ -1,6 +1,6 @@
 use kagami::config::KagamiConfig;
-use kagami::graph::dead::{DeadOptions, analyze_dead};
 use kagami::graph::CodeGraph;
+use kagami::graph::dead::{DeadOptions, analyze_dead};
 use kagami::walker::discover_files;
 use std::collections::HashSet;
 use tempfile::TempDir;

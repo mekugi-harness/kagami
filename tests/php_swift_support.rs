@@ -363,9 +363,11 @@ func retyped() {
     }
 }
 "#;
-    let g =
-        CodeGraph::build_from_sources(&[("Sources/App/locals.swift", src.as_bytes())], &Default::default())
-            .unwrap();
+    let g = CodeGraph::build_from_sources(
+        &[("Sources/App/locals.swift", src.as_bytes())],
+        &Default::default(),
+    )
+    .unwrap();
     let calls = |from: &str, to: &str| {
         g.edges.iter().any(|e| {
             e.kind == EdgeKind::Calls
@@ -373,7 +375,10 @@ func retyped() {
                 && g.symbols[&e.to].qualified_name == to
         })
     };
-    assert!(calls("start", "Holder.read"), "expected start -> Holder.read");
+    assert!(
+        calls("start", "Holder.read"),
+        "expected start -> Holder.read"
+    );
     assert!(
         !calls("shadowed", "Holder.read"),
         "shadowed untyped local must not resolve to outer Holder"
@@ -402,9 +407,11 @@ struct Demo: App {
 func makeRootView() -> Int { return 1 }
 func unrelatedHelper() -> Int { return 2 }
 "#;
-    let g =
-        CodeGraph::build_from_sources(&[("Sources/App/Demo.swift", src.as_bytes())], &Default::default())
-            .unwrap();
+    let g = CodeGraph::build_from_sources(
+        &[("Sources/App/Demo.swift", src.as_bytes())],
+        &Default::default(),
+    )
+    .unwrap();
     assert!(
         g.symbols
             .values()

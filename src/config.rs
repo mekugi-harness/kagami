@@ -129,10 +129,20 @@ pub fn parse_allowlist(content: &str) -> HashSet<String> {
 
 pub fn load_allowlist(root: &Path, explicit: Option<&Path>) -> HashSet<String> {
     let candidate: Option<PathBuf> = explicit
-        .map(|p| if p.is_absolute() { p.to_path_buf() } else { root.join(p) })
+        .map(|p| {
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                root.join(p)
+            }
+        })
         .or_else(|| {
             let default = root.join(".deadcode-allowlist");
-            if default.exists() { Some(default) } else { None }
+            if default.exists() {
+                Some(default)
+            } else {
+                None
+            }
         });
 
     let Some(path) = candidate else {
@@ -840,7 +850,12 @@ impl std::fmt::Display for MultiRootError {
         let commands: Vec<String> = self
             .roots
             .iter()
-            .map(|r| format!("kagami --root {} <command>", shell_quote_arg(&r.to_string_lossy())))
+            .map(|r| {
+                format!(
+                    "kagami --root {} <command>",
+                    shell_quote_arg(&r.to_string_lossy())
+                )
+            })
             .collect();
         write!(f, "{}", self.format_with_commands(&commands))
     }

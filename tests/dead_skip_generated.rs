@@ -128,7 +128,8 @@ func TestGeneratedMock() {
 
     let empty_ignores = globset::GlobSetBuilder::new().build().unwrap();
     let files = discover_files(root, &empty_ignores, None).unwrap();
-    let graph = CodeGraph::build_with_config(root, &files, false, &MarkdownConfig::default()).unwrap();
+    let graph =
+        CodeGraph::build_with_config(root, &files, false, &MarkdownConfig::default()).unwrap();
     let snap = GraphSnapshot::from_graph_parts(
         [0u8; 32],
         &graph.symbols,
@@ -150,7 +151,10 @@ func TestGeneratedMock() {
 
     let dead = dead_names(&report);
     let snap_dead = dead_names(&snap_report);
-    assert_eq!(dead, snap_dead, "CodeGraph and GraphSnapshot dead reports must match");
+    assert_eq!(
+        dead, snap_dead,
+        "CodeGraph and GraphSnapshot dead reports must match"
+    );
 
     // Hand-written helpers referenced by generated code stay LIVE
     assert!(

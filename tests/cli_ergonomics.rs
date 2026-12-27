@@ -195,7 +195,9 @@ fn test_app_caller() {
         "callers-only must exclude callees: {filtered}"
     );
     assert!(
-        !f_impacts.iter().any(|i| i["is_test"].as_bool() == Some(true)),
+        !f_impacts
+            .iter()
+            .any(|i| i["is_test"].as_bool() == Some(true)),
         "--no-tests must exclude test callers: {filtered}"
     );
     assert!(
@@ -512,7 +514,10 @@ pub fn dup_work(items: &[i32], bias: i32) -> i32 {
     assert!(syms.contains(&"dead_a"), "missing dead_a: {syms:?}");
     assert!(syms.contains(&"dead_b"), "missing dead_b: {syms:?}");
     assert!(syms.contains(&"dead_c"), "missing dead_c: {syms:?}");
-    assert!(!syms.contains(&"dead_d"), "dead_d should be filtered out: {syms:?}");
+    assert!(
+        !syms.contains(&"dead_d"),
+        "dead_d should be filtered out: {syms:?}"
+    );
 
     // 2. Mixed repeatable + multi-value --path src/a.rs --path src/b.rs src/c.rs
     let dead_mixed = Command::new(bin)
@@ -637,7 +642,11 @@ fn test_cross_root_path_error_is_deduplicated_and_actionable() {
     let parent = dir.path().join("repo");
     fs::create_dir_all(&parent).unwrap();
     git(&parent, &["init", "-b", "main"]);
-    write_file(&parent, "codex-rs/core/src/lib.rs", "pub fn parent_fn() {}\n");
+    write_file(
+        &parent,
+        "codex-rs/core/src/lib.rs",
+        "pub fn parent_fn() {}\n",
+    );
     git(&parent, &["add", "."]);
     git(&parent, &["commit", "-m", "init parent"]);
 
@@ -794,18 +803,22 @@ fn test_review_regressions_doc_refs_on_empty_or_test_only_file_and_command_named
     let root = dir.path();
     let cache_dir = TempDir::new().unwrap();
 
+    write_file(root, "src/only_tests.rs", "#[test]\nfn only_test_fn() {}\n");
     write_file(
         root,
-        "src/only_tests.rs",
-        "#[test]\nfn only_test_fn() {}\n",
+        "src/reexport.rs",
+        "// module marker without symbols\n",
     );
-    write_file(root, "src/reexport.rs", "// module marker without symbols\n");
     write_file(
         root,
         "docs/guide.md",
         "# Guide\n\nCovers `src/only_tests.rs` and `src/reexport.rs`.\n",
     );
-    write_file(root, "dead/helper.rs", "pub fn dead_dir_fn() -> i32 { 1 }\n");
+    write_file(
+        root,
+        "dead/helper.rs",
+        "pub fn dead_dir_fn() -> i32 { 1 }\n",
+    );
 
     let bin = env!("CARGO_BIN_EXE_kagami");
 
@@ -859,7 +872,10 @@ fn test_review_regressions_doc_refs_on_empty_or_test_only_file_and_command_named
         String::from_utf8_lossy(&out_empty.stderr)
     );
     let empty_json: serde_json::Value = serde_json::from_slice(&out_empty.stdout).unwrap();
-    assert_eq!(empty_json["target"]["file"].as_str(), Some("src/reexport.rs"));
+    assert_eq!(
+        empty_json["target"]["file"].as_str(),
+        Some("src/reexport.rs")
+    );
     assert!(
         empty_json["impacts"]
             .as_array()

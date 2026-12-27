@@ -1,10 +1,10 @@
 use kagami::config::KagamiConfig;
-use kagami::graph::dead::{analyze_dead, DeadKinds, DeadOptions, DeadScope};
-use kagami::graph::scip::{apply_scip_overlay, load_scip_file};
 use kagami::graph::CodeGraph;
-use kagami::ir::normalize::{normalize_func, NormalizeOptions};
-use kagami::ir::similar::pair_similarity;
+use kagami::graph::dead::{DeadKinds, DeadOptions, DeadScope, analyze_dead};
+use kagami::graph::scip::{apply_scip_overlay, load_scip_file};
 use kagami::ir::IrNode;
+use kagami::ir::normalize::{NormalizeOptions, normalize_func};
+use kagami::ir::similar::pair_similarity;
 use kagami::lang;
 use kagami::model::{Confidence, EdgeKind, Language};
 use kagami::walker::discover_files;
@@ -54,12 +54,30 @@ fn test_go_package_qualified_cobra_and_shadowing() {
         },
     );
     let dead_names: Vec<&str> = dead.symbols.iter().map(|s| s.symbol.as_str()).collect();
-    assert!(!dead_names.contains(&"Run"), "launch.Run should be live via main()");
-    assert!(!dead_names.contains(&"runWorker"), "Cobra RunE callback should be live");
-    assert!(!dead_names.contains(&"onHook"), "callback arg should be live");
-    assert!(dead_names.contains(&"trulyDead"), "trulyDead should be flagged dead");
-    assert!(dead_names.contains(&"shadowed"), "local var 'shadowed' must not keep func shadowed() alive");
-    assert!(dead_names.contains(&"Println"), "stdlib fmt.Println must not keep local internal/fmt.Println alive");
+    assert!(
+        !dead_names.contains(&"Run"),
+        "launch.Run should be live via main()"
+    );
+    assert!(
+        !dead_names.contains(&"runWorker"),
+        "Cobra RunE callback should be live"
+    );
+    assert!(
+        !dead_names.contains(&"onHook"),
+        "callback arg should be live"
+    );
+    assert!(
+        dead_names.contains(&"trulyDead"),
+        "trulyDead should be flagged dead"
+    );
+    assert!(
+        dead_names.contains(&"shadowed"),
+        "local var 'shadowed' must not keep func shadowed() alive"
+    );
+    assert!(
+        dead_names.contains(&"Println"),
+        "stdlib fmt.Println must not keep local internal/fmt.Println alive"
+    );
 }
 
 #[test]
@@ -311,7 +329,11 @@ fn test_scip_unicode_disambiguators_and_competing_edge_pruning() {
 
     let idx = load_scip_file(&scip_path).unwrap();
     let updated = apply_scip_overlay(&mut graph, &idx, root);
-    assert!(updated >= 2, "expected at least 2 exact edges, got {}", updated);
+    assert!(
+        updated >= 2,
+        "expected at least 2 exact edges, got {}",
+        updated
+    );
 
     // Unicode + numeric disambiguator matched café
     assert!(
@@ -454,19 +476,55 @@ function orphanSetup() {}
     let dead = run_prod_dead(root);
     let has = |file: &str, sym: &str| dead.iter().any(|(f, s)| f == file && s == sym);
 
-    assert!(!has("src/routes/+page.svelte", "liveSetup"), "live route setup helper must stay alive");
-    assert!(!has("src/routes/ui/Button.svelte", "Button"), "imported relative Button.svelte must stay alive");
-    assert!(!has("src/routes/ui/Button.svelte", "buttonInit"), "imported Button setup helper must stay alive");
-    assert!(!has("src/routes/ui/Shared.svelte", "sharedModuleInit"), "statically imported <script module> setup helper must stay alive");
-    assert!(has("src/routes/ui/Shared.svelte", "sharedInstanceDead"), "unrendered same-line instance script helper must remain dead");
-    assert!(has("src/routes/ui/TypeOnly.svelte", "typeOnlyInit"), "type-only import must not keep <script module> helper alive");
+    assert!(
+        !has("src/routes/+page.svelte", "liveSetup"),
+        "live route setup helper must stay alive"
+    );
+    assert!(
+        !has("src/routes/ui/Button.svelte", "Button"),
+        "imported relative Button.svelte must stay alive"
+    );
+    assert!(
+        !has("src/routes/ui/Button.svelte", "buttonInit"),
+        "imported Button setup helper must stay alive"
+    );
+    assert!(
+        !has("src/routes/ui/Shared.svelte", "sharedModuleInit"),
+        "statically imported <script module> setup helper must stay alive"
+    );
+    assert!(
+        has("src/routes/ui/Shared.svelte", "sharedInstanceDead"),
+        "unrendered same-line instance script helper must remain dead"
+    );
+    assert!(
+        has("src/routes/ui/TypeOnly.svelte", "typeOnlyInit"),
+        "type-only import must not keep <script module> helper alive"
+    );
 
-    assert!(has("src/routes/+page.svelte", "unusedArrow"), "uncalled arrow fn in live component should be dead");
-    assert!(has("src/routes/+page.svelte", "deadArrowHelper"), "helper only called by dead arrow fn should be dead");
-    assert!(has("src/legacy/Button.svelte", "Button"), "same-named legacy/Button.svelte must not be kept alive by ./ui/Button.svelte");
-    assert!(has("src/legacy/Button.svelte", "legacyInit"), "legacy Button setup helper should be dead");
-    assert!(has("src/components/Orphan.svelte", "Orphan"), "unused non-route component should be dead");
-    assert!(has("src/components/Orphan.svelte", "orphanSetup"), "unused component setup helper should be dead");
+    assert!(
+        has("src/routes/+page.svelte", "unusedArrow"),
+        "uncalled arrow fn in live component should be dead"
+    );
+    assert!(
+        has("src/routes/+page.svelte", "deadArrowHelper"),
+        "helper only called by dead arrow fn should be dead"
+    );
+    assert!(
+        has("src/legacy/Button.svelte", "Button"),
+        "same-named legacy/Button.svelte must not be kept alive by ./ui/Button.svelte"
+    );
+    assert!(
+        has("src/legacy/Button.svelte", "legacyInit"),
+        "legacy Button setup helper should be dead"
+    );
+    assert!(
+        has("src/components/Orphan.svelte", "Orphan"),
+        "unused non-route component should be dead"
+    );
+    assert!(
+        has("src/components/Orphan.svelte", "orphanSetup"),
+        "unused component setup helper should be dead"
+    );
 }
 
 #[test]
@@ -502,16 +560,43 @@ function deadFromExportedClosure() {}
     let dead = run_prod_dead(root);
     let has = |sym: &str| dead.iter().any(|(_, s)| s == sym);
 
-    assert!(!has("initApp"), "exported non-function initializer must keep initApp alive");
-    assert!(!has("loadCfg"), "top-level non-function initializer must keep loadCfg alive");
-    assert!(!has("pickPort"), "destructuring default call must keep pickPort alive");
-    assert!(!has("parenHelper"), "called parenthesized arrow fn must keep parenHelper alive");
-    assert!(!has("defaultArgHelper"), "default parameter call must keep defaultArgHelper alive");
-    assert!(!has("Widget.render"), "widgets.svelte.render() must resolve to Widget.render");
+    assert!(
+        !has("initApp"),
+        "exported non-function initializer must keep initApp alive"
+    );
+    assert!(
+        !has("loadCfg"),
+        "top-level non-function initializer must keep loadCfg alive"
+    );
+    assert!(
+        !has("pickPort"),
+        "destructuring default call must keep pickPort alive"
+    );
+    assert!(
+        !has("parenHelper"),
+        "called parenthesized arrow fn must keep parenHelper alive"
+    );
+    assert!(
+        !has("defaultArgHelper"),
+        "default parameter call must keep defaultArgHelper alive"
+    );
+    assert!(
+        !has("Widget.render"),
+        "widgets.svelte.render() must resolve to Widget.render"
+    );
     assert!(has("unusedFn"), "uncalled arrow function should be dead");
-    assert!(has("unusedExported"), "uncalled exported arrow function should be dead");
-    assert!(has("deadFromClosure"), "helper inside uncalled arrow function must be dead");
-    assert!(has("deadFromExportedClosure"), "helper inside uncalled exported arrow function must be dead");
+    assert!(
+        has("unusedExported"),
+        "uncalled exported arrow function should be dead"
+    );
+    assert!(
+        has("deadFromClosure"),
+        "helper inside uncalled arrow function must be dead"
+    );
+    assert!(
+        has("deadFromExportedClosure"),
+        "helper inside uncalled exported arrow function must be dead"
+    );
 }
 
 #[test]
@@ -546,9 +631,18 @@ func main() {
     let dead = run_prod_dead(root);
     let has = |sym: &str| dead.iter().any(|(_, s)| s == sym);
 
-    assert!(!has("initFoo"), "package var with init call must keep initFoo alive");
-    assert!(!has("serveHook"), "callback in referenced package var hooks.Run() must stay alive");
-    assert!(has("deadInClosure"), "uncalled package var closure must not keep deadInClosure alive");
+    assert!(
+        !has("initFoo"),
+        "package var with init call must keep initFoo alive"
+    );
+    assert!(
+        !has("serveHook"),
+        "callback in referenced package var hooks.Run() must stay alive"
+    );
+    assert!(
+        has("deadInClosure"),
+        "uncalled package var closure must not keep deadInClosure alive"
+    );
 }
 
 #[test]
@@ -589,7 +683,11 @@ func fallbackErr(fallback int) int {
         match n {
             IrNode::PropagateErr(_) => true,
             IrNode::Seq(items) => items.iter().any(has_propagate_err),
-            IrNode::Branch { cond, then_br, else_br } => {
+            IrNode::Branch {
+                cond,
+                then_br,
+                else_br,
+            } => {
                 has_propagate_err(cond)
                     || has_propagate_err(then_br)
                     || else_br.as_deref().map(has_propagate_err).unwrap_or(false)

@@ -69,11 +69,8 @@ fn test_rust_bindgen_header_and_markdown_frontmatter_generated_skip() {
             ..DeadOptions::default()
         },
     );
-    let dead_doc_files: HashSet<String> = doc_report
-        .symbols
-        .iter()
-        .map(|s| s.file.clone())
-        .collect();
+    let dead_doc_files: HashSet<String> =
+        doc_report.symbols.iter().map(|s| s.file.clone()).collect();
     assert!(
         !dead_doc_files.contains("docs/generated.md"),
         "generated Markdown after YAML frontmatter should be skipped, got dead docs={:?}",
@@ -95,16 +92,16 @@ fn test_go_linkname_cross_file_and_exact_gomod_matching() {
             "main.go",
             "package main\nfunc main() { clock(); foreignStub() }\n",
         ),
-        ("clock.go", "package main\nfunc clock()\nfunc foreignStub()\n"),
+        (
+            "clock.go",
+            "package main\nfunc clock()\nfunc foreignStub()\n",
+        ),
         (
             "linknames.go",
             "package main\nimport _ \"unsafe\"\n//go:linkname clock example.com/acme/project/impl.clock\n//go:linkname foreignStub example.net/vendor/engine.fastPath\n",
         ),
         ("impl/impl.go", "package impl\nfunc clock() {}\n"),
-        (
-            "engine/engine.go",
-            "package engine\nfunc fastPath() {}\n",
-        ),
+        ("engine/engine.go", "package engine\nfunc fastPath() {}\n"),
     ]);
 
     let dead1 = dead_names(&graph1, DeadScope::All);
@@ -268,7 +265,10 @@ export default function Viewer() { return Greet(); }
         .edges
         .iter()
         .any(|e| e.kind == EdgeKind::WireRpc && e.to == admin_greet_id);
-    assert!(has_viewer_edge, "viewer frontend should wire to viewer App.Greet");
+    assert!(
+        has_viewer_edge,
+        "viewer frontend should wire to viewer App.Greet"
+    );
     assert!(
         !has_admin_edge,
         "viewer frontend must NOT wire to admin App.Greet"
@@ -515,7 +515,9 @@ func (Repo) Stop() {}
             (&format!("{other}/internal/runs/repo.go"), repo),
             ("worker/go.mod", "module worker"),
             ("worker/internal/runs/repo.go", repo),
-            ("worker/main.go", r#"package main
+            (
+                "worker/main.go",
+                r#"package main
 import r "worker/internal/runs"
 func main() {
     x := r.New()
@@ -524,12 +526,17 @@ func main() {
     callback()
     var y r.Repo
     y.Stop()
-}"#),
+}"#,
+            ),
         ]);
         let dead = analyze_dead(&graph, &DeadOptions::default());
         for name in ["New", "Repo.Run", "Repo.Wake", "Repo.Stop"] {
-            let files: Vec<_> = dead.symbols.iter().filter(|s| s.symbol == name)
-                .map(|s| s.file.as_str()).collect();
+            let files: Vec<_> = dead
+                .symbols
+                .iter()
+                .filter(|s| s.symbol == name)
+                .map(|s| s.file.as_str())
+                .collect();
             assert_eq!(files, [format!("{other}/internal/runs/repo.go")], "{name}");
         }
     }

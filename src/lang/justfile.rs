@@ -1,8 +1,10 @@
 use crate::ir::IrFunc;
-use crate::lang::{CancelledError, ParseControl, ParseFailure, bash, make_symbol_id, parse_with_control};
+use crate::lang::{
+    CancelledError, ParseControl, ParseFailure, bash, make_symbol_id, parse_with_control,
+};
 use crate::model::{
-    BridgeHint, BridgeKind, BridgeRole, Confidence, EdgeKind, FileExtract, Language, RawRef,
-    Span, Symbol, SymbolKind, Visibility,
+    BridgeHint, BridgeKind, BridgeRole, Confidence, EdgeKind, FileExtract, Language, RawRef, Span,
+    Symbol, SymbolKind, Visibility,
 };
 use anyhow::Result;
 
@@ -113,7 +115,10 @@ pub fn extract_with_control(
                     kind: SymbolKind::Recipe,
                     lang: Language::Just,
                     file: rel_path.to_string(),
-                    span: Span { start_line: line_num, end_line: line_num },
+                    span: Span {
+                        start_line: line_num,
+                        end_line: line_num,
+                    },
                     visibility: Visibility::Public,
                     is_test: false,
                     is_entrypoint: true,
@@ -172,8 +177,15 @@ pub fn extract_with_control(
                             kind: SymbolKind::Recipe,
                             lang: Language::Just,
                             file: rel_path.to_string(),
-                            span: Span { start_line, end_line },
-                            visibility: if is_private { Visibility::Private } else { Visibility::Public },
+                            span: Span {
+                                start_line,
+                                end_line,
+                            },
+                            visibility: if is_private {
+                                Visibility::Private
+                            } else {
+                                Visibility::Public
+                            },
                             is_test: name.contains("test"),
                             is_entrypoint: !is_private || is_default_recipe,
                             is_dynamic_candidate: false,
@@ -224,13 +236,18 @@ pub fn extract_with_control(
                                     bridges.extend(sub.bridges);
                                     md_imports.extend(sub.md_imports);
                                 }
-                                Err(err) if err.is::<CancelledError>() || control.is_cancelled() => {
+                                Err(err)
+                                    if err.is::<CancelledError>() || control.is_cancelled() =>
+                                {
                                     return Err(CancelledError.into());
                                 }
                                 Err(_) => {}
                             }
                             let mut parser = tree_sitter::Parser::new();
-                            if parser.set_language(&tree_sitter_bash::LANGUAGE.into()).is_ok() {
+                            if parser
+                                .set_language(&tree_sitter_bash::LANGUAGE.into())
+                                .is_ok()
+                            {
                                 match parse_with_control(&mut parser, &body_src, control) {
                                     Ok(tree) => {
                                         ir_funcs.push(IrFunc {
@@ -238,9 +255,15 @@ pub fn extract_with_control(
                                             name: name.clone(),
                                             file: rel_path.to_string(),
                                             lang: Language::Just,
-                                            span: Span { start_line, end_line },
+                                            span: Span {
+                                                start_line,
+                                                end_line,
+                                            },
                                             params: Vec::new(),
-                                            body: bash::lower_bash_node(tree.root_node(), &body_src),
+                                            body: bash::lower_bash_node(
+                                                tree.root_node(),
+                                                &body_src,
+                                            ),
                                             is_doc_fence: false,
                                             is_test: name.contains("test"),
                                         });
@@ -305,8 +328,11 @@ pub fn extract_with_control(
 
 fn is_valid_recipe_name(s: &str) -> bool {
     !s.is_empty()
-        && s.chars().next().map_or(false, |c| c.is_ascii_alphabetic() || c == '_')
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && s.chars()
+            .next()
+            .map_or(false, |c| c.is_ascii_alphabetic() || c == '_')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -332,12 +332,17 @@ export default function Page() { return Callout(); }
 "#,
         ),
     ];
-    let mem_graph = CodeGraph::build_from_sources(&sources, &SourceBuildOptions::default()).unwrap();
+    let mem_graph =
+        CodeGraph::build_from_sources(&sources, &SourceBuildOptions::default()).unwrap();
     let mem_dead = analyze_dead(&mem_graph, &DeadOptions::default());
     assert!(
         !mem_dead.symbols.iter().any(|s| s.symbol == "Callout"),
         "in-memory build_from_sources should resolve tsconfig paths; dead: {:?}",
-        mem_dead.symbols.iter().map(|s| &s.symbol).collect::<Vec<_>>()
+        mem_dead
+            .symbols
+            .iter()
+            .map(|s| &s.symbol)
+            .collect::<Vec<_>>()
     );
 
     // Verify inherited tsconfig paths resolve relative to the declaring parent config
@@ -544,11 +549,7 @@ boot();
 
     // Dead code check: Greet, formatGreeting, LoadRows are live; UnusedExported is dead
     let dead = analyze_dead(&graph, &DeadOptions::default());
-    let dead_qnames: HashSet<&str> = dead
-        .symbols
-        .iter()
-        .map(|s| s.symbol.as_str())
-        .collect();
+    let dead_qnames: HashSet<&str> = dead.symbols.iter().map(|s| s.symbol.as_str()).collect();
     assert!(!dead_qnames.contains("App.Greet"));
     assert!(!dead_qnames.contains("App.formatGreeting"));
     assert!(!dead_qnames.contains("Service.LoadRows"));
@@ -593,14 +594,9 @@ boot();
     let files_b = discover_files(root, &ignores, None).unwrap();
     let graph_b = CodeGraph::build(root, &files_b, false).unwrap();
     let dead_b = analyze_dead(&graph_b, &DeadOptions::default());
-    let dead_qnames_b: HashSet<&str> = dead_b
-        .symbols
-        .iter()
-        .map(|s| s.symbol.as_str())
-        .collect();
+    let dead_qnames_b: HashSet<&str> = dead_b.symbols.iter().map(|s| s.symbol.as_str()).collect();
     assert!(
         !dead_qnames_b.contains("App.Greet"),
         "App.Greet should remain live via committed wailsjs/go/main/App.js wrapper"
     );
 }
-

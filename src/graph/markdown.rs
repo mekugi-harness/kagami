@@ -497,8 +497,11 @@ pub(crate) fn resolve_markdown_graph_with_paths(
                     push_file_ref(from_symbol_id, &resolved_file, *line, Confidence::Exact);
                 }
             } else {
-                let exists_on_disk =
-                    path_check.check_and_watch(&resolved_file, &mut watched_paths, &mut seen_watched);
+                let exists_on_disk = path_check.check_and_watch(
+                    &resolved_file,
+                    &mut watched_paths,
+                    &mut seen_watched,
+                );
                 if !exists_on_disk {
                     push_unresolved(
                         from_symbol_id,

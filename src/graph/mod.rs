@@ -1090,8 +1090,9 @@ impl CodeGraph {
                 for r in &mut ext.refs {
                     if let Some(local_name) = r.from_symbol_id.strip_prefix("go:linkname_local:") {
                         let key = (ext.package_or_module.clone(), local_name.to_string());
-                        if let Some(resolved_id) =
-                            go_pkg_non_methods.get(&key).or_else(|| go_pkg_qnames.get(&key))
+                        if let Some(resolved_id) = go_pkg_non_methods
+                            .get(&key)
+                            .or_else(|| go_pkg_qnames.get(&key))
                         {
                             r.from_symbol_id = resolved_id.clone();
                         }
@@ -1680,9 +1681,7 @@ fn collect_repo_manifest_paths(root: &Path, files: &[DiscoveredFile]) -> Vec<Str
                 };
                 if root.join(&rel_cfg).is_file() {
                     crate::graph::tsconfig::collect_extended_tsconfig_paths(
-                        root,
-                        &rel_cfg,
-                        &mut paths,
+                        root, &rel_cfg, &mut paths,
                     );
                     paths.push(rel_cfg);
                 }
@@ -3032,12 +3031,9 @@ fn resolve_ts_exported_symbol(
         }
         if let Some(targets) = ts_star_reexports.get(curr.as_str()) {
             for raw_target in *targets {
-                let Some(tf) = resolve_ts_module_file_for_file(
-                    &curr,
-                    raw_target,
-                    known_files,
-                    tsconfig_index,
-                ) else {
+                let Some(tf) =
+                    resolve_ts_module_file_for_file(&curr, raw_target, known_files, tsconfig_index)
+                else {
                     continue;
                 };
                 if !visited.insert(tf.clone()) {
@@ -3202,51 +3198,48 @@ fn materialize_wails_bindings(
             .take_while(|(x, y)| x == y)
             .count()
     };
-    let resolve_go_wails_methods = |caller_file: &str, pkg: &str, ty: &str, method: &str| -> Vec<String> {
-        let key = (pkg.to_string(), ty.to_string());
-        let type_ids = bound_by_pkg_type
-            .get(&key)
-            .or_else(|| all_go_types_by_pkg_type.get(&key));
-        let Some(type_ids) = type_ids else {
-            return Vec::new();
-        };
-        let mut candidates: Vec<(usize, String)> = Vec::new();
-        for (owner_file, type_id) in type_ids {
-            if let Some(Some(method_id)) = go_index
-                .effective_methods_by_type
-                .get(type_id)
-                .and_then(|m| m.get(method))
-                && let Some(msym) = symbols.get(method_id)
-                && msym.visibility == Visibility::Public
-            {
-                let type_file = symbols
+    let resolve_go_wails_methods =
+        |caller_file: &str, pkg: &str, ty: &str, method: &str| -> Vec<String> {
+            let key = (pkg.to_string(), ty.to_string());
+            let type_ids = bound_by_pkg_type
+                .get(&key)
+                .or_else(|| all_go_types_by_pkg_type.get(&key));
+            let Some(type_ids) = type_ids else {
+                return Vec::new();
+            };
+            let mut candidates: Vec<(usize, String)> = Vec::new();
+            for (owner_file, type_id) in type_ids {
+                if let Some(Some(method_id)) = go_index
+                    .effective_methods_by_type
                     .get(type_id)
-                    .map(|ts| ts.file.as_str())
-                    .unwrap_or(msym.file.as_str());
-                let depth = shared_dir_depth(caller_file, owner_file)
-                    .max(shared_dir_depth(caller_file, type_file));
-                if let Some(existing) = candidates.iter_mut().find(|(_, id)| id == method_id) {
-                    if depth > existing.0 {
-                        existing.0 = depth;
+                    .and_then(|m| m.get(method))
+                    && let Some(msym) = symbols.get(method_id)
+                    && msym.visibility == Visibility::Public
+                {
+                    let type_file = symbols
+                        .get(type_id)
+                        .map(|ts| ts.file.as_str())
+                        .unwrap_or(msym.file.as_str());
+                    let depth = shared_dir_depth(caller_file, owner_file)
+                        .max(shared_dir_depth(caller_file, type_file));
+                    if let Some(existing) = candidates.iter_mut().find(|(_, id)| id == method_id) {
+                        if depth > existing.0 {
+                            existing.0 = depth;
+                        }
+                    } else {
+                        candidates.push((depth, method_id.clone()));
                     }
-                } else {
-                    candidates.push((depth, method_id.clone()));
                 }
             }
-        }
-        let max_depth = candidates.iter().map(|(d, _)| *d).max().unwrap_or(0);
-        let best: Vec<String> = candidates
-            .into_iter()
-            .filter(|(d, _)| *d == max_depth)
-            .map(|(_, id)| id)
-            .collect();
-        // Do not spray Resolved edges across multiple Wails apps when ownership is ambiguous.
-        if best.len() > 1 {
-            Vec::new()
-        } else {
-            best
-        }
-    };
+            let max_depth = candidates.iter().map(|(d, _)| *d).max().unwrap_or(0);
+            let best: Vec<String> = candidates
+                .into_iter()
+                .filter(|(d, _)| *d == max_depth)
+                .map(|(_, id)| id)
+                .collect();
+            // Do not spray Resolved edges across multiple Wails apps when ownership is ambiguous.
+            if best.len() > 1 { Vec::new() } else { best }
+        };
 
     for ext in extracts {
         if !matches!(
@@ -3596,7 +3589,8 @@ fn resolve_ref(
         // Frontends emit qualified lexical targets and, only where the
         // language allows it, a fallback (PHP global function / Swift module).
         for name in std::iter::once(&r.target_name).chain(r.qualifier.iter()) {
-            let Some(ids) = native_qnames.candidates(ext.lang, name, r.kind == EdgeKind::FieldRead) else {
+            let Some(ids) = native_qnames.candidates(ext.lang, name, r.kind == EdgeKind::FieldRead)
+            else {
                 continue;
             };
             let candidates: Vec<_> = ids
@@ -3621,7 +3615,10 @@ fn resolve_ref(
                                                 | SymbolKind::Enum
                                         ))
                             }
-                            EdgeKind::FieldRead => s.kind == SymbolKind::Field || (ext.lang == Language::Swift && s.kind == SymbolKind::Var),
+                            EdgeKind::FieldRead => {
+                                s.kind == SymbolKind::Field
+                                    || (ext.lang == Language::Swift && s.kind == SymbolKind::Var)
+                            }
                             EdgeKind::TypeRef | EdgeKind::Implements => matches!(
                                 s.kind,
                                 SymbolKind::Type
@@ -4343,52 +4340,51 @@ fn resolve_ref(
             ext.package_or_module.as_str(),
             r.target_name.as_str(),
         )) {
-            let filtered: Vec<&String> =
-                if (ext.lang == Language::Rust
-                    && r.qualifier.is_none()
-                    && r.kind == EdgeKind::Calls)
-                    || (ext.lang == Language::Go && r.qualifier.is_none())
-                {
-                    ids.iter()
-                        .filter(|id| {
-                            symbols
+            let filtered: Vec<&String> = if (ext.lang == Language::Rust
+                && r.qualifier.is_none()
+                && r.kind == EdgeKind::Calls)
+                || (ext.lang == Language::Go && r.qualifier.is_none())
+            {
+                ids.iter()
+                    .filter(|id| {
+                        symbols
+                            .get(*id)
+                            .map(|s| {
+                                s.kind != SymbolKind::Method
+                                    && (ext.lang != Language::Rust
+                                        || rust_index.is_visible_from_file(&ext.file, s))
+                            })
+                            .unwrap_or(false)
+                    })
+                    .take(5)
+                    .collect()
+            } else if r.qualifier.is_some() {
+                let ts_family = matches!(
+                    ext.lang,
+                    Language::TypeScript | Language::JavaScript | Language::Svelte
+                ) && r.kind == EdgeKind::Calls;
+                ids.iter()
+                    .filter(|id| {
+                        *id != &r.from_symbol_id
+                            && symbols.get(*id).is_some_and(|s| {
+                                (!ts_family || s.kind == SymbolKind::Method)
+                                    && (ext.lang != Language::Rust
+                                        || rust_index.is_visible_from_file(&ext.file, s))
+                            })
+                    })
+                    .take(5)
+                    .collect()
+            } else {
+                ids.iter()
+                    .filter(|id| {
+                        ext.lang != Language::Rust
+                            || symbols
                                 .get(*id)
-                                .map(|s| {
-                                    s.kind != SymbolKind::Method
-                                        && (ext.lang != Language::Rust
-                                            || rust_index.is_visible_from_file(&ext.file, s))
-                                })
-                                .unwrap_or(false)
-                        })
-                        .take(5)
-                        .collect()
-                } else if r.qualifier.is_some() {
-                    let ts_family = matches!(
-                        ext.lang,
-                        Language::TypeScript | Language::JavaScript | Language::Svelte
-                    ) && r.kind == EdgeKind::Calls;
-                    ids.iter()
-                        .filter(|id| {
-                            *id != &r.from_symbol_id
-                                && symbols.get(*id).is_some_and(|s| {
-                                    (!ts_family || s.kind == SymbolKind::Method)
-                                        && (ext.lang != Language::Rust
-                                            || rust_index.is_visible_from_file(&ext.file, s))
-                                })
-                        })
-                        .take(5)
-                        .collect()
-                } else {
-                    ids.iter()
-                        .filter(|id| {
-                            ext.lang != Language::Rust
-                                || symbols
-                                    .get(*id)
-                                    .is_some_and(|s| rust_index.is_visible_from_file(&ext.file, s))
-                        })
-                        .take(5)
-                        .collect()
-                };
+                                .is_some_and(|s| rust_index.is_visible_from_file(&ext.file, s))
+                    })
+                    .take(5)
+                    .collect()
+            };
             if !filtered.is_empty() && filtered.len() <= 4 {
                 return filtered
                     .into_iter()

@@ -75,7 +75,10 @@ fn desugar_node(node: IrNode, allow_bare_err_return: bool) -> IrNode {
             if let Some(mb) = try_lift_if_chain_to_multibranch(&cond, &then_br, else_br.as_ref()) {
                 return mb;
             }
-            if is_err_check(&cond) && else_br.is_none() && is_err_return(&then_br, allow_bare_err_return) {
+            if is_err_check(&cond)
+                && else_br.is_none()
+                && is_err_return(&then_br, allow_bare_err_return)
+            {
                 return IrNode::PropagateErr(Box::new(IrNode::Var("err".into())));
             }
             IrNode::Branch {
@@ -92,7 +95,12 @@ fn desugar_node(node: IrNode, allow_bare_err_return: bool) -> IrNode {
             let scrutinee = scrutinee.map(|s| Box::new(desugar_node(*s, allow_bare_err_return)));
             let arms = arms
                 .into_iter()
-                .map(|(k, v)| (desugar_node(k, allow_bare_err_return), desugar_node(v, allow_bare_err_return)))
+                .map(|(k, v)| {
+                    (
+                        desugar_node(k, allow_bare_err_return),
+                        desugar_node(v, allow_bare_err_return),
+                    )
+                })
                 .collect();
             let default = default.map(|d| Box::new(desugar_node(*d, allow_bare_err_return)));
             IrNode::MultiBranch {
@@ -101,8 +109,12 @@ fn desugar_node(node: IrNode, allow_bare_err_return: bool) -> IrNode {
                 default,
             }
         }
-        IrNode::Return(v) => IrNode::Return(v.map(|x| Box::new(desugar_node(*x, allow_bare_err_return)))),
-        IrNode::PropagateErr(e) => IrNode::PropagateErr(Box::new(desugar_node(*e, allow_bare_err_return))),
+        IrNode::Return(v) => {
+            IrNode::Return(v.map(|x| Box::new(desugar_node(*x, allow_bare_err_return))))
+        }
+        IrNode::PropagateErr(e) => {
+            IrNode::PropagateErr(Box::new(desugar_node(*e, allow_bare_err_return)))
+        }
         IrNode::Assign { dst, val } => IrNode::Assign {
             dst,
             val: Box::new(desugar_node(*val, allow_bare_err_return)),
@@ -140,10 +152,8 @@ fn desugar_seq_patterns(items: Vec<IrNode>) -> Vec<IrNode> {
     let mut i = 0;
     while i < items.len() {
         if i + 1 < items.len() {
-            if let (
-                IrNode::Assign { dst, val },
-                IrNode::PropagateErr(inner),
-            ) = (&items[i], &items[i + 1])
+            if let (IrNode::Assign { dst, val }, IrNode::PropagateErr(inner)) =
+                (&items[i], &items[i + 1])
             {
                 if matches!(inner.as_ref(), IrNode::Var(v) if v == dst || v == "err") {
                     out.push(IrNode::PropagateErr(val.clone()));
@@ -185,7 +195,9 @@ fn desugar_seq_patterns(items: Vec<IrNode>) -> Vec<IrNode> {
 fn is_err_check(cond: &IrNode) -> bool {
     let is_null_lit = |n: &IrNode| match n {
         IrNode::Lit(LitClass::Null) => true,
-        IrNode::Lit(LitClass::Exact(s)) => matches!(s.as_str(), "nil" | "null" | "undefined" | "None"),
+        IrNode::Lit(LitClass::Exact(s)) => {
+            matches!(s.as_str(), "nil" | "null" | "undefined" | "None")
+        }
         _ => false,
     };
     match cond {

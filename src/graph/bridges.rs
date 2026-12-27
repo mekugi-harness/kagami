@@ -75,7 +75,10 @@ pub fn materialize_bridges(
     for ((kind, key), mut members) in groups {
         // Count non-Markdown (code) members separately so heavy documentation mentions
         // never push a bridge group past the cutoff and suppress code-to-code edges.
-        let code_members = members.iter().filter(|(_, l, _)| *l != Language::Markdown).count();
+        let code_members = members
+            .iter()
+            .filter(|(_, l, _)| *l != Language::Markdown)
+            .count();
         if code_members > 64 {
             continue;
         }
@@ -121,7 +124,11 @@ pub fn materialize_bridges(
                 if !dir_ok {
                     continue;
                 }
-                if seen.insert((ha.from_symbol_id.clone(), hb.from_symbol_id.clone(), edge_kind)) {
+                if seen.insert((
+                    ha.from_symbol_id.clone(),
+                    hb.from_symbol_id.clone(),
+                    edge_kind,
+                )) {
                     edges.push(Edge {
                         from: ha.from_symbol_id.clone(),
                         to: hb.from_symbol_id.clone(),

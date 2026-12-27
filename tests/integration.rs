@@ -1,8 +1,8 @@
-use kagami::config::{build_path_filter, load_allowlist, KagamiConfig};
-use kagami::graph::blast::{analyze_blast_radius, BlastOptions, Direction};
-use kagami::graph::dead::{analyze_dead, DeadKinds, DeadOptions, DeadScope};
+use kagami::config::{KagamiConfig, build_path_filter, load_allowlist};
 use kagami::graph::CodeGraph;
-use kagami::ir::similar::{find_similar, pair_similarity, SimilarOptions};
+use kagami::graph::blast::{BlastOptions, Direction, analyze_blast_radius};
+use kagami::graph::dead::{DeadKinds, DeadOptions, DeadScope, analyze_dead};
+use kagami::ir::similar::{SimilarOptions, find_similar, pair_similarity};
 use kagami::lang;
 use kagami::model::{Confidence, Language};
 use kagami::walker::discover_files;
@@ -112,8 +112,16 @@ function runTs(n: number): number {
 
     let s_go_rs = pair_similarity(&go_ext.ir_funcs[0], &rs_ext.ir_funcs[0], false);
     let s_go_ts = pair_similarity(&go_ext.ir_funcs[0], &ts_ext.ir_funcs[0], false);
-    assert!((s_go_rs - 1.0).abs() < 1e-9, "Go vs Rust loop score: {}", s_go_rs);
-    assert!((s_go_ts - 1.0).abs() < 1e-9, "Go vs TS loop score: {}", s_go_ts);
+    assert!(
+        (s_go_rs - 1.0).abs() < 1e-9,
+        "Go vs Rust loop score: {}",
+        s_go_rs
+    );
+    assert!(
+        (s_go_ts - 1.0).abs() < 1e-9,
+        "Go vs TS loop score: {}",
+        s_go_ts
+    );
 }
 
 #[test]
@@ -139,7 +147,11 @@ fn with_match(v: i32) -> i32 {
 "#;
     let ext = lang::extract_file("m.rs", Language::Rust, src, "m".into()).unwrap();
     let score = pair_similarity(&ext.ir_funcs[0], &ext.ir_funcs[1], false);
-    assert!((score - 1.0).abs() < 1e-9, "Rust if-else vs match score: {}", score);
+    assert!(
+        (score - 1.0).abs() < 1e-9,
+        "Rust if-else vs match score: {}",
+        score
+    );
 }
 
 #[test]
@@ -207,9 +219,13 @@ function refreshView() {}
     .unwrap();
 
     fs::create_dir_all(root.join("scripts")).unwrap();
-    fs::write(root.join("scripts/build.sh"), "#!/usr/bin/env bash
+    fs::write(
+        root.join("scripts/build.sh"),
+        "#!/usr/bin/env bash
 echo ok
-").unwrap();
+",
+    )
+    .unwrap();
     fs::write(
         root.join("justfile"),
         "build:
@@ -218,8 +234,12 @@ echo ok
     )
     .unwrap();
 
-    fs::write(root.join(".deadcode-allowlist"), "deadGoFunc
-").unwrap();
+    fs::write(
+        root.join(".deadcode-allowlist"),
+        "deadGoFunc
+",
+    )
+    .unwrap();
 
     let cfg = KagamiConfig::load(root).unwrap();
     let ignores = cfg.build_ignore_globset().unwrap();
@@ -268,13 +288,35 @@ echo ok
     );
 
     let dead_names: Vec<&str> = dead.symbols.iter().map(|s| s.symbol.as_str()).collect();
-    assert!(dead_names.contains(&"totally_unused_helper"), "expected totally_unused_helper in {:?}", dead_names);
-    assert!(dead_names.contains(&"cycle_a"), "expected cycle_a in {:?}", dead_names);
-    assert!(dead_names.contains(&"cycle_b"), "expected cycle_b in {:?}", dead_names);
-    assert!(!dead_names.contains(&"deadGoFunc"), "allowlisted deadGoFunc should not be reported");
-    assert!(!dead_names.contains(&"emit_turn_completed"), "live Rust fn should not be dead");
+    assert!(
+        dead_names.contains(&"totally_unused_helper"),
+        "expected totally_unused_helper in {:?}",
+        dead_names
+    );
+    assert!(
+        dead_names.contains(&"cycle_a"),
+        "expected cycle_a in {:?}",
+        dead_names
+    );
+    assert!(
+        dead_names.contains(&"cycle_b"),
+        "expected cycle_b in {:?}",
+        dead_names
+    );
+    assert!(
+        !dead_names.contains(&"deadGoFunc"),
+        "allowlisted deadGoFunc should not be reported"
+    );
+    assert!(
+        !dead_names.contains(&"emit_turn_completed"),
+        "live Rust fn should not be dead"
+    );
 
-    let all_funcs: Vec<_> = graph.extracts.iter().flat_map(|e| e.ir_funcs.iter().cloned()).collect();
+    let all_funcs: Vec<_> = graph
+        .extracts
+        .iter()
+        .flat_map(|e| e.ir_funcs.iter().cloned())
+        .collect();
     let _pairs = find_similar(
         &all_funcs,
         &SimilarOptions {
@@ -295,20 +337,40 @@ fn test_gitignore_and_ignore_respected() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
     fs::create_dir_all(root.join(".git")).unwrap();
-    fs::write(root.join(".gitignore"), "ignored_dir/
-").unwrap();
-    fs::write(root.join(".ignore"), "secret.go
-").unwrap();
+    fs::write(
+        root.join(".gitignore"),
+        "ignored_dir/
+",
+    )
+    .unwrap();
+    fs::write(
+        root.join(".ignore"),
+        "secret.go
+",
+    )
+    .unwrap();
     fs::create_dir_all(root.join("ignored_dir")).unwrap();
-    fs::write(root.join("ignored_dir/a.go"), "package a
+    fs::write(
+        root.join("ignored_dir/a.go"),
+        "package a
 func A() {}
-").unwrap();
-    fs::write(root.join("secret.go"), "package s
+",
+    )
+    .unwrap();
+    fs::write(
+        root.join("secret.go"),
+        "package s
 func S() {}
-").unwrap();
-    fs::write(root.join("keep.go"), "package k
+",
+    )
+    .unwrap();
+    fs::write(
+        root.join("keep.go"),
+        "package k
 func K() {}
-").unwrap();
+",
+    )
+    .unwrap();
 
     let cfg = KagamiConfig::load(root).unwrap();
     let ignores = cfg.build_ignore_globset().unwrap();
@@ -323,7 +385,11 @@ fn test_similar_no_tests_filters_test_funcs_and_test_paths() {
     let root = dir.path();
     fs::create_dir_all(root.join("src")).unwrap();
     fs::create_dir_all(root.join("fixtures")).unwrap();
-    fs::write(root.join(".kagami.toml"), "test_paths = [\"fixtures/**\"]\n").unwrap();
+    fs::write(
+        root.join(".kagami.toml"),
+        "test_paths = [\"fixtures/**\"]\n",
+    )
+    .unwrap();
 
     let body = "let mut acc = 0; for i in 0..items.len() { if items[i] > 10 { acc += items[i] * 2; } else { acc += items[i] + 1; } } acc";
     fs::write(
@@ -417,7 +483,11 @@ fn test_similar_no_tests_filters_test_funcs_and_test_paths() {
         ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let arr = json.as_array().unwrap();
     assert!(!arr.is_empty());

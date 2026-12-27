@@ -1,6 +1,6 @@
 use crate::graph::CodeGraph;
 use crate::model::{Confidence, Edge, EdgeKind, SymbolKind};
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -71,7 +71,10 @@ impl ScipOccurrence {
         if let Some(ref mlr) = self.multiline_range {
             return usize::try_from(mlr.start_line).ok().map(|l| l + 1);
         }
-        self.range.first().and_then(|&l| usize::try_from(l).ok()).map(|l| l + 1)
+        self.range
+            .first()
+            .and_then(|&l| usize::try_from(l).ok())
+            .map(|l| l + 1)
     }
 }
 
@@ -174,8 +177,8 @@ fn scip_symbol_matches_name(scip_sym: &str, name: &str) -> bool {
             if let Some(open_idx) = before_close.rfind('(') {
                 let inner = &before_close[open_idx + 1..];
                 let digits = inner.strip_prefix('+').unwrap_or(inner);
-                let is_disambiguator =
-                    inner.is_empty() || (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()));
+                let is_disambiguator = inner.is_empty()
+                    || (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()));
                 if is_disambiguator {
                     s = before_close[..open_idx]
                         .trim_end_matches(|c: char| matches!(c, '.' | '#' | '/' | '!' | ':'));
@@ -258,9 +261,9 @@ pub fn apply_scip_overlay(graph: &mut CodeGraph, index: &ScipIndex, analysis_roo
                 .iter()
                 .find(|(s, _, _, name)| *s == line && scip_symbol_matches_name(&occ.symbol, name))
                 .or_else(|| {
-                    file_syms
-                        .iter()
-                        .find(|(s, e, _, name)| line >= *s && line <= *e && scip_symbol_matches_name(&occ.symbol, name))
+                    file_syms.iter().find(|(s, e, _, name)| {
+                        line >= *s && line <= *e && scip_symbol_matches_name(&occ.symbol, name)
+                    })
                 });
             if let Some((_, _, id, _)) = matched {
                 scip_to_graph_id.insert(occ.symbol.clone(), id.clone());
@@ -322,14 +325,17 @@ pub fn apply_scip_overlay(graph: &mut CodeGraph, index: &ScipIndex, analysis_roo
                 }
             } else {
                 let edge_kind = match graph.symbols.get(target_id).map(|s| s.kind) {
-                    Some(SymbolKind::Function | SymbolKind::Method | SymbolKind::Recipe) => EdgeKind::Calls,
+                    Some(SymbolKind::Function | SymbolKind::Method | SymbolKind::Recipe) => {
+                        EdgeKind::Calls
+                    }
                     _ => EdgeKind::TypeRef,
                 };
                 if seen_new.insert((from_id.clone(), target_id.clone(), edge_kind)) {
-                    let cross_lang = match (graph.symbols.get(from_id), graph.symbols.get(target_id)) {
-                        (Some(a), Some(b)) => a.lang != b.lang,
-                        _ => false,
-                    };
+                    let cross_lang =
+                        match (graph.symbols.get(from_id), graph.symbols.get(target_id)) {
+                            (Some(a), Some(b)) => a.lang != b.lang,
+                            _ => false,
+                        };
                     let eidx = graph.edges.len();
                     graph.edges.push(Edge {
                         from: from_id.clone(),
@@ -341,8 +347,16 @@ pub fn apply_scip_overlay(graph: &mut CodeGraph, index: &ScipIndex, analysis_roo
                         cross_lang,
                         via_bridge: Some("SCIP".to_string()),
                     });
-                    graph.outgoing.entry(from_id.clone()).or_default().push(eidx);
-                    graph.incoming.entry(target_id.clone()).or_default().push(eidx);
+                    graph
+                        .outgoing
+                        .entry(from_id.clone())
+                        .or_default()
+                        .push(eidx);
+                    graph
+                        .incoming
+                        .entry(target_id.clone())
+                        .or_default()
+                        .push(eidx);
                     existing.insert((from_id.clone(), target_id.clone()), eidx);
                     added_or_upgraded += 1;
                 }
@@ -369,8 +383,16 @@ pub fn apply_scip_overlay(graph: &mut CodeGraph, index: &ScipIndex, analysis_roo
                 }
                 if seen_new.insert((from_id.clone(), to_id.clone(), EdgeKind::Implements)) {
                     let eidx = graph.edges.len();
-                    let file = graph.symbols.get(from_id).map(|s| s.file.clone()).unwrap_or_default();
-                    let line = graph.symbols.get(from_id).map(|s| s.span.start_line).unwrap_or(1);
+                    let file = graph
+                        .symbols
+                        .get(from_id)
+                        .map(|s| s.file.clone())
+                        .unwrap_or_default();
+                    let line = graph
+                        .symbols
+                        .get(from_id)
+                        .map(|s| s.span.start_line)
+                        .unwrap_or(1);
                     graph.edges.push(Edge {
                         from: from_id.clone(),
                         to: to_id.clone(),
@@ -381,7 +403,11 @@ pub fn apply_scip_overlay(graph: &mut CodeGraph, index: &ScipIndex, analysis_roo
                         cross_lang: false,
                         via_bridge: Some("SCIP".to_string()),
                     });
-                    graph.outgoing.entry(from_id.clone()).or_default().push(eidx);
+                    graph
+                        .outgoing
+                        .entry(from_id.clone())
+                        .or_default()
+                        .push(eidx);
                     graph.incoming.entry(to_id.clone()).or_default().push(eidx);
 
                     let rev_idx = graph.edges.len();
@@ -390,13 +416,29 @@ pub fn apply_scip_overlay(graph: &mut CodeGraph, index: &ScipIndex, analysis_roo
                         to: from_id.clone(),
                         kind: EdgeKind::Implements,
                         confidence: Confidence::Exact,
-                        file: graph.symbols.get(to_id).map(|s| s.file.clone()).unwrap_or_default(),
-                        line: graph.symbols.get(to_id).map(|s| s.span.start_line).unwrap_or(1),
+                        file: graph
+                            .symbols
+                            .get(to_id)
+                            .map(|s| s.file.clone())
+                            .unwrap_or_default(),
+                        line: graph
+                            .symbols
+                            .get(to_id)
+                            .map(|s| s.span.start_line)
+                            .unwrap_or(1),
                         cross_lang: false,
                         via_bridge: Some("SCIP".to_string()),
                     });
-                    graph.outgoing.entry(to_id.clone()).or_default().push(rev_idx);
-                    graph.incoming.entry(from_id.clone()).or_default().push(rev_idx);
+                    graph
+                        .outgoing
+                        .entry(to_id.clone())
+                        .or_default()
+                        .push(rev_idx);
+                    graph
+                        .incoming
+                        .entry(from_id.clone())
+                        .or_default()
+                        .push(rev_idx);
                     added_or_upgraded += 1;
                 }
             }
@@ -538,7 +580,8 @@ fn decode_document(buf: &[u8]) -> Result<ScipDocument> {
         let wire = tag & 7;
         match (field, wire) {
             (1, 2) => {
-                doc.relative_path = String::from_utf8_lossy(read_len_delim(buf, &mut pos)?).to_string();
+                doc.relative_path =
+                    String::from_utf8_lossy(read_len_delim(buf, &mut pos)?).to_string();
             }
             (2, 2) => {
                 let sub = read_len_delim(buf, &mut pos)?;

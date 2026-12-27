@@ -1,7 +1,7 @@
 use globset::GlobSet;
+use kagami::graph::CodeGraph;
 use kagami::graph::blast::{BlastOptions, Direction, analyze_blast_radius};
 use kagami::graph::dead::{DeadKinds, DeadOptions, DeadScope, analyze_dead};
-use kagami::graph::CodeGraph;
 use kagami::ir::similar::{SimilarOptions, find_similar};
 use kagami::model::{Confidence, SymbolKind};
 use kagami::walker::discover_files;
@@ -171,29 +171,92 @@ mount(<App />);
     let is_dead = |file: &str, sym: &str| dead.iter().any(|(f, s, _)| f == file && s == sym);
 
     // Live symbols reachable through JSX/TSX
-    assert!(!is_dead("src/App.tsx", "App"), "App rendered in main.tsx must be alive");
-    assert!(!is_dead("src/App.tsx", "Badge"), "Badge rendered in App must be alive");
-    assert!(!is_dead("src/App.tsx", "handleSave"), "onClick={{handleSave}} must keep handleSave alive");
-    assert!(!is_dead("src/App.tsx", "renderUser"), "renderRow={{renderUser}} must keep renderUser alive");
-    assert!(!is_dead("src/App.tsx", "extraProps"), "{{...extraProps}} spread must keep extraProps alive");
-    assert!(!is_dead("src/cards/index.jsx", "Card"), "Card from index.jsx barrel must be alive");
-    assert!(!is_dead("src/ui/index.tsx", "Button"), "UI.Button namespace JSX must keep Button alive");
-    assert!(!is_dead("src/List.tsx", "DataList"), "DataList imported via .jsx specifier must be alive");
-    assert!(!is_dead("src/List.tsx", "UserItem"), "DataList<UserItem> type argument must keep UserItem alive");
+    assert!(
+        !is_dead("src/App.tsx", "App"),
+        "App rendered in main.tsx must be alive"
+    );
+    assert!(
+        !is_dead("src/App.tsx", "Badge"),
+        "Badge rendered in App must be alive"
+    );
+    assert!(
+        !is_dead("src/App.tsx", "handleSave"),
+        "onClick={{handleSave}} must keep handleSave alive"
+    );
+    assert!(
+        !is_dead("src/App.tsx", "renderUser"),
+        "renderRow={{renderUser}} must keep renderUser alive"
+    );
+    assert!(
+        !is_dead("src/App.tsx", "extraProps"),
+        "{{...extraProps}} spread must keep extraProps alive"
+    );
+    assert!(
+        !is_dead("src/cards/index.jsx", "Card"),
+        "Card from index.jsx barrel must be alive"
+    );
+    assert!(
+        !is_dead("src/ui/index.tsx", "Button"),
+        "UI.Button namespace JSX must keep Button alive"
+    );
+    assert!(
+        !is_dead("src/List.tsx", "DataList"),
+        "DataList imported via .jsx specifier must be alive"
+    );
+    assert!(
+        !is_dead("src/List.tsx", "UserItem"),
+        "DataList<UserItem> type argument must keep UserItem alive"
+    );
 
     // Dead symbols that must NOT be falsely kept alive by intrinsics/namespaces/attrs/shadowing
-    assert!(is_dead("src/App.tsx", "main"), "<main> intrinsic tag must not keep main() alive");
-    assert!(is_dead("src/App.tsx", "form"), "<form> intrinsic tag must not keep form() alive");
-    assert!(is_dead("src/App.tsx", "svg"), "<svg:path /> namespace must not keep svg() alive");
-    assert!(is_dead("src/App.tsx", "path"), "<svg:path /> namespace must not keep path() alive");
-    assert!(is_dead("src/App.tsx", "xml"), "xml:lang attribute must not keep xml() alive");
-    assert!(is_dead("src/App.tsx", "lang"), "xml:lang attribute must not keep lang() alive");
-    assert!(is_dead("src/App.tsx", "disabled"), "boolean JSX prop disabled must not keep const disabled alive");
-    assert!(is_dead("src/App.tsx", "ShadowedCard"), "shadowed callback param <ShadowedCard /> must not keep outer ShadowedCard alive");
-    assert!(is_dead("src/App.tsx", "unusedBadge"), "unused JSX element const must be dead");
-    assert!(is_dead("src/cards/index.jsx", "UnusedCard"), "UnusedCard must be dead");
-    assert!(is_dead("src/ui/index.tsx", "UnusedButton"), "UnusedButton only referenced by unusedBadge must be dead");
-    assert!(is_dead("src/List.tsx", "UnusedItem"), "UnusedItem interface must be dead");
+    assert!(
+        is_dead("src/App.tsx", "main"),
+        "<main> intrinsic tag must not keep main() alive"
+    );
+    assert!(
+        is_dead("src/App.tsx", "form"),
+        "<form> intrinsic tag must not keep form() alive"
+    );
+    assert!(
+        is_dead("src/App.tsx", "svg"),
+        "<svg:path /> namespace must not keep svg() alive"
+    );
+    assert!(
+        is_dead("src/App.tsx", "path"),
+        "<svg:path /> namespace must not keep path() alive"
+    );
+    assert!(
+        is_dead("src/App.tsx", "xml"),
+        "xml:lang attribute must not keep xml() alive"
+    );
+    assert!(
+        is_dead("src/App.tsx", "lang"),
+        "xml:lang attribute must not keep lang() alive"
+    );
+    assert!(
+        is_dead("src/App.tsx", "disabled"),
+        "boolean JSX prop disabled must not keep const disabled alive"
+    );
+    assert!(
+        is_dead("src/App.tsx", "ShadowedCard"),
+        "shadowed callback param <ShadowedCard /> must not keep outer ShadowedCard alive"
+    );
+    assert!(
+        is_dead("src/App.tsx", "unusedBadge"),
+        "unused JSX element const must be dead"
+    );
+    assert!(
+        is_dead("src/cards/index.jsx", "UnusedCard"),
+        "UnusedCard must be dead"
+    );
+    assert!(
+        is_dead("src/ui/index.tsx", "UnusedButton"),
+        "UnusedButton only referenced by unusedBadge must be dead"
+    );
+    assert!(
+        is_dead("src/List.tsx", "UnusedItem"),
+        "UnusedItem interface must be dead"
+    );
 
     // Blast-radius from UI.Button should trace back through App to main.tsx <module>
     let graph = build_graph(root);
@@ -212,7 +275,10 @@ mount(<App />);
     )
     .unwrap();
     assert!(
-        blast.impacts.iter().any(|c| c.file == "src/App.tsx" && c.symbol == "App"),
+        blast
+            .impacts
+            .iter()
+            .any(|c| c.file == "src/App.tsx" && c.symbol == "App"),
         "blast-radius callers of UI.Button should include App: {:?}",
         blast.impacts
     );
@@ -308,23 +374,56 @@ render(
     let is_dead = |file: &str, sym: &str| dead.iter().any(|(f, s, _)| f == file && s == sym);
 
     // Alive via React HOC / Context / lazy
-    assert!(!is_dead("src/components.tsx", "ThemeCtx"), "<ThemeCtx.Provider> must keep ThemeCtx alive");
+    assert!(
+        !is_dead("src/components.tsx", "ThemeCtx"),
+        "<ThemeCtx.Provider> must keep ThemeCtx alive"
+    );
     assert!(!is_dead("src/components.tsx", "LiveMemo"));
     assert!(!is_dead("src/components.tsx", "liveHelper"));
-    assert!(!is_dead("src/components.tsx", "areEqual"), "memo comparator must be alive");
+    assert!(
+        !is_dead("src/components.tsx", "areEqual"),
+        "memo comparator must be alive"
+    );
     assert!(!is_dead("src/components.tsx", "LiveInput"));
-    assert!(!is_dead("src/components.tsx", "InputProps"), "forwardRef generic type arg must keep InputProps alive");
+    assert!(
+        !is_dead("src/components.tsx", "InputProps"),
+        "forwardRef generic type arg must keep InputProps alive"
+    );
     assert!(!is_dead("src/components.tsx", "LiveLazyComp"));
-    assert!(!is_dead("src/LiveLazy.tsx", "LiveLazy"), "React.lazy dynamic import must keep LiveLazy alive");
+    assert!(
+        !is_dead("src/LiveLazy.tsx", "LiveLazy"),
+        "React.lazy dynamic import must keep LiveLazy alive"
+    );
 
     // Dead React HOCs / Context / lazy must NOT be treated as module-init entrypoints
-    assert!(is_dead("src/components.tsx", "DeadCtx"), "unused createContext must be dead");
-    assert!(is_dead("src/components.tsx", "DeadMemo"), "unused memo component must be dead");
-    assert!(is_dead("src/components.tsx", "deadHelper"), "helper inside unused memo must be dead");
-    assert!(is_dead("src/components.tsx", "DeadInput"), "unused forwardRef component must be dead");
-    assert!(is_dead("src/components.tsx", "DeadProps"), "type only used by unused forwardRef must be dead");
-    assert!(is_dead("src/components.tsx", "DeadLazyComp"), "unused lazy component must be dead");
-    assert!(is_dead("src/DeadLazy.tsx", "DeadLazy"), "default export only referenced by unused lazy must be dead");
+    assert!(
+        is_dead("src/components.tsx", "DeadCtx"),
+        "unused createContext must be dead"
+    );
+    assert!(
+        is_dead("src/components.tsx", "DeadMemo"),
+        "unused memo component must be dead"
+    );
+    assert!(
+        is_dead("src/components.tsx", "deadHelper"),
+        "helper inside unused memo must be dead"
+    );
+    assert!(
+        is_dead("src/components.tsx", "DeadInput"),
+        "unused forwardRef component must be dead"
+    );
+    assert!(
+        is_dead("src/components.tsx", "DeadProps"),
+        "type only used by unused forwardRef must be dead"
+    );
+    assert!(
+        is_dead("src/components.tsx", "DeadLazyComp"),
+        "unused lazy component must be dead"
+    );
+    assert!(
+        is_dead("src/DeadLazy.tsx", "DeadLazy"),
+        "default export only referenced by unused lazy must be dead"
+    );
 }
 
 #[test]
@@ -381,7 +480,11 @@ export function CompletelyDifferent({ items }: { items: string[] }) {
     .unwrap();
 
     let graph = build_graph(root);
-    let ir_funcs: Vec<_> = graph.extracts.iter().flat_map(|e| e.ir_funcs.clone()).collect();
+    let ir_funcs: Vec<_> = graph
+        .extracts
+        .iter()
+        .flat_map(|e| e.ir_funcs.clone())
+        .collect();
     let pairs = find_similar(
         &ir_funcs,
         &SimilarOptions {
@@ -406,7 +509,9 @@ export function CompletelyDifferent({ items }: { items: string[] }) {
         pairs
     );
     assert!(
-        !pairs.iter().any(|p| p.symbol_a == "CompletelyDifferent" || p.symbol_b == "CompletelyDifferent"),
+        !pairs
+            .iter()
+            .any(|p| p.symbol_a == "CompletelyDifferent" || p.symbol_b == "CompletelyDifferent"),
         "CompletelyDifferent JSX tree must not match UserCard/ProjectCard: {:?}",
         pairs
     );

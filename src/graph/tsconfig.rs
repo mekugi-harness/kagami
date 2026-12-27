@@ -1,11 +1,11 @@
 use super::join_rel_path;
 use crate::graph::markdown::PathExistence;
 use crate::model::{FileExtract, Language};
-use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::Deserialize;
+use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde_json::Value;
-use std::fmt;
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::path::Path;
 
 #[derive(Debug, Default, Deserialize)]
@@ -274,9 +274,7 @@ fn parse_tsconfig_with_extends(
             }
         }
         for cand in candidates {
-            if let Some(parent_raw) =
-                path_check.read_file_and_watch(&cand, watched, seen_watched)
-            {
+            if let Some(parent_raw) = path_check.read_file_and_watch(&cand, watched, seen_watched) {
                 base_entry = parse_tsconfig_with_extends(
                     &cand,
                     &parent_raw,
@@ -421,9 +419,7 @@ pub(crate) fn strip_jsonc(input: &str) -> String {
             j += 1;
         } else if b == b',' {
             let mut k = j + 1;
-            while k < no_comments.len()
-                && matches!(no_comments[k], b' ' | b'\t' | b'\r' | b'\n')
-            {
+            while k < no_comments.len() && matches!(no_comments[k], b' ' | b'\t' | b'\r' | b'\n') {
                 k += 1;
             }
             if k < no_comments.len() && matches!(no_comments[k], b'}' | b']') {

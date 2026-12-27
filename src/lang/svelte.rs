@@ -1,5 +1,5 @@
-use crate::lang::{CancelledError, ParseControl, make_symbol_id};
 use crate::lang::ts_js::{self, TemplateExpr, TemplateExprKind, TsRefContext};
+use crate::lang::{CancelledError, ParseControl, make_symbol_id};
 use crate::model::{EdgeKind, FileExtract, Language, RawRef, Span, Symbol, SymbolKind, Visibility};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};

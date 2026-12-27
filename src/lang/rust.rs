@@ -6079,9 +6079,7 @@ fn strip_rust_string_literal(raw: &str) -> &str {
             let suffix_len = 1 + hashes;
             if inner.len() >= suffix_len {
                 let end = inner.len() - suffix_len;
-                if inner[end..].starts_with('"')
-                    && inner[end + 1..].bytes().all(|b| b == b'#')
-                {
+                if inner[end..].starts_with('"') && inner[end + 1..].bytes().all(|b| b == b'#') {
                     return &inner[..end];
                 }
             }

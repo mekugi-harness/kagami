@@ -3568,7 +3568,11 @@ boot({ sameFileFormat: "x" }, [], []);
     .unwrap();
 
     // 2. Custom alias Svelte component import (@ui/CustomBtn.svelte)
-    std::fs::write(root.join("src/ui/CustomBtn.svelte"), "<button>Click</button>").unwrap();
+    std::fs::write(
+        root.join("src/ui/CustomBtn.svelte"),
+        "<button>Click</button>",
+    )
+    .unwrap();
     std::fs::write(root.join("src/ui/Panel.svelte"), "<div><slot /></div>").unwrap();
     std::fs::write(root.join("src/ui/UnusedWidget.svelte"), "<div>unused</div>").unwrap();
     std::fs::write(root.join("src/ui/SlotWidget.svelte"), "<div>slot</div>").unwrap();

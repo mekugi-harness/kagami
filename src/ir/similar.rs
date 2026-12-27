@@ -1,6 +1,6 @@
 use crate::cache::{IrSigCache, IrSigEntry, PARSER_VERSION};
 use crate::config::matches_path_scope;
-use crate::ir::normalize::{normalize_func, NormalizeOptions};
+use crate::ir::normalize::{NormalizeOptions, normalize_func};
 use crate::ir::{IrFunc, IrNode, LitClass, LoopKind, OpClass, UnOpClass};
 use crate::lang::CancelledError;
 use crate::model::{DocUnit, FileExtract, Language, Span};
@@ -326,7 +326,10 @@ fn find_similar_prepared(
 ) -> Result<Vec<SimilarPair>> {
     let has_focus = opts.has_path_focus();
     let is_focused: Vec<bool> = if has_focus {
-        prepared.iter().map(|pf| opts.matches_path(pf.file)).collect()
+        prepared
+            .iter()
+            .map(|pf| opts.matches_path(pf.file))
+            .collect()
     } else {
         Vec::new()
     };
@@ -412,8 +415,10 @@ fn find_similar_prepared(
         if is_cancelled(cancel) {
             return Err(CancelledError.into());
         }
-        let mut buckets: HashMap<(Option<Language>, Option<bool>, [u64; ROWS_PER_BAND]), Vec<usize>> =
-            HashMap::new();
+        let mut buckets: HashMap<
+            (Option<Language>, Option<bool>, [u64; ROWS_PER_BAND]),
+            Vec<usize>,
+        > = HashMap::new();
         let offset = band * ROWS_PER_BAND;
         for (idx, pf) in prepared.iter().enumerate() {
             let mut key = [0u64; ROWS_PER_BAND];
@@ -424,7 +429,10 @@ fn find_similar_prepared(
             } else {
                 Some(pf.is_doc_fence)
             };
-            buckets.entry((lang_key, fence_key, key)).or_default().push(idx);
+            buckets
+                .entry((lang_key, fence_key, key))
+                .or_default()
+                .push(idx);
         }
         for indices in buckets.values() {
             if indices.len() < 2 {
@@ -493,7 +501,12 @@ fn find_similar_prepared(
         let (score, match_kind, reason) = if a.exact_hash == b.exact_hash {
             (
                 1.0,
-                if is_doc_ir { "exact-doc-ir" } else { "exact-ir" }.to_string(),
+                if is_doc_ir {
+                    "exact-doc-ir"
+                } else {
+                    "exact-ir"
+                }
+                .to_string(),
                 if is_doc_ir {
                     "identical canonical fenced-code IR".to_string()
                 } else {
@@ -514,19 +527,12 @@ fn find_similar_prepared(
         };
 
         if score >= opts.min_similarity {
-            let (left, right) = if (
-                a.file,
-                a.span.start_line,
-                a.name,
-            ) <= (
-                b.file,
-                b.span.start_line,
-                b.name,
-            ) {
-                (a, b)
-            } else {
-                (b, a)
-            };
+            let (left, right) =
+                if (a.file, a.span.start_line, a.name) <= (b.file, b.span.start_line, b.name) {
+                    (a, b)
+                } else {
+                    (b, a)
+                };
             results.push(SimilarPair {
                 score,
                 match_kind,
@@ -581,7 +587,9 @@ pub fn find_similar_all_cancellable(
             .as_ref()
             .is_none_or(|ls| ls.contains(&Language::Markdown))
     {
-        results.extend(find_similar_docs_cancellable(doc_units, &unlimited, cancel)?);
+        results.extend(find_similar_docs_cancellable(
+            doc_units, &unlimited, cancel,
+        )?);
     }
 
     sort_similar_pairs(&mut results);
@@ -684,7 +692,10 @@ pub fn find_similar_docs_cancellable(
 
     let has_focus = opts.has_path_focus();
     let is_focused: Vec<bool> = if has_focus {
-        prepared.iter().map(|pd| opts.matches_path(&pd.unit.file)).collect()
+        prepared
+            .iter()
+            .map(|pd| opts.matches_path(&pd.unit.file))
+            .collect()
     } else {
         Vec::new()
     };

@@ -429,8 +429,14 @@ fn externalized_cache_override_and_zstd_compression() {
     );
 
     let store = CacheStore::with_base_dir(root, Some(custom_cache.path()));
-    assert!(store.cache_path().exists(), "expected cache.bin under --cache-dir");
-    assert!(store.graph_path().exists(), "expected graph.bin under --cache-dir");
+    assert!(
+        store.cache_path().exists(),
+        "expected cache.bin under --cache-dir"
+    );
+    assert!(
+        store.graph_path().exists(),
+        "expected graph.bin under --cache-dir"
+    );
     assert!(
         store.manifest_path().exists(),
         "expected manifest.bin under --cache-dir"
@@ -587,7 +593,16 @@ fn cross_worktree_shared_blob_cache() {
     run_git(&main_repo, &["init", "-b", "main"]);
     run_git(&main_repo, &["add", "."]);
     run_git(&main_repo, &["commit", "-m", "init"]);
-    run_git(&main_repo, &["worktree", "add", wt_dir.to_str().unwrap(), "-b", "wt-branch"]);
+    run_git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            wt_dir.to_str().unwrap(),
+            "-b",
+            "wt-branch",
+        ],
+    );
 
     let main_store = CacheStore::with_base_dir(&main_repo, Some(cache_base.path()));
     let wt_store = CacheStore::with_base_dir(&wt_dir, Some(cache_base.path()));
@@ -625,7 +640,10 @@ fn cross_worktree_shared_blob_cache() {
             blob_count += fs::read_dir(p).unwrap().count();
         }
     }
-    assert_eq!(blob_count, 2, "expected 2 shared extract blobs (lib.rs + main.rs)");
+    assert_eq!(
+        blob_count, 2,
+        "expected 2 shared extract blobs (lib.rs + main.rs)"
+    );
 
     let out_wt = std::process::Command::new(env!("CARGO_BIN_EXE_kagami"))
         .args([
@@ -688,11 +706,20 @@ fn similar_uses_ir_sig_cache_without_building_code_graph() {
 
     let uncached = run_similar(&["--no-cache"]);
     let cached1 = run_similar(&[]);
-    assert_eq!(uncached, cached1, "ir_sig cache must match uncached similar output");
+    assert_eq!(
+        uncached, cached1,
+        "ir_sig cache must match uncached similar output"
+    );
 
     let store = CacheStore::with_base_dir(root, Some(cache_base.path()));
-    assert!(store.ir_sig_path().exists(), "expected ir_sig.bin to be created");
-    assert!(store.ir_manifest_path().exists(), "expected ir_manifest.bin to be created");
+    assert!(
+        store.ir_sig_path().exists(),
+        "expected ir_sig.bin to be created"
+    );
+    assert!(
+        store.ir_manifest_path().exists(),
+        "expected ir_manifest.bin to be created"
+    );
     assert!(
         !store.graph_path().exists(),
         "similar must not build or persist graph.bin"
@@ -701,7 +728,10 @@ fn similar_uses_ir_sig_cache_without_building_code_graph() {
     let sig_mtime_1 = backdate(store.ir_sig_path());
     let cached2 = run_similar(&[]);
     assert_eq!(uncached, cached2);
-    let sig_mtime_2 = fs::metadata(store.ir_sig_path()).unwrap().modified().unwrap();
+    let sig_mtime_2 = fs::metadata(store.ir_sig_path())
+        .unwrap()
+        .modified()
+        .unwrap();
     assert_eq!(
         sig_mtime_1, sig_mtime_2,
         "warm similar run must reuse ir_sig.bin without rewriting it"
@@ -762,7 +792,9 @@ fn blast_snapshot_parity_limit_and_missing_symbol_hints() {
     .unwrap_err()
     .to_string();
     assert!(
-        err.contains("defined symbols:") && err.contains("used_helper") && err.contains("unused_helper"),
+        err.contains("defined symbols:")
+            && err.contains("used_helper")
+            && err.contains("unused_helper"),
         "expected in-file candidate symbol hints in error, got: {err}"
     );
 

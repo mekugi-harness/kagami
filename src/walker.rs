@@ -33,7 +33,10 @@ pub fn detect_language(path: &Path) -> Option<Language> {
     if lower_name == "justfile" || lower_name == ".justfile" || lower_name.ends_with(".just") {
         return Some(Language::Just);
     }
-    let ext = path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase());
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
     match ext.as_deref() {
         Some("go") => Some(Language::Go),
         Some("rs") => Some(Language::Rust),
@@ -128,7 +131,9 @@ fn discover_files_internal(
             continue;
         }
         let abs_path = dent.path().to_path_buf();
-        let Ok(rel) = abs_path.strip_prefix(root) else { continue };
+        let Ok(rel) = abs_path.strip_prefix(root) else {
+            continue;
+        };
         let rel_path = rel.to_string_lossy().replace('\\', "/");
 
         if extra_ignores.is_match(&rel_path) {

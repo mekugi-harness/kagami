@@ -1724,7 +1724,14 @@ fn main() {
 
     let dead = run_dead(root, DeadKinds::All, DeadScope::Prod);
     let has = |name: &str| dead.iter().any(|(_, s, _)| s == name);
-    for live in ["VERSION", "HELP", "WIDTH", "RAW_MSG", "NESTED_MSG", "LOWER_STATIC"] {
+    for live in [
+        "VERSION",
+        "HELP",
+        "WIDTH",
+        "RAW_MSG",
+        "NESTED_MSG",
+        "LOWER_STATIC",
+    ] {
         assert!(
             !has(live),
             "{live} captured in format string must stay live: {:?}",

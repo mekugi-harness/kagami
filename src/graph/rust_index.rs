@@ -528,8 +528,13 @@ fn mark_rust_library_public_methods(
             if let Some(children) = prod_children.get(&curr) {
                 for ch in children {
                     let is_other_target = ch != lib_root
-                        && (target_roots.contains(ch) || ch.ends_with("/main.rs") || ch == "main.rs");
-                    if !is_other_target && file_to_idx.contains_key(ch) && visited.insert(ch.clone()) {
+                        && (target_roots.contains(ch)
+                            || ch.ends_with("/main.rs")
+                            || ch == "main.rs");
+                    if !is_other_target
+                        && file_to_idx.contains_key(ch)
+                        && visited.insert(ch.clone())
+                    {
                         queue.push_back(ch.clone());
                     }
                 }

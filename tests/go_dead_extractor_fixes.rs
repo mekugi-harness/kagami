@@ -479,4 +479,3 @@ func main() {
         "UnusedExtQuery should remain dead; dead={dead:?}"
     );
 }
-

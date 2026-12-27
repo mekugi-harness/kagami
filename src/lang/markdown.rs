@@ -1,8 +1,8 @@
 use crate::config::MarkdownConfig;
 use crate::ir::{IrFunc, IrNode};
 use crate::lang::{
-    CancelledError, ParseControl, bash, go, justfile, looks_like_wire_method, make_symbol_id,
-    rust, ts_js,
+    CancelledError, ParseControl, bash, go, justfile, looks_like_wire_method, make_symbol_id, rust,
+    ts_js,
 };
 use crate::model::{
     BridgeHint, BridgeKind, BridgeRole, Confidence, DocUnit, FileExtract, Language, RawDocRef,
@@ -1241,13 +1241,7 @@ fn lower_statement_only_code_fence(
         Language::Go => go::extract_with_control(rel_path, &wrapped, String::new(), control),
         Language::TypeScript => {
             if is_tsx {
-                ts_js::extract_tsx_with_control(
-                    rel_path,
-                    &wrapped,
-                    String::new(),
-                    0,
-                    control,
-                )
+                ts_js::extract_tsx_with_control(rel_path, &wrapped, String::new(), 0, control)
             } else {
                 ts_js::extract_with_control(
                     rel_path,

@@ -477,12 +477,11 @@ pub(crate) fn collect_svelte_script_context(
     ctx.namespace_imports.extend(ts_imports.namespaces);
     ctx.type_namespace_imports
         .extend(ts_imports.type_namespaces);
-    ctx.local_callables
-        .extend(collect_ts_local_callables(
-            tree.root_node(),
-            script_src,
-            false,
-        ));
+    ctx.local_callables.extend(collect_ts_local_callables(
+        tree.root_node(),
+        script_src,
+        false,
+    ));
     ctx.local_classes
         .extend(collect_ts_local_classes(tree.root_node(), script_src));
     Ok(())
@@ -579,7 +578,16 @@ pub(crate) fn extract_tsx_with_control(
     line_offset: usize,
     control: ParseControl<'_>,
 ) -> Result<FileExtract> {
-    extract_with_context_inner(rel_path, src, blake3_hex, Language::TypeScript, true, line_offset, None, control)
+    extract_with_context_inner(
+        rel_path,
+        src,
+        blake3_hex,
+        Language::TypeScript,
+        true,
+        line_offset,
+        None,
+        control,
+    )
 }
 
 pub(crate) fn extract_with_context(
@@ -680,7 +688,9 @@ fn extract_with_context_inner(
     let mut svelte_bind_this = HashMap::new();
     if let Some(extra) = extra_ctx {
         for (k, v) in &extra.imported_bindings {
-            imported_bindings.entry(k.clone()).or_insert_with(|| v.clone());
+            imported_bindings
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
         }
         for (k, v) in &extra.type_imported_bindings {
             type_imported_bindings
@@ -688,7 +698,9 @@ fn extract_with_context_inner(
                 .or_insert_with(|| v.clone());
         }
         for (k, v) in &extra.namespace_imports {
-            namespace_imports.entry(k.clone()).or_insert_with(|| v.clone());
+            namespace_imports
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
         }
         for (k, v) in &extra.type_namespace_imports {
             type_namespace_imports
@@ -872,10 +884,18 @@ fn extract_with_context_inner(
                         let mut sc = ech.walk();
                         for spec in ech.children(&mut sc) {
                             if spec.kind() == "export_specifier" {
-                                let Some(name_node) = spec.child_by_field_name("name") else { continue; };
+                                let Some(name_node) = spec.child_by_field_name("name") else {
+                                    continue;
+                                };
                                 let ident = node_text(name_node, src).trim();
-                                let export_name = spec.child_by_field_name("alias").map(|a| node_text(a, src).trim()).unwrap_or(ident);
-                                if export_name == ident && !ctx.imported_bindings.contains_key(ident) && !ctx.type_imported_bindings.contains_key(ident) {
+                                let export_name = spec
+                                    .child_by_field_name("alias")
+                                    .map(|a| node_text(a, src).trim())
+                                    .unwrap_or(ident);
+                                if export_name == ident
+                                    && !ctx.imported_bindings.contains_key(ident)
+                                    && !ctx.type_imported_bindings.contains_key(ident)
+                                {
                                     for sym in symbols.iter_mut() {
                                         if sym.name == ident {
                                             sym.visibility = Visibility::Public;
@@ -1048,9 +1068,11 @@ fn is_storybook_story_file(rel_path: &str) -> bool {
     let Some((stem, ext)) = file_name.rsplit_once('.') else {
         return false;
     };
-    matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts")
-        && ((stem.ends_with(".stories") && stem.len() > ".stories".len())
-            || (stem.ends_with(".story") && stem.len() > ".story".len()))
+    matches!(
+        ext,
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts"
+    ) && ((stem.ends_with(".stories") && stem.len() > ".stories".len())
+        || (stem.ends_with(".story") && stem.len() > ".story".len()))
 }
 
 pub(crate) fn extract_wails_go_target(specifier: &str) -> Option<(String, String)> {
@@ -1584,7 +1606,10 @@ fn walk_ts_nodes(
                         lang,
                         file: rel_path.to_string(),
                         span: if has_decl {
-                            crate::model::Span { start_line: 0, end_line: 0 }
+                            crate::model::Span {
+                                start_line: 0,
+                                end_line: 0,
+                            }
                         } else {
                             span
                         },
@@ -1679,7 +1704,8 @@ fn walk_ts_nodes(
                                 continue;
                             };
                             let ident = node_text(orig, src);
-                            let alias = spec.child_by_field_name("alias").map(|a| node_text(a, src));
+                            let alias =
+                                spec.child_by_field_name("alias").map(|a| node_text(a, src));
                             let export_name = if alias == Some("default") {
                                 "<default>"
                             } else {
@@ -1723,7 +1749,10 @@ fn walk_ts_nodes(
                                 kind: SymbolKind::Script,
                                 lang,
                                 file: rel_path.to_string(),
-                                span: crate::model::Span { start_line: 0, end_line: 0 },
+                                span: crate::model::Span {
+                                    start_line: 0,
+                                    end_line: 0,
+                                },
                                 visibility: Visibility::Public,
                                 is_test: is_test_file,
                                 is_entrypoint: is_reexport_entry,
@@ -1790,8 +1819,7 @@ fn walk_ts_nodes(
                         || (!is_test_file
                             && exported
                             && (entry_flags.is_storybook_story
-                                || (entry_flags.is_nextjs_app
-                                    && is_nextjs_named_export(&name))));
+                                || (entry_flags.is_nextjs_app && is_nextjs_named_export(&name))));
                     symbols.push(Symbol {
                         id: id.clone(),
                         name: name.clone(),
@@ -1800,7 +1828,11 @@ fn walk_ts_nodes(
                         lang,
                         file: rel_path.to_string(),
                         span,
-                        visibility: if exported { Visibility::Public } else { Visibility::Private },
+                        visibility: if exported {
+                            Visibility::Public
+                        } else {
+                            Visibility::Private
+                        },
                         is_test: is_test_file,
                         is_entrypoint: is_entry,
                         is_dynamic_candidate: false,
@@ -1809,7 +1841,17 @@ fn walk_ts_nodes(
                     });
                     for field in ["type_parameters", "return_type"] {
                         if let Some(tn) = child.child_by_field_name(field) {
-                            collect_ts_refs_and_bridges(tn, src, line_offset, &id, ctx, &[], None, refs, bridges);
+                            collect_ts_refs_and_bridges(
+                                tn,
+                                src,
+                                line_offset,
+                                &id,
+                                ctx,
+                                &[],
+                                None,
+                                refs,
+                                bridges,
+                            );
                         }
                     }
                     if let Some(body) = child.child_by_field_name("body") {
@@ -1817,10 +1859,30 @@ fn walk_ts_nodes(
                         let mut param_names = HashSet::new();
                         if let Some(pnode) = child.child_by_field_name("parameters") {
                             collect_ts_param_bindings(pnode, src, &mut param_names);
-                            collect_ts_refs_and_bridges(pnode, src, line_offset, &id, ctx, &[], None, refs, bridges);
+                            collect_ts_refs_and_bridges(
+                                pnode,
+                                src,
+                                line_offset,
+                                &id,
+                                ctx,
+                                &[],
+                                None,
+                                refs,
+                                bridges,
+                            );
                         }
                         collect_hoisted_var_bindings(body, src, &mut param_names);
-                        collect_ts_refs_and_bridges(body, src, line_offset, &id, ctx, &[param_names], None, refs, bridges);
+                        collect_ts_refs_and_bridges(
+                            body,
+                            src,
+                            line_offset,
+                            &id,
+                            ctx,
+                            &[param_names],
+                            None,
+                            refs,
+                            bridges,
+                        );
                         ir_funcs.push(IrFunc {
                             symbol_id: id,
                             name,
@@ -1854,7 +1916,13 @@ fn walk_ts_nodes(
                                 let is_entry = (entry_flags.is_sveltekit_route
                                     && matches!(
                                         name.as_str(),
-                                        "load" | "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "actions"
+                                        "load"
+                                            | "GET"
+                                            | "POST"
+                                            | "PUT"
+                                            | "DELETE"
+                                            | "PATCH"
+                                            | "actions"
                                     ))
                                     || (!is_test_file
                                         && exported
@@ -1869,7 +1937,11 @@ fn walk_ts_nodes(
                                     lang,
                                     file: rel_path.to_string(),
                                     span,
-                                    visibility: if exported { Visibility::Public } else { Visibility::Private },
+                                    visibility: if exported {
+                                        Visibility::Public
+                                    } else {
+                                        Visibility::Private
+                                    },
                                     is_test: is_test_file,
                                     is_entrypoint: is_entry,
                                     is_dynamic_candidate: false,
@@ -1877,11 +1949,31 @@ fn walk_ts_nodes(
                                     package_or_module: rel_path.to_string(),
                                 });
                                 if let Some(ty) = decl.child_by_field_name("type") {
-                                    collect_ts_refs_and_bridges(ty, src, line_offset, &id, ctx, &[], None, refs, bridges);
+                                    collect_ts_refs_and_bridges(
+                                        ty,
+                                        src,
+                                        line_offset,
+                                        &id,
+                                        ctx,
+                                        &[],
+                                        None,
+                                        refs,
+                                        bridges,
+                                    );
                                 }
                                 for field in ["type_parameters", "return_type"] {
                                     if let Some(tn) = fn_val.child_by_field_name(field) {
-                                        collect_ts_refs_and_bridges(tn, src, line_offset, &id, ctx, &[], None, refs, bridges);
+                                        collect_ts_refs_and_bridges(
+                                            tn,
+                                            src,
+                                            line_offset,
+                                            &id,
+                                            ctx,
+                                            &[],
+                                            None,
+                                            refs,
+                                            bridges,
+                                        );
                                     }
                                 }
                                 let params = extract_ts_params(fn_val, src);
@@ -1891,11 +1983,31 @@ fn walk_ts_nodes(
                                 }
                                 if let Some(pnode) = fn_val.child_by_field_name("parameters") {
                                     collect_ts_param_bindings(pnode, src, &mut param_names);
-                                    collect_ts_refs_and_bridges(pnode, src, line_offset, &id, ctx, &[], None, refs, bridges);
+                                    collect_ts_refs_and_bridges(
+                                        pnode,
+                                        src,
+                                        line_offset,
+                                        &id,
+                                        ctx,
+                                        &[],
+                                        None,
+                                        refs,
+                                        bridges,
+                                    );
                                 }
                                 if let Some(body) = fn_val.child_by_field_name("body") {
                                     collect_hoisted_var_bindings(body, src, &mut param_names);
-                                    collect_ts_refs_and_bridges(body, src, line_offset, &id, ctx, &[param_names], None, refs, bridges);
+                                    collect_ts_refs_and_bridges(
+                                        body,
+                                        src,
+                                        line_offset,
+                                        &id,
+                                        ctx,
+                                        &[param_names],
+                                        None,
+                                        refs,
+                                        bridges,
+                                    );
                                     ir_funcs.push(IrFunc {
                                         symbol_id: id,
                                         name,
@@ -1934,10 +2046,10 @@ fn walk_ts_nodes(
                                         && (entry_flags.is_storybook_story
                                             || (entry_flags.is_nextjs_app
                                                 && is_nextjs_named_export(&name))));
-                                let pure_react_wrapper = val_opt
-                                    .is_some_and(|v| is_pure_react_wrapper_call(v, src));
-                                let react_hoc_fn = val_opt
-                                    .and_then(|v| unwrap_react_hoc_inner_fn(v, src));
+                                let pure_react_wrapper =
+                                    val_opt.is_some_and(|v| is_pure_react_wrapper_call(v, src));
+                                let react_hoc_fn =
+                                    val_opt.and_then(|v| unwrap_react_hoc_inner_fn(v, src));
                                 let is_module_init_call = !is_test_file
                                     && !pure_react_wrapper
                                     && val_opt.is_some_and(contains_ts_call_outside_fn);
@@ -1956,7 +2068,11 @@ fn walk_ts_nodes(
                                     lang,
                                     file: rel_path.to_string(),
                                     span,
-                                    visibility: if exported { Visibility::Public } else { Visibility::Private },
+                                    visibility: if exported {
+                                        Visibility::Public
+                                    } else {
+                                        Visibility::Private
+                                    },
                                     is_test: is_test_file,
                                     is_entrypoint: is_entry || is_module_init_call,
                                     is_dynamic_candidate: false,
@@ -1964,10 +2080,30 @@ fn walk_ts_nodes(
                                     package_or_module: rel_path.to_string(),
                                 });
                                 if let Some(ty) = decl.child_by_field_name("type") {
-                                    collect_ts_refs_and_bridges(ty, src, line_offset, &id, ctx, &[], None, refs, bridges);
+                                    collect_ts_refs_and_bridges(
+                                        ty,
+                                        src,
+                                        line_offset,
+                                        &id,
+                                        ctx,
+                                        &[],
+                                        None,
+                                        refs,
+                                        bridges,
+                                    );
                                 }
                                 if let Some(val) = val_opt {
-                                    collect_ts_refs_and_bridges(val, src, line_offset, &id, ctx, &[], None, refs, bridges);
+                                    collect_ts_refs_and_bridges(
+                                        val,
+                                        src,
+                                        line_offset,
+                                        &id,
+                                        ctx,
+                                        &[],
+                                        None,
+                                        refs,
+                                        bridges,
+                                    );
                                     if let Some(inner_fn) = react_hoc_fn
                                         && let Some(body) = inner_fn.child_by_field_name("body")
                                     {
@@ -2003,11 +2139,13 @@ fn walk_ts_nodes(
                         lang,
                         file: rel_path.to_string(),
                         span,
-                        visibility: if exported { Visibility::Public } else { Visibility::Private },
+                        visibility: if exported {
+                            Visibility::Public
+                        } else {
+                            Visibility::Private
+                        },
                         is_test: is_test_file,
-                        is_entrypoint: !is_test_file
-                            && exported
-                            && entry_flags.is_storybook_story,
+                        is_entrypoint: !is_test_file && exported && entry_flags.is_storybook_story,
                         is_dynamic_candidate: false,
                         is_generated: false,
                         package_or_module: rel_path.to_string(),
@@ -2119,7 +2257,17 @@ fn walk_ts_nodes(
                                     });
                                     for field in ["type_parameters", "return_type"] {
                                         if let Some(tn) = member.child_by_field_name(field) {
-                                            collect_ts_refs_and_bridges(tn, src, line_offset, &mid, ctx, &[], Some(&cls_info), refs, bridges);
+                                            collect_ts_refs_and_bridges(
+                                                tn,
+                                                src,
+                                                line_offset,
+                                                &mid,
+                                                ctx,
+                                                &[],
+                                                Some(&cls_info),
+                                                refs,
+                                                bridges,
+                                            );
                                         }
                                     }
                                     if let Some(mbody) = member.child_by_field_name("body") {
@@ -2135,7 +2283,9 @@ fn walk_ts_nodes(
                                         };
                                         let params = extract_ts_params(member, src);
                                         let mut param_names = HashSet::new();
-                                        if let Some(pnode) = member.child_by_field_name("parameters") {
+                                        if let Some(pnode) =
+                                            member.child_by_field_name("parameters")
+                                        {
                                             collect_ts_param_bindings(pnode, src, &mut param_names);
                                             collect_ts_refs_and_bridges(
                                                 pnode,
@@ -2192,7 +2342,11 @@ fn walk_ts_nodes(
                         lang,
                         file: rel_path.to_string(),
                         span,
-                        visibility: if exported { Visibility::Public } else { Visibility::Private },
+                        visibility: if exported {
+                            Visibility::Public
+                        } else {
+                            Visibility::Private
+                        },
                         is_test: is_test_file,
                         is_entrypoint: false,
                         is_dynamic_candidate: false,
@@ -2200,7 +2354,17 @@ fn walk_ts_nodes(
                         package_or_module: rel_path.to_string(),
                     });
                     if let Some(body) = child.child_by_field_name("body") {
-                        collect_ts_refs_and_bridges(body, src, line_offset, &id, ctx, &[], None, refs, bridges);
+                        collect_ts_refs_and_bridges(
+                            body,
+                            src,
+                            line_offset,
+                            &id,
+                            ctx,
+                            &[],
+                            None,
+                            refs,
+                            bridges,
+                        );
                     }
                 }
             }
@@ -2221,7 +2385,11 @@ fn walk_ts_nodes(
                         lang,
                         file: rel_path.to_string(),
                         span,
-                        visibility: if exported { Visibility::Public } else { Visibility::Private },
+                        visibility: if exported {
+                            Visibility::Public
+                        } else {
+                            Visibility::Private
+                        },
                         is_test: is_test_file,
                         is_entrypoint: false,
                         is_dynamic_candidate: false,
@@ -2238,7 +2406,17 @@ fn walk_ts_nodes(
                             confidence: Confidence::Heuristic,
                         });
                     }
-                    collect_ts_refs_and_bridges(child, src, line_offset, &id, ctx, &[], None, refs, bridges);
+                    collect_ts_refs_and_bridges(
+                        child,
+                        src,
+                        line_offset,
+                        &id,
+                        ctx,
+                        &[],
+                        None,
+                        refs,
+                        bridges,
+                    );
                 }
             }
             _ => {}
@@ -2348,16 +2526,12 @@ fn is_ts_value_identifier(n: Node<'_>) -> bool {
         | "jsx_closing_element"
         | "jsx_attribute"
         | "property_signature" => false,
-        "assignment_pattern" => {
-            parent.child_by_field_name("left").map(|l| l.id()) != Some(n.id())
-        }
+        "assignment_pattern" => parent.child_by_field_name("left").map(|l| l.id()) != Some(n.id()),
         "pair_pattern" => false,
         "member_expression" => {
             parent.child_by_field_name("property").map(|p| p.id()) != Some(n.id())
         }
-        "call_expression" => {
-            parent.child_by_field_name("function").map(|f| f.id()) != Some(n.id())
-        }
+        "call_expression" => parent.child_by_field_name("function").map(|f| f.id()) != Some(n.id()),
         "jsx_opening_element" | "jsx_self_closing_element" => {
             parent.child_by_field_name("name").map(|nm| nm.id()) != Some(n.id())
         }
@@ -2374,8 +2548,7 @@ fn is_ts_value_identifier(n: Node<'_>) -> bool {
 }
 
 fn is_jsx_component_ident(ident: &str) -> bool {
-    !ident.is_empty()
-        && !ident.starts_with(|c: char| c.is_ascii_lowercase())
+    !ident.is_empty() && !ident.starts_with(|c: char| c.is_ascii_lowercase())
 }
 
 fn is_inside_ts_type(n: Node<'_>) -> bool {
@@ -2467,7 +2640,12 @@ pub(crate) fn extract_ts_bindings(
         Ok(tree) => tree,
         Err(crate::lang::ParseFailure::Cancelled) => return Err(CancelledError.into()),
         Err(err @ crate::lang::ParseFailure::TimedOut) => {
-            return Err(parse_failure_to_anyhow(err, "TypeScript", rel_path, control));
+            return Err(parse_failure_to_anyhow(
+                err,
+                "TypeScript",
+                rel_path,
+                control,
+            ));
         }
         Err(crate::lang::ParseFailure::Failed) => return Ok(HashSet::new()),
     };
@@ -2597,11 +2775,17 @@ fn resolve_member_target(
         "this" => {
             if let Some(cls_info) = enclosing_class {
                 if cls_info.declared_methods.contains(prop) {
-                    (format!("{}.{}", cls_info.name, prop), Some(ctx.file.clone()))
+                    (
+                        format!("{}.{}", cls_info.name, prop),
+                        Some(ctx.file.clone()),
+                    )
                 } else if let Some((ref base_name, ref base_file)) = cls_info.base_class {
                     (format!("{}.{}", base_name, prop), base_file.clone())
                 } else {
-                    (format!("{}.{}", cls_info.name, prop), Some(ctx.file.clone()))
+                    (
+                        format!("{}.{}", cls_info.name, prop),
+                        Some(ctx.file.clone()),
+                    )
                 }
             } else {
                 (prop.to_string(), Some("this".to_string()))
@@ -3423,7 +3607,17 @@ fn walk_ts_expr_refs(
     }
     let mut c = n.walk();
     for ch in n.children(&mut c) {
-        walk_ts_expr_refs(ch, src, line_offset, from_id, ctx, scopes, enclosing_class, refs, bridges);
+        walk_ts_expr_refs(
+            ch,
+            src,
+            line_offset,
+            from_id,
+            ctx,
+            scopes,
+            enclosing_class,
+            refs,
+            bridges,
+        );
     }
 }
 
@@ -3453,7 +3647,9 @@ pub fn lower_ts_node(node: Node<'_>, src: &str) -> IrNode {
                 node.child_by_field_name("condition"),
                 node.child_by_field_name("increment"),
             ) {
-                if let Some((var, start, end, step)) = extract_ts_counting_loop(init, cond, inc, src) {
+                if let Some((var, start, end, step)) =
+                    extract_ts_counting_loop(init, cond, inc, src)
+                {
                     return IrNode::Loop {
                         kind: LoopKind::IterRange {
                             start: Box::new(start),
@@ -3470,7 +3666,9 @@ pub fn lower_ts_node(node: Node<'_>, src: &str) -> IrNode {
                 .map(|c| lower_ts_node(c, src))
                 .unwrap_or(IrNode::Lit(LitClass::Bool(true)));
             IrNode::Loop {
-                kind: LoopKind::While { cond: Box::new(cond) },
+                kind: LoopKind::While {
+                    cond: Box::new(cond),
+                },
                 var: None,
                 body: Box::new(body),
             }
@@ -3508,7 +3706,9 @@ pub fn lower_ts_node(node: Node<'_>, src: &str) -> IrNode {
                 .map(|b| lower_ts_node(b, src))
                 .unwrap_or_else(|| IrNode::Seq(vec![]));
             IrNode::Loop {
-                kind: LoopKind::While { cond: Box::new(cond) },
+                kind: LoopKind::While {
+                    cond: Box::new(cond),
+                },
                 var: None,
                 body: Box::new(body),
             }
@@ -3919,11 +4119,9 @@ pub fn lower_ts_node(node: Node<'_>, src: &str) -> IrNode {
                 field: attr_name,
             }
         }
-        "jsx_expression" => {
-            first_named_non_comment_child(node)
-                .map(|inner| lower_ts_node(inner, src))
-                .unwrap_or_else(|| IrNode::Seq(vec![]))
-        }
+        "jsx_expression" => first_named_non_comment_child(node)
+            .map(|inner| lower_ts_node(inner, src))
+            .unwrap_or_else(|| IrNode::Seq(vec![])),
         "jsx_text" => {
             let trimmed = node_text(node, src).trim();
             if trimmed.is_empty() {
@@ -3989,8 +4187,12 @@ fn extract_ts_counting_loop(
     let mut c = init.walk();
     for ch in init.children(&mut c) {
         if ch.kind() == "variable_declarator" {
-            var = ch.child_by_field_name("name").map(|n| node_text(n, src).to_string());
-            start = ch.child_by_field_name("value").map(|v| lower_ts_node(v, src));
+            var = ch
+                .child_by_field_name("name")
+                .map(|n| node_text(n, src).to_string());
+            start = ch
+                .child_by_field_name("value")
+                .map(|v| lower_ts_node(v, src));
         }
     }
     let (var, start) = (var?, start?);

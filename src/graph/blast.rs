@@ -522,7 +522,6 @@ pub fn analyze_blast_radius(
                 }
             }
         }
-
     }
 
     impacts.sort_by(|a, b| {
@@ -683,7 +682,8 @@ pub(super) fn analyze_grouped_snapshot(
                     .iter()
                     .copied()
                     .filter(|(_, s)| {
-                        s.qualified_name.ends_with(effective_query) || s.name.contains(stripped_hash)
+                        s.qualified_name.ends_with(effective_query)
+                            || s.name.contains(stripped_hash)
                     })
                     .collect();
             }
@@ -831,7 +831,11 @@ pub(super) fn analyze_grouped_snapshot(
             }
         }
 
-        let dir_str = if dir == DIR_CALLER { "caller" } else { "callee" };
+        let dir_str = if dir == DIR_CALLER {
+            "caller"
+        } else {
+            "callee"
+        };
         for &eid in &expanded_ids {
             if dir == DIR_CALLEE {
                 file_refs.visit_callees(eid, curr_sym.lang, dist + 1, &mut impacts);
@@ -914,7 +918,6 @@ pub(super) fn analyze_grouped_snapshot(
                 }
             }
         }
-
     }
 
     impacts.sort_by(|a, b| {
