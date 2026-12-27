@@ -140,7 +140,7 @@ pub enum Confidence {
     Exact,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ReceiverStep {
     /// Starting named type in the caller file's scope (e.g. "Main", "pkg.Main", or "[]Item").
     Type(String),
@@ -253,7 +253,7 @@ pub struct WailsBind {
     pub receiver_chain: Vec<ReceiverStep>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct GoSignature {
     pub params: Vec<String>,
     pub results: Vec<String>,

@@ -1280,6 +1280,7 @@ impl CodeGraph {
                 let mut qbuf = String::with_capacity(64);
                 let mut mod_spec_cache: FxHashMap<String, Option<String>> = FxHashMap::default();
                 let mut local_edges: Vec<RawResolvedEdge> = Vec::new();
+                let mut seen_refs = FxHashSet::default();
                 let mut last_from: (&str, Option<u32>) = ("", None);
                 for (ref_idx, r) in ext.refs.iter().enumerate() {
                     if ref_idx & 63 == 0 && control.is_cancelled() {
@@ -1298,6 +1299,17 @@ impl CodeGraph {
                             None => continue,
                         }
                     };
+                    // Edge dedup keeps the first line. Resolve identical inputs once
+                    // per file, without merging shadowed receivers or distinct callers.
+                    if !seen_refs.insert((
+                        from_idx,
+                        r.kind,
+                        r.target_name.as_str(),
+                        r.qualifier.as_deref(),
+                        r.receiver_chain.as_deref(),
+                    )) {
+                        continue;
+                    }
                     let resolved = if ext.lang == Language::Rust && r.kind == EdgeKind::FieldRead {
                         if let Some(hits) = resolve_typed_field(
                             ext,

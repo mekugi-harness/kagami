@@ -10,6 +10,47 @@ use std::sync::Arc;
 use std::thread;
 
 #[test]
+fn repeated_calls_keep_first_line_and_distinct_receivers_and_callers() {
+    let source = r#"struct A;
+struct B;
+impl A { fn run(&self) {} }
+impl B { fn run(&self) {} }
+fn first() {
+    let item: A = A;
+    item.run();
+    item.run();
+    let item: B = B;
+    item.run();
+}
+fn second() {
+    let item: A = A;
+    item.run();
+}"#;
+    let graph = CodeGraph::build_from_sources(&[("main.rs", source)], &Default::default()).unwrap();
+    let mut calls: Vec<_> = graph
+        .edges
+        .iter()
+        .filter(|e| graph.symbols[&e.to].name == "run")
+        .map(|e| {
+            (
+                graph.symbols[&e.from].name.as_str(),
+                graph.symbols[&e.to].qualified_name.as_str(),
+                e.line,
+            )
+        })
+        .collect();
+    calls.sort_unstable();
+    assert_eq!(
+        calls,
+        [
+            ("first", "A::run", 7),
+            ("first", "B::run", 10),
+            ("second", "A::run", 14),
+        ]
+    );
+}
+
+#[test]
 fn rust_includes_resolve_only_indexed_literal_files_in_memory() {
     use kagami::cache::GraphSnapshot;
     use kagami::graph::blast::{
