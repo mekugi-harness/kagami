@@ -16,24 +16,24 @@ struct RawTsConfig {
     compiler_options: Option<RawCompilerOptions>,
 }
 
+type OrderedPaths = Vec<(String, Vec<String>)>;
+
 #[derive(Debug, Default, Deserialize)]
 struct RawCompilerOptions {
     #[serde(default, rename = "baseUrl")]
     base_url: Option<Value>,
     #[serde(default, deserialize_with = "deserialize_ordered_paths")]
-    paths: Option<Vec<(String, Vec<String>)>>,
+    paths: Option<OrderedPaths>,
 }
 
-fn deserialize_ordered_paths<'de, D>(
-    deserializer: D,
-) -> Result<Option<Vec<(String, Vec<String>)>>, D::Error>
+fn deserialize_ordered_paths<'de, D>(deserializer: D) -> Result<Option<OrderedPaths>, D::Error>
 where
     D: Deserializer<'de>,
 {
     struct PathsVisitor;
 
     impl<'de> Visitor<'de> for PathsVisitor {
-        type Value = Option<Vec<(String, Vec<String>)>>;
+        type Value = Option<OrderedPaths>;
 
         fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
             formatter.write_str("a map of path patterns to target arrays")
@@ -48,7 +48,7 @@ where
         }
 
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let mut entries: Vec<(String, Vec<String>)> = Vec::new();
+            let mut entries = OrderedPaths::new();
             while let Some((key, val)) = map.next_entry::<String, serde_json::Value>()? {
                 if let Some(arr) = val.as_array() {
                     let targets: Vec<String> = arr

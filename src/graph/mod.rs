@@ -7,8 +7,8 @@ pub mod scip;
 mod tsconfig;
 
 use crate::cache::{
-    CacheData, CacheStore, CachedFile, CargoManifestEntry, FileStat, GraphManifest, GraphSnapshot,
-    IrManifest, IrSigCache, ManifestEntry, PARSER_VERSION, QuerySnapshot,
+    CacheStore, CachedFile, CargoManifestEntry, FileStat, GraphManifest, GraphSnapshot, IrManifest,
+    IrSigCache, ManifestEntry, PARSER_VERSION, QuerySnapshot,
 };
 use crate::config::{MarkdownConfig, normalize_rel_path};
 use crate::graph::markdown::PathExistence;
@@ -203,10 +203,174 @@ struct FieldGroups {
     reads: Vec<(usize, usize)>,
 }
 
-enum GraphBuild {
+enum BuildKind {
     WithExtracts,
     WholeRepo,
     Scoped,
+    IrSignatures,
+}
+
+fn source_hash(lang: Language, bytes: &[u8], md_fp: &[u8]) -> String {
+    if lang != Language::Markdown {
+        return blake3::hash(bytes).to_hex().to_string();
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(bytes);
+    hash.update(md_fp);
+    hash.finalize().to_hex().to_string()
+}
+
+/// Read each input once for graph and similarity queries. Only whole-repo
+/// graph builds may evict files merely because the caller didn't request them.
+fn load_extracts(
+    root: &Path,
+    files: &[DiscoveredFile],
+    store: Option<&CacheStore>,
+    build: BuildKind,
+    md_cfg: &MarkdownConfig,
+    md_fp: &[u8],
+    profile_start: Option<std::time::Instant>,
+) -> (Vec<FileExtract>, Vec<ManifestEntry>) {
+    // A scoped Git query can reuse individual blobs without decoding cache.bin.
+    let prev_cache = store
+        .filter(|s| !matches!(build, BuildKind::Scoped) || s.shared_blobs_dir().is_none())
+        .map(CacheStore::load);
+    let loaded = std::time::Instant::now();
+    let md_fp_hash = *blake3::hash(md_fp).as_bytes();
+    let md_fp_changed = prev_cache.as_ref().is_some_and(|c| c.md_fp != md_fp_hash);
+
+    // A hit needn't reserve space for a full FileExtract (about 1 KiB).
+    enum Probe {
+        Unchanged,
+        Retag(FileStat),
+        Loaded(Box<CachedFile>),
+    }
+
+    let probes: Vec<_> = files
+        .par_iter()
+        .enumerate()
+        .filter_map(|(idx, df)| {
+            let (cached, stat) = match &prev_cache {
+                Some(cache) => (
+                    cache
+                        .files
+                        .get(&df.rel_path)
+                        .filter(|c| c.extract.lang == df.lang),
+                    FileStat::from_path(&df.abs_path).unwrap_or_default(),
+                ),
+                None => (None, FileStat::default()),
+            };
+            if (df.lang != Language::Markdown || !md_fp_changed)
+                && cached.is_some_and(|entry| entry.stat == stat)
+            {
+                return Some((idx, Probe::Unchanged));
+            }
+            let bytes = fs::read(&df.abs_path).ok()?;
+            let hash = source_hash(df.lang, &bytes, md_fp);
+            if cached.is_some_and(|entry| entry.extract.blake3 == hash) {
+                return Some((idx, Probe::Retag(stat)));
+            }
+            let extract = store
+                .and_then(|s| s.load_shared_blob(&df.rel_path, df.lang, &hash))
+                .or_else(|| {
+                    let src = String::from_utf8_lossy(&bytes);
+                    let extract =
+                        lang::extract_file_with_config(&df.rel_path, df.lang, &src, hash, md_cfg)
+                            .ok()?;
+                    if let Some(store) = store {
+                        store.save_shared_blob(&extract);
+                    }
+                    Some(extract)
+                })?;
+            Some((idx, Probe::Loaded(Box::new(CachedFile { stat, extract }))))
+        })
+        .collect();
+    let parsed = std::time::Instant::now();
+
+    let mut extracts = Vec::with_capacity(probes.len());
+    let mut manifest = Vec::new();
+    if let (Some(store), Some(mut cache)) = (store, prev_cache) {
+        let mut active = Vec::with_capacity(probes.len());
+        let mut changed = cache.version != PARSER_VERSION || md_fp_changed;
+        cache.version = PARSER_VERSION;
+        cache.md_fp = md_fp_hash;
+        for (idx, probe) in probes {
+            let path = &files[idx].rel_path;
+            active.push(path.as_str());
+            match probe {
+                Probe::Unchanged => continue,
+                Probe::Retag(stat) => {
+                    if let Some(entry) = cache.files.get_mut(path) {
+                        entry.stat = stat;
+                    }
+                }
+                Probe::Loaded(file) => {
+                    cache.files.insert(path.clone(), *file);
+                }
+            }
+            changed = true;
+        }
+
+        let prev_len = cache.files.len();
+        let whole_repo = matches!(build, BuildKind::WholeRepo);
+        if whole_repo || md_fp_changed {
+            let current: FxHashSet<_> = active.iter().copied().collect();
+            cache.files.retain(|rel, entry| {
+                (!whole_repo && entry.extract.lang != Language::Markdown)
+                    || current.contains(rel.as_str())
+            });
+        }
+        if !whole_repo {
+            cache.files.retain(|rel, _| root.join(rel).exists());
+        }
+        if changed || prev_len != cache.files.len() {
+            store.save(&cache);
+        }
+
+        let need_manifest = matches!(build, BuildKind::WholeRepo | BuildKind::IrSignatures);
+        if need_manifest {
+            manifest.reserve(active.len());
+        }
+        // Move out the requested extracts in input order, without cloning.
+        for path in active {
+            if let Some(cached) = cache.files.remove(path) {
+                if need_manifest {
+                    manifest.push(ManifestEntry {
+                        rel_path: cached.extract.file.clone(),
+                        lang: cached.extract.lang,
+                        stat: cached.stat,
+                        blake3: cached.extract.blake3.clone(),
+                    });
+                }
+                extracts.push(cached.extract);
+            }
+        }
+    } else {
+        for (_, probe) in probes {
+            if let Probe::Loaded(file) = probe {
+                extracts.push(file.extract);
+            }
+        }
+    }
+
+    if let Some(start) = profile_start {
+        let label = if matches!(build, BuildKind::IrSignatures) {
+            "ir "
+        } else {
+            ""
+        };
+        let saved = parsed.elapsed();
+        eprintln!(
+            "[profile]   {label}cache_load: {:.3}s",
+            (loaded - start).as_secs_f64()
+        );
+        eprintln!(
+            "[profile]   {label}hash_and_parse: {:.3}s",
+            (parsed - loaded).as_secs_f64()
+        );
+        eprintln!("[profile]   {label}cache_save: {:.3}s", saved.as_secs_f64());
+    }
+    (extracts, manifest)
 }
 
 pub struct CodeGraph {
@@ -246,7 +410,7 @@ impl CodeGraph {
         use_cache: bool,
         md_cfg: &MarkdownConfig,
     ) -> Result<Self> {
-        Self::build_internal(root, files, use_cache, GraphBuild::WithExtracts, md_cfg)
+        Self::build_internal(root, files, use_cache, BuildKind::WithExtracts, md_cfg)
     }
 
     /// Build the graph for commands that only need symbols/edges/interface_impls (e.g. `dead`,
@@ -262,7 +426,7 @@ impl CodeGraph {
         use_cache: bool,
         md_cfg: &MarkdownConfig,
     ) -> Result<Self> {
-        Self::build_internal(root, files, use_cache, GraphBuild::WholeRepo, md_cfg)
+        Self::build_internal(root, files, use_cache, BuildKind::WholeRepo, md_cfg)
     }
 
     /// Build a path-scoped graph without using the whole-repo snapshot.
@@ -281,7 +445,7 @@ impl CodeGraph {
         use_cache: bool,
         md_cfg: &MarkdownConfig,
     ) -> Result<Self> {
-        Self::build_internal(root, files, use_cache, GraphBuild::Scoped, md_cfg)
+        Self::build_internal(root, files, use_cache, BuildKind::Scoped, md_cfg)
     }
 
     /// Attempt to load the compact cached `GraphSnapshot` directly without hydrating a full
@@ -307,8 +471,8 @@ impl CodeGraph {
             .map(QuerySnapshot::expand)
     }
 
-    /// Load precomputed IR signatures for `kagami similar` without building a `CodeGraph` or
-    /// discovering Cargo crates. On a warm cache hit, validates `ir_manifest.bin` and loads the
+    /// Load IR signatures for `kagami similar` without building a `CodeGraph`.
+    /// On a warm cache hit, validates `ir_manifest.bin` and loads the
     /// compact `ir_sig.bin` directly without reading `cache.bin` or raw `IrNode` trees.
     pub fn load_ir_signatures_with_config(
         root: &Path,
@@ -329,156 +493,15 @@ impl CodeGraph {
             return Ok(sig);
         }
 
-        let mut prev_cache = if use_cache {
-            store.load()
-        } else {
-            CacheData {
-                version: PARSER_VERSION,
-                md_fp: [0u8; 32],
-                files: HashMap::new(),
-            }
-        };
-        let t_load = t0.elapsed();
-
-        enum IrCacheProbe {
-            HitUnchanged {
-                idx: usize,
-            },
-            HitStatUpdated {
-                idx: usize,
-                stat: FileStat,
-            },
-            Loaded {
-                idx: usize,
-                stat: FileStat,
-                extract: FileExtract,
-            },
-        }
-
-        let md_fp_hash = *blake3::hash(&md_fp).as_bytes();
-        let md_fp_matches = prev_cache.md_fp == md_fp_hash;
-        let probes: Vec<IrCacheProbe> = files
-            .par_iter()
-            .enumerate()
-            .filter_map(|(idx, df)| {
-                let stat = FileStat::from_path(&df.abs_path).unwrap_or_default();
-                if use_cache
-                    && (df.lang != Language::Markdown || md_fp_matches)
-                    && let Some(cached) = prev_cache.files.get(&df.rel_path)
-                    && cached.stat == stat
-                    && cached.extract.lang == df.lang
-                {
-                    return Some(IrCacheProbe::HitUnchanged { idx });
-                }
-                let bytes = fs::read(&df.abs_path).ok()?;
-                let hash = if df.lang == Language::Markdown {
-                    let mut h = blake3::Hasher::new();
-                    h.update(&bytes);
-                    h.update(&md_fp);
-                    h.finalize().to_hex().to_string()
-                } else {
-                    blake3::hash(&bytes).to_hex().to_string()
-                };
-                if use_cache
-                    && let Some(cached) = prev_cache.files.get(&df.rel_path)
-                    && cached.extract.blake3 == hash
-                    && cached.extract.lang == df.lang
-                {
-                    if cached.stat != stat {
-                        return Some(IrCacheProbe::HitStatUpdated { idx, stat });
-                    }
-                    return Some(IrCacheProbe::HitUnchanged { idx });
-                }
-                if use_cache
-                    && let Some(extract) = store.load_shared_blob(&df.rel_path, df.lang, &hash)
-                {
-                    return Some(IrCacheProbe::Loaded { idx, stat, extract });
-                }
-                let src = String::from_utf8_lossy(&bytes);
-                let extract =
-                    lang::extract_file_with_config(&df.rel_path, df.lang, &src, hash, md_cfg)
-                        .ok()?;
-                if use_cache {
-                    store.save_shared_blob(&extract);
-                }
-                Some(IrCacheProbe::Loaded { idx, stat, extract })
-            })
-            .collect();
-        let t_parse = t0.elapsed();
-
-        let mut active_indices: Vec<usize> = Vec::with_capacity(probes.len());
-        let mut extracts: Vec<FileExtract> = Vec::with_capacity(probes.len());
-        let mut manifest_entries: Vec<ManifestEntry> = if use_cache {
-            Vec::with_capacity(probes.len())
-        } else {
-            Vec::new()
-        };
-
-        if use_cache {
-            let version_changed = prev_cache.version != PARSER_VERSION;
-            let md_fp_changed = prev_cache.md_fp != md_fp_hash;
-            prev_cache.version = PARSER_VERSION;
-            prev_cache.md_fp = md_fp_hash;
-
-            let mut has_new_or_changed = false;
-            for probe in probes {
-                match probe {
-                    IrCacheProbe::HitUnchanged { idx } => {
-                        active_indices.push(idx);
-                    }
-                    IrCacheProbe::HitStatUpdated { idx, stat } => {
-                        if let Some(entry) = prev_cache.files.get_mut(&files[idx].rel_path) {
-                            entry.stat = stat;
-                        }
-                        has_new_or_changed = true;
-                        active_indices.push(idx);
-                    }
-                    IrCacheProbe::Loaded { idx, stat, extract } => {
-                        prev_cache
-                            .files
-                            .insert(files[idx].rel_path.clone(), CachedFile { stat, extract });
-                        has_new_or_changed = true;
-                        active_indices.push(idx);
-                    }
-                }
-            }
-
-            let prev_len = prev_cache.files.len();
-            if md_fp_changed {
-                let active_md: FxHashSet<&str> = active_indices
-                    .iter()
-                    .filter(|&&idx| files[idx].lang == Language::Markdown)
-                    .map(|&idx| files[idx].rel_path.as_str())
-                    .collect();
-                prev_cache.files.retain(|rel, entry| {
-                    entry.extract.lang != Language::Markdown || active_md.contains(rel.as_str())
-                });
-            }
-            prev_cache.files.retain(|rel, _| root.join(rel).exists());
-            let removed_stale = prev_cache.files.len() != prev_len;
-
-            if version_changed || md_fp_changed || removed_stale || has_new_or_changed {
-                store.save(&prev_cache);
-            }
-
-            for idx in active_indices {
-                if let Some(cached) = prev_cache.files.remove(&files[idx].rel_path) {
-                    manifest_entries.push(ManifestEntry {
-                        rel_path: cached.extract.file.clone(),
-                        lang: cached.extract.lang,
-                        stat: cached.stat,
-                        blake3: cached.extract.blake3.clone(),
-                    });
-                    extracts.push(cached.extract);
-                }
-            }
-        } else {
-            for probe in probes {
-                if let IrCacheProbe::Loaded { extract, .. } = probe {
-                    extracts.push(extract);
-                }
-            }
-        }
+        let (mut extracts, manifest_entries) = load_extracts(
+            root,
+            files,
+            use_cache.then_some(&store),
+            BuildKind::IrSignatures,
+            md_cfg,
+            &md_fp,
+            prof.then_some(t0),
+        );
         let t_save = t0.elapsed();
 
         let crate_roots = discover_cargo_crates(root, &extracts);
@@ -498,15 +521,6 @@ impl CodeGraph {
         }
 
         if prof {
-            eprintln!("[profile]   ir cache_load: {:.3}s", t_load.as_secs_f64());
-            eprintln!(
-                "[profile]   ir hash_and_parse: {:.3}s",
-                (t_parse - t_load).as_secs_f64()
-            );
-            eprintln!(
-                "[profile]   ir cache_save: {:.3}s",
-                (t_save - t_parse).as_secs_f64()
-            );
             eprintln!(
                 "[profile]   ir build_sig_cache: {:.3}s ({} funcs)",
                 (t_sig - t_save).as_secs_f64(),
@@ -524,7 +538,7 @@ impl CodeGraph {
         root: &Path,
         files: &[DiscoveredFile],
         use_cache: bool,
-        build: GraphBuild,
+        build: BuildKind,
         md_cfg: &MarkdownConfig,
     ) -> Result<Self> {
         match Self::build_query(root, files, use_cache, build, false, md_cfg)? {
@@ -544,9 +558,9 @@ impl CodeGraph {
         md_cfg: &MarkdownConfig,
     ) -> Result<QueryGraph> {
         let build = if scoped {
-            GraphBuild::Scoped
+            BuildKind::Scoped
         } else {
-            GraphBuild::WholeRepo
+            BuildKind::WholeRepo
         };
         Self::build_query(root, files, use_cache, build, true, md_cfg)
     }
@@ -555,7 +569,7 @@ impl CodeGraph {
         root: &Path,
         files: &[DiscoveredFile],
         use_cache: bool,
-        build: GraphBuild,
+        build: BuildKind,
         compact: bool,
         md_cfg: &MarkdownConfig,
     ) -> Result<QueryGraph> {
@@ -564,7 +578,7 @@ impl CodeGraph {
         let store = CacheStore::new(root);
         let md_fp = md_cfg.fingerprint_bytes();
 
-        let use_snapshot = use_cache && matches!(build, GraphBuild::WholeRepo);
+        let use_snapshot = use_cache && matches!(build, BuildKind::WholeRepo);
         let cargo_paths = use_snapshot.then(|| collect_repo_manifest_paths(root, files));
 
         if let Some(cargo_paths) = &cargo_paths
@@ -574,169 +588,15 @@ impl CodeGraph {
             return Ok(QueryGraph::Snapshot(snapshot));
         }
 
-        // Loading cache.bin decodes every file's IR, even for a single-file scope.
-        // Outside Git there is no shared blob pool, so keep the checkout cache.
-        let use_checkout_cache = use_cache
-            && (!matches!(build, GraphBuild::Scoped) || store.shared_blobs_dir().is_none());
-        let prev_cache = use_checkout_cache.then(|| store.load());
-        let t_load = t0.elapsed();
-
-        enum CacheProbe {
-            /// Unchanged cache hit in `prev_cache` (zero clones).
-            HitUnchanged { idx: usize },
-            /// Content hash matched in `prev_cache`, but `FileStat` needs updating (zero clones).
-            HitStatUpdated { idx: usize, stat: FileStat },
-            /// Loaded from shared worktree blob or freshly parsed.
-            Loaded {
-                idx: usize,
-                stat: FileStat,
-                extract: FileExtract,
-            },
-        }
-
-        let md_fp_hash = *blake3::hash(&md_fp).as_bytes();
-        let md_fp_matches = prev_cache
-            .as_ref()
-            .is_some_and(|cache| cache.md_fp == md_fp_hash);
-        let probes: Vec<CacheProbe> = files
-            .par_iter()
-            .enumerate()
-            .filter_map(|(idx, df)| {
-                let (cached, stat) = match &prev_cache {
-                    Some(cache) => (
-                        cache.files.get(&df.rel_path),
-                        FileStat::from_path(&df.abs_path).unwrap_or_default(),
-                    ),
-                    None => (None, FileStat::default()),
-                };
-                if let Some(cached) = cached
-                    && (df.lang != Language::Markdown || md_fp_matches)
-                    && cached.stat == stat
-                    && cached.extract.lang == df.lang
-                {
-                    return Some(CacheProbe::HitUnchanged { idx });
-                }
-                let bytes = fs::read(&df.abs_path).ok()?;
-                let hash = if df.lang == Language::Markdown {
-                    let mut h = blake3::Hasher::new();
-                    h.update(&bytes);
-                    h.update(&md_fp);
-                    h.finalize().to_hex().to_string()
-                } else {
-                    blake3::hash(&bytes).to_hex().to_string()
-                };
-                if let Some(cached) = cached
-                    && cached.extract.blake3 == hash
-                    && cached.extract.lang == df.lang
-                {
-                    if cached.stat != stat {
-                        return Some(CacheProbe::HitStatUpdated { idx, stat });
-                    }
-                    return Some(CacheProbe::HitUnchanged { idx });
-                }
-                if use_cache
-                    && let Some(extract) = store.load_shared_blob(&df.rel_path, df.lang, &hash)
-                {
-                    return Some(CacheProbe::Loaded { idx, stat, extract });
-                }
-                let src = String::from_utf8_lossy(&bytes);
-                let extract =
-                    lang::extract_file_with_config(&df.rel_path, df.lang, &src, hash, md_cfg)
-                        .ok()?;
-                if use_cache {
-                    store.save_shared_blob(&extract);
-                }
-                Some(CacheProbe::Loaded { idx, stat, extract })
-            })
-            .collect();
-        let t_parse = t0.elapsed();
-
-        let mut extracts: Vec<FileExtract> = Vec::with_capacity(probes.len());
-        let mut manifest_entries: Vec<ManifestEntry> = if use_snapshot {
-            Vec::with_capacity(probes.len())
-        } else {
-            Vec::new()
-        };
-
-        if let Some(mut prev_cache) = prev_cache {
-            let mut active_indices = Vec::with_capacity(probes.len());
-            let version_changed = prev_cache.version != PARSER_VERSION;
-            let md_fp_changed = prev_cache.md_fp != md_fp_hash;
-            prev_cache.version = PARSER_VERSION;
-            prev_cache.md_fp = md_fp_hash;
-
-            let mut has_new_or_changed = false;
-            for probe in probes {
-                match probe {
-                    CacheProbe::HitUnchanged { idx } => {
-                        active_indices.push(idx);
-                    }
-                    CacheProbe::HitStatUpdated { idx, stat } => {
-                        if let Some(entry) = prev_cache.files.get_mut(&files[idx].rel_path) {
-                            entry.stat = stat;
-                        }
-                        has_new_or_changed = true;
-                        active_indices.push(idx);
-                    }
-                    CacheProbe::Loaded { idx, stat, extract } => {
-                        prev_cache
-                            .files
-                            .insert(files[idx].rel_path.clone(), CachedFile { stat, extract });
-                        has_new_or_changed = true;
-                        active_indices.push(idx);
-                    }
-                }
-            }
-
-            let prev_len = prev_cache.files.len();
-            if md_fp_changed {
-                let active_md: FxHashSet<&str> = active_indices
-                    .iter()
-                    .filter(|&&idx| files[idx].lang == Language::Markdown)
-                    .map(|&idx| files[idx].rel_path.as_str())
-                    .collect();
-                prev_cache.files.retain(|rel, entry| {
-                    entry.extract.lang != Language::Markdown || active_md.contains(rel.as_str())
-                });
-            }
-            if use_snapshot {
-                let current_paths: FxHashSet<&str> = active_indices
-                    .iter()
-                    .map(|&idx| files[idx].rel_path.as_str())
-                    .collect();
-                prev_cache
-                    .files
-                    .retain(|rel, _| current_paths.contains(rel.as_str()));
-            } else {
-                prev_cache.files.retain(|rel, _| root.join(rel).exists());
-            }
-            let removed_stale = prev_cache.files.len() != prev_len;
-
-            if version_changed || md_fp_changed || removed_stale || has_new_or_changed {
-                store.save(&prev_cache);
-            }
-
-            // Move FileExtracts out of prev_cache without cloning a single unchanged extract.
-            for idx in active_indices {
-                if let Some(cached) = prev_cache.files.remove(&files[idx].rel_path) {
-                    if use_snapshot {
-                        manifest_entries.push(ManifestEntry {
-                            rel_path: cached.extract.file.clone(),
-                            lang: cached.extract.lang,
-                            stat: cached.stat,
-                            blake3: cached.extract.blake3.clone(),
-                        });
-                    }
-                    extracts.push(cached.extract);
-                }
-            }
-        } else {
-            for probe in probes {
-                if let CacheProbe::Loaded { extract, .. } = probe {
-                    extracts.push(extract);
-                }
-            }
-        }
+        let (extracts, manifest_entries) = load_extracts(
+            root,
+            files,
+            use_cache.then_some(&store),
+            build,
+            md_cfg,
+            &md_fp,
+            prof.then_some(t0),
+        );
         let t_save = t0.elapsed();
 
         let crate_roots = discover_cargo_crates(root, &extracts);
@@ -785,15 +645,6 @@ impl CodeGraph {
         };
 
         if prof {
-            eprintln!("[profile]   cache_load: {:.3}s", t_load.as_secs_f64());
-            eprintln!(
-                "[profile]   hash_and_parse: {:.3}s",
-                (t_parse - t_load).as_secs_f64()
-            );
-            eprintln!(
-                "[profile]   cache_save: {:.3}s",
-                (t_save - t_parse).as_secs_f64()
-            );
             eprintln!(
                 "[profile]   discover_cargo_crates: {:.3}s",
                 (t_crates - t_save).as_secs_f64()
@@ -949,14 +800,7 @@ impl CodeGraph {
                 if control.is_cancelled() {
                     return Err(CancelledError.into());
                 }
-                let hash = if item.lang == Language::Markdown {
-                    let mut h = blake3::Hasher::new();
-                    h.update(item.bytes);
-                    h.update(&md_fp);
-                    h.finalize().to_hex().to_string()
-                } else {
-                    blake3::hash(item.bytes).to_hex().to_string()
-                };
+                let hash = source_hash(item.lang, item.bytes, &md_fp);
                 let src = String::from_utf8_lossy(item.bytes);
                 match lang::extract_file_with_options(
                     &item.rel_path,
@@ -1269,12 +1113,10 @@ impl CodeGraph {
                     if matches!(
                         ext.lang,
                         Language::TypeScript | Language::JavaScript | Language::Svelte
-                    ) {
-                        if let Some(resolved) =
-                            crate::lang::ts_js::resolve_relative_path(&ext.file, imp)
-                        {
-                            rel_import_paths.insert(resolved);
-                        }
+                    ) && let Some(resolved) =
+                        crate::lang::ts_js::resolve_relative_path(&ext.file, imp)
+                    {
+                        rel_import_paths.insert(resolved);
                     }
                 }
 
@@ -1748,6 +1590,37 @@ fn compute_ir_fingerprint(files: &[ManifestEntry], md_fp: &[u8]) -> [u8; 32] {
     compute_repo_fingerprint(files, &[], md_fp)
 }
 
+/// Return whether the manifest needs refreshed timestamps. Discard it on
+/// any mismatch; none of these updates reach disk until the cache hit is verified.
+fn validate_sources(
+    files: &[DiscoveredFile],
+    entries: &mut [ManifestEntry],
+    md_fp: &[u8],
+) -> Option<bool> {
+    if files.len() != entries.len() {
+        return None;
+    }
+    files
+        .par_iter()
+        .zip(entries.par_iter_mut())
+        .map(|(df, entry)| {
+            if df.rel_path != entry.rel_path || df.lang != entry.lang {
+                return None;
+            }
+            let stat = FileStat::from_path(&df.abs_path)?;
+            if stat == entry.stat {
+                return Some(false);
+            }
+            let bytes = fs::read(&df.abs_path).ok()?;
+            if source_hash(df.lang, &bytes, md_fp) != entry.blake3 {
+                return None;
+            }
+            entry.stat = stat;
+            Some(true)
+        })
+        .try_reduce(|| false, |left, right| Some(left || right))
+}
+
 fn try_load_validated_ir_sig(
     store: &CacheStore,
     files: &[DiscoveredFile],
@@ -1757,44 +1630,11 @@ fn try_load_validated_ir_sig(
     t0: std::time::Instant,
 ) -> Option<IrSigCache> {
     let mut manifest = store.load_ir_manifest()?;
-    if manifest.files.len() != files.len() {
-        return None;
-    }
     let expected_fp = compute_ir_fingerprint(&manifest.files, md_fp);
     if manifest.fingerprint != expected_fp {
         return None;
     }
-    for (df, entry) in files.iter().zip(manifest.files.iter()) {
-        if df.rel_path != entry.rel_path || df.lang != entry.lang {
-            return None;
-        }
-    }
-
-    let file_checks: Option<Vec<Option<FileStat>>> = files
-        .par_iter()
-        .zip(manifest.files.par_iter())
-        .map(|(df, entry)| {
-            let cur_stat = FileStat::from_path(&df.abs_path)?;
-            if cur_stat == entry.stat {
-                return Some(None);
-            }
-            let bytes = fs::read(&df.abs_path).ok()?;
-            let hash = if df.lang == Language::Markdown {
-                let mut h = blake3::Hasher::new();
-                h.update(&bytes);
-                h.update(md_fp);
-                h.finalize().to_hex().to_string()
-            } else {
-                blake3::hash(&bytes).to_hex().to_string()
-            };
-            if hash == entry.blake3 {
-                Some(Some(cur_stat))
-            } else {
-                None
-            }
-        })
-        .collect();
-    let file_stat_updates = file_checks?;
+    let manifest_dirty = validate_sources(files, &mut manifest.files, md_fp)?;
     let t_stat = t0.elapsed();
 
     let sig = store.load_ir_sig()?;
@@ -1803,13 +1643,6 @@ fn try_load_validated_ir_sig(
     }
     let t_load = t0.elapsed();
 
-    let mut manifest_dirty = false;
-    for (entry, upd) in manifest.files.iter_mut().zip(file_stat_updates) {
-        if let Some(new_stat) = upd {
-            entry.stat = new_stat;
-            manifest_dirty = true;
-        }
-    }
     if manifest_dirty {
         store.save_ir_manifest(&manifest);
     }
@@ -1852,7 +1685,7 @@ fn try_load_validated_snapshot(
     t0: std::time::Instant,
 ) -> Option<QuerySnapshot> {
     let mut manifest = store.load_manifest()?;
-    if manifest.files.len() != files.len() || manifest.cargo_manifests.len() != cargo_paths.len() {
+    if manifest.cargo_manifests.len() != cargo_paths.len() {
         return None;
     }
     let expected_fp = compute_repo_fingerprint(&manifest.files, &manifest.cargo_manifests, md_fp);
@@ -1864,63 +1697,27 @@ fn try_load_validated_snapshot(
             return None;
         }
     }
-    for (df, entry) in files.iter().zip(manifest.files.iter()) {
-        if df.rel_path != entry.rel_path || df.lang != entry.lang {
-            return None;
-        }
-    }
-    for (rel, entry) in cargo_paths.iter().zip(manifest.cargo_manifests.iter()) {
-        if rel != &entry.rel_path {
-            return None;
-        }
-    }
-
-    // Parallel stat check with content-hash fallback when (mtime, size) changed
-    let file_checks: Option<Vec<Option<FileStat>>> = files
+    let mut manifest_dirty = validate_sources(files, &mut manifest.files, md_fp)?;
+    manifest_dirty |= cargo_paths
         .par_iter()
-        .zip(manifest.files.par_iter())
-        .map(|(df, entry)| {
-            let cur_stat = FileStat::from_path(&df.abs_path)?;
-            if cur_stat == entry.stat {
-                return Some(None);
-            }
-            let bytes = fs::read(&df.abs_path).ok()?;
-            let hash = if df.lang == Language::Markdown {
-                let mut h = blake3::Hasher::new();
-                h.update(&bytes);
-                h.update(md_fp);
-                h.finalize().to_hex().to_string()
-            } else {
-                blake3::hash(&bytes).to_hex().to_string()
-            };
-            if hash == entry.blake3 {
-                Some(Some(cur_stat))
-            } else {
-                None
-            }
-        })
-        .collect();
-    let file_stat_updates = file_checks?;
-
-    let cargo_checks: Option<Vec<Option<FileStat>>> = cargo_paths
-        .par_iter()
-        .zip(manifest.cargo_manifests.par_iter())
+        .zip(manifest.cargo_manifests.par_iter_mut())
         .map(|(rel, entry)| {
+            if rel != &entry.rel_path {
+                return None;
+            }
             let abs = root.join(rel);
-            let cur_stat = FileStat::from_path(&abs)?;
-            if cur_stat == entry.stat {
-                return Some(None);
+            let stat = FileStat::from_path(&abs)?;
+            if stat == entry.stat {
+                return Some(false);
             }
             let bytes = fs::read(&abs).ok()?;
-            let hash = blake3::hash(&bytes).to_hex().to_string();
-            if hash == entry.blake3 {
-                Some(Some(cur_stat))
-            } else {
-                None
+            if blake3::hash(&bytes).to_hex().as_str() != entry.blake3 {
+                return None;
             }
+            entry.stat = stat;
+            Some(true)
         })
-        .collect();
-    let cargo_stat_updates = cargo_checks?;
+        .try_reduce(|| false, |left, right| Some(left || right))?;
     let t_stat = t0.elapsed();
 
     let snap = store.load_query_snapshot()?;
@@ -1929,19 +1726,6 @@ fn try_load_validated_snapshot(
     }
     let t_load_graph = t0.elapsed();
 
-    let mut manifest_dirty = false;
-    for (entry, upd) in manifest.files.iter_mut().zip(file_stat_updates) {
-        if let Some(new_stat) = upd {
-            entry.stat = new_stat;
-            manifest_dirty = true;
-        }
-    }
-    for (entry, upd) in manifest.cargo_manifests.iter_mut().zip(cargo_stat_updates) {
-        if let Some(new_stat) = upd {
-            entry.stat = new_stat;
-            manifest_dirty = true;
-        }
-    }
     if manifest_dirty {
         store.save_manifest(&manifest);
     }
@@ -3388,10 +3172,7 @@ impl TsClassIndex {
         symbols: &HashMap<String, Symbol>,
     ) -> (String, String) {
         let mut visited = HashSet::new();
-        loop {
-            let Some(sym_id) = by_file_name.get(&(file.as_str(), name.as_str())) else {
-                break;
-            };
+        while let Some(sym_id) = by_file_name.get(&(file.as_str(), name.as_str())) {
             if !visited.insert(sym_id.clone()) {
                 break;
             }
@@ -3431,15 +3212,11 @@ impl TsClassIndex {
             if let Some(mid) = by_file_name.get(&(curr_file.as_str(), qname.as_str())) {
                 return Some(mid.clone());
             }
-            let Some(cls_id) = by_file_name.get(&(curr_file.as_str(), curr_class.as_str())) else {
-                return None;
-            };
+            let cls_id = by_file_name.get(&(curr_file.as_str(), curr_class.as_str()))?;
             if !visited_classes.insert(cls_id.clone()) {
                 return None;
             }
-            let Some((base_file, base_name)) = self.class_bases.get(cls_id) else {
-                return None;
-            };
+            let (base_file, base_name) = self.class_bases.get(cls_id)?;
             (curr_file, curr_class) =
                 self.follow_aliases(base_file.clone(), base_name.clone(), by_file_name, symbols);
         }
@@ -4251,26 +4028,26 @@ fn resolve_ref(
             let mut seen_methods: FxHashSet<&str> = FxHashSet::default();
             let mut candidate_methods: Vec<String> = Vec::new();
             let mut too_many = false;
-            if !ext.package_or_module.is_empty() {
-                if let Some(ids) = by_pkg_name.get(&(
+            if !ext.package_or_module.is_empty()
+                && let Some(ids) = by_pkg_name.get(&(
                     ext.lang,
                     ext.package_or_module.as_str(),
                     r.target_name.as_str(),
-                )) {
-                    for id in ids {
-                        if id != &r.from_symbol_id
-                            && symbols.get(id).is_some_and(|s| {
-                                s.kind == SymbolKind::Method
-                                    && (ext.lang != Language::Rust
-                                        || rust_index.is_visible_from_file(&ext.file, s))
-                            })
-                            && seen_methods.insert(id.as_str())
-                        {
-                            candidate_methods.push(id.clone());
-                            if candidate_methods.len() > 4 {
-                                too_many = true;
-                                break;
-                            }
+                ))
+            {
+                for id in ids {
+                    if id != &r.from_symbol_id
+                        && symbols.get(id).is_some_and(|s| {
+                            s.kind == SymbolKind::Method
+                                && (ext.lang != Language::Rust
+                                    || rust_index.is_visible_from_file(&ext.file, s))
+                        })
+                        && seen_methods.insert(id.as_str())
+                    {
+                        candidate_methods.push(id.clone());
+                        if candidate_methods.len() > 4 {
+                            too_many = true;
+                            break;
                         }
                     }
                 }
@@ -4334,15 +4111,15 @@ fn resolve_ref(
     }
 
     // 3. O(1) same-package/module match
-    if !ext.package_or_module.is_empty() {
-        if let Some(ids) = by_pkg_name.get(&(
+    if !ext.package_or_module.is_empty()
+        && let Some(ids) = by_pkg_name.get(&(
             ext.lang,
             ext.package_or_module.as_str(),
             r.target_name.as_str(),
-        )) {
-            let filtered: Vec<&String> = if (ext.lang == Language::Rust
-                && r.qualifier.is_none()
-                && r.kind == EdgeKind::Calls)
+        ))
+    {
+        let filtered: Vec<&String> =
+            if (ext.lang == Language::Rust && r.qualifier.is_none() && r.kind == EdgeKind::Calls)
                 || (ext.lang == Language::Go && r.qualifier.is_none())
             {
                 ids.iter()
@@ -4385,12 +4162,11 @@ fn resolve_ref(
                     .take(5)
                     .collect()
             };
-            if !filtered.is_empty() && filtered.len() <= 4 {
-                return filtered
-                    .into_iter()
-                    .map(|id| (id.clone(), Confidence::Resolved))
-                    .collect();
-            }
+        if !filtered.is_empty() && filtered.len() <= 4 {
+            return filtered
+                .into_iter()
+                .map(|id| (id.clone(), Confidence::Resolved))
+                .collect();
         }
     }
 
@@ -4577,16 +4353,17 @@ fn pkg_keys_for_import<'a>(imp_path: &'a str, extra: Option<&'a str>) -> Vec<&'a
     let mut pkg_keys = Vec::new();
     if let Some(last) = imp_path.rsplit('/').next() {
         pkg_keys.push(last);
-        if last.starts_with('v') && last[1..].chars().all(|c| c.is_ascii_digit()) {
-            if let Some(prev) = imp_path.rsplit('/').nth(1) {
-                pkg_keys.push(prev);
-            }
+        if last.starts_with('v')
+            && last[1..].chars().all(|c| c.is_ascii_digit())
+            && let Some(prev) = imp_path.rsplit('/').nth(1)
+        {
+            pkg_keys.push(prev);
         }
     }
-    if let Some(q) = extra {
-        if !pkg_keys.contains(&q) {
-            pkg_keys.push(q);
-        }
+    if let Some(q) = extra
+        && !pkg_keys.contains(&q)
+    {
+        pkg_keys.push(q);
     }
     pkg_keys
 }

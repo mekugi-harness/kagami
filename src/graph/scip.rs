@@ -171,19 +171,18 @@ fn scip_symbol_matches_name(scip_sym: &str, name: &str) -> bool {
     }
     // Strip trailing SCIP descriptor punctuation and empty/numeric method disambiguators
     // (e.g. foo()., foo(+1)., bar(+2)().), while preserving parameter descriptors like (x).
-    let mut s = scip_sym.trim_end_matches(|c: char| matches!(c, '.' | '#' | '/' | '!' | ':'));
+    let mut s = scip_sym.trim_end_matches(['.', '#', '/', '!', ':']);
     loop {
-        if let Some(before_close) = s.strip_suffix(')') {
-            if let Some(open_idx) = before_close.rfind('(') {
-                let inner = &before_close[open_idx + 1..];
-                let digits = inner.strip_prefix('+').unwrap_or(inner);
-                let is_disambiguator = inner.is_empty()
-                    || (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()));
-                if is_disambiguator {
-                    s = before_close[..open_idx]
-                        .trim_end_matches(|c: char| matches!(c, '.' | '#' | '/' | '!' | ':'));
-                    continue;
-                }
+        if let Some(before_close) = s.strip_suffix(')')
+            && let Some(open_idx) = before_close.rfind('(')
+        {
+            let inner = &before_close[open_idx + 1..];
+            let digits = inner.strip_prefix('+').unwrap_or(inner);
+            let is_disambiguator = inner.is_empty()
+                || (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()));
+            if is_disambiguator {
+                s = before_close[..open_idx].trim_end_matches(['.', '#', '/', '!', ':']);
+                continue;
             }
         }
         break;
@@ -194,31 +193,6 @@ fn scip_symbol_matches_name(scip_sym: &str, name: &str) -> bool {
         .next()
         .unwrap_or("");
     terminal == expected_name
-}
-
-#[cfg(test)]
-mod tests {
-    use super::scip_symbol_matches_name;
-
-    #[test]
-    fn test_scip_macro_vs_function_namespace() {
-        assert!(scip_symbol_matches_name(
-            "rust-analyzer cargo app 0.1.0 dispatch!",
-            "dispatch!"
-        ));
-        assert!(!scip_symbol_matches_name(
-            "rust-analyzer cargo app 0.1.0 dispatch!",
-            "dispatch"
-        ));
-        assert!(!scip_symbol_matches_name(
-            "rust-analyzer cargo app 0.1.0 dispatch().",
-            "dispatch!"
-        ));
-        assert!(scip_symbol_matches_name(
-            "rust-analyzer cargo app 0.1.0 dispatch().",
-            "dispatch"
-        ));
-    }
 }
 
 /// Apply a SCIP index overlay onto an existing CodeGraph, adding or upgrading edges to Confidence::Exact.
@@ -709,4 +683,29 @@ fn decode_relationship(buf: &[u8]) -> Result<ScipRelationship> {
         }
     }
     Ok(rel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scip_symbol_matches_name;
+
+    #[test]
+    fn test_scip_macro_vs_function_namespace() {
+        assert!(scip_symbol_matches_name(
+            "rust-analyzer cargo app 0.1.0 dispatch!",
+            "dispatch!"
+        ));
+        assert!(!scip_symbol_matches_name(
+            "rust-analyzer cargo app 0.1.0 dispatch!",
+            "dispatch"
+        ));
+        assert!(!scip_symbol_matches_name(
+            "rust-analyzer cargo app 0.1.0 dispatch().",
+            "dispatch!"
+        ));
+        assert!(scip_symbol_matches_name(
+            "rust-analyzer cargo app 0.1.0 dispatch().",
+            "dispatch"
+        ));
+    }
 }
