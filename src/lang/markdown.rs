@@ -1328,12 +1328,14 @@ fn lower_top_level_bash_fence(
     Ok(Some(func))
 }
 
+type FenceUses = Vec<(String, String, usize)>;
+
 /// Extract all Rust `use` bindings (top-level and function-local) and inline `mod` names
 /// declared inside a fenced code block with exact 1-based line numbers relative to the fence body.
 fn extract_rust_fence_uses_and_mods(
     src: &str,
     control: ParseControl<'_>,
-) -> Result<(Vec<(String, String, usize)>, HashSet<String>)> {
+) -> Result<(FenceUses, HashSet<String>)> {
     if control.is_cancelled() {
         return Err(CancelledError.into());
     }
@@ -1358,7 +1360,7 @@ fn extract_rust_fence_uses_and_mods(
 fn collect_rust_fence_use_decls(
     node: tree_sitter::Node<'_>,
     src: &str,
-    out: &mut Vec<(String, String, usize)>,
+    out: &mut FenceUses,
     local_mods: &mut HashSet<String>,
 ) {
     if node.kind() == "use_declaration" {
@@ -1389,7 +1391,7 @@ fn expand_rust_fence_use_tree(
     src: &str,
     prefix: &str,
     line: usize,
-    out: &mut Vec<(String, String, usize)>,
+    out: &mut FenceUses,
 ) {
     let text = node.utf8_text(src.as_bytes()).unwrap_or("").trim();
     match node.kind() {

@@ -339,18 +339,14 @@ fn find_similar_prepared(
 
     let mut candidate_pairs: HashSet<(usize, usize)> = HashSet::new();
 
-    let mut exact_buckets: HashMap<(Option<Language>, Option<bool>, [u8; 32]), Vec<usize>> =
-        HashMap::new();
+    // Code and fenced examples stay separate unless cross-language matching is enabled.
+    let partition =
+        |pf: &PreparedFuncRef<'_>| (!opts.cross_lang).then_some((pf.lang, pf.is_doc_fence));
+    let mut exact_buckets = HashMap::new();
     for (idx, pf) in prepared.iter().enumerate() {
-        let lang_key = if opts.cross_lang { None } else { Some(pf.lang) };
-        let fence_key = if opts.cross_lang {
-            None
-        } else {
-            Some(pf.is_doc_fence)
-        };
         exact_buckets
-            .entry((lang_key, fence_key, pf.exact_hash))
-            .or_default()
+            .entry((partition(pf), pf.exact_hash))
+            .or_insert_with(Vec::new)
             .push(idx);
     }
     for indices in exact_buckets.values() {
@@ -415,23 +411,14 @@ fn find_similar_prepared(
         if is_cancelled(cancel) {
             return Err(CancelledError.into());
         }
-        let mut buckets: HashMap<
-            (Option<Language>, Option<bool>, [u64; ROWS_PER_BAND]),
-            Vec<usize>,
-        > = HashMap::new();
+        let mut buckets = HashMap::new();
         let offset = band * ROWS_PER_BAND;
         for (idx, pf) in prepared.iter().enumerate() {
             let mut key = [0u64; ROWS_PER_BAND];
             key.copy_from_slice(&pf.minhash[offset..offset + ROWS_PER_BAND]);
-            let lang_key = if opts.cross_lang { None } else { Some(pf.lang) };
-            let fence_key = if opts.cross_lang {
-                None
-            } else {
-                Some(pf.is_doc_fence)
-            };
             buckets
-                .entry((lang_key, fence_key, key))
-                .or_default()
+                .entry((partition(pf), key))
+                .or_insert_with(Vec::new)
                 .push(idx);
         }
         for indices in buckets.values() {

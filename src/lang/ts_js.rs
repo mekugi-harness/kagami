@@ -738,24 +738,21 @@ fn extract_with_context_inner(
                         let mut ic = ch.walk();
                         ch.children(&mut ic).any(|k| k.kind() == "type")
                     };
-                    if !is_type_only {
-                        if let Some(s) = ch.child_by_field_name("source") {
-                            let path = strip_quotes(node_text(s, src));
-                            if path.ends_with(".svelte") {
-                                if let Some(resolved_file) =
-                                    resolve_ts_import_qualifier(rel_path, &path)
-                                {
-                                    has_top_level_exec = true;
-                                    refs.push(RawRef {
-                                        from_symbol_id: mod_id.clone(),
-                                        target_name: "<script:module>".to_string(),
-                                        qualifier: Some(resolved_file),
-                                        kind: EdgeKind::Calls,
-                                        line: ch.start_position().row + 1 + line_offset,
-                                        receiver_chain: None,
-                                    });
-                                }
-                            }
+                    if !is_type_only && let Some(s) = ch.child_by_field_name("source") {
+                        let path = strip_quotes(node_text(s, src));
+                        if path.ends_with(".svelte")
+                            && let Some(resolved_file) =
+                                resolve_ts_import_qualifier(rel_path, &path)
+                        {
+                            has_top_level_exec = true;
+                            refs.push(RawRef {
+                                from_symbol_id: mod_id.clone(),
+                                target_name: "<script:module>".to_string(),
+                                qualifier: Some(resolved_file),
+                                kind: EdgeKind::Calls,
+                                line: ch.start_position().row + 1 + line_offset,
+                                receiver_chain: None,
+                            });
                         }
                     }
                 }
@@ -1904,110 +1901,211 @@ fn walk_ts_nodes(
                 };
                 let mut vc = child.walk();
                 for decl in child.children(&mut vc) {
-                    if decl.kind() == "variable_declarator" {
-                        if let Some(name_node) = decl.child_by_field_name("name") {
-                            let val_opt = decl.child_by_field_name("value");
-                            if let Some(val) = val_opt
-                                && let Some(fn_val) = unwrap_ts_function_value(val)
-                            {
-                                let name = node_text(name_node, src).to_string();
-                                let span = node_span(decl, line_offset);
-                                let id = make_symbol_id(rel_path, &name, span.start_line);
-                                let is_entry = (entry_flags.is_sveltekit_route
-                                    && matches!(
-                                        name.as_str(),
-                                        "load"
-                                            | "GET"
-                                            | "POST"
-                                            | "PUT"
-                                            | "DELETE"
-                                            | "PATCH"
-                                            | "actions"
-                                    ))
-                                    || (!is_test_file
-                                        && exported
-                                        && (entry_flags.is_storybook_story
-                                            || (entry_flags.is_nextjs_app
-                                                && is_nextjs_named_export(&name))));
-                                symbols.push(Symbol {
-                                    id: id.clone(),
-                                    name: name.clone(),
-                                    qualified_name: name.clone(),
-                                    kind: SymbolKind::Function,
-                                    lang,
+                    if decl.kind() == "variable_declarator"
+                        && let Some(name_node) = decl.child_by_field_name("name")
+                    {
+                        let val_opt = decl.child_by_field_name("value");
+                        if let Some(val) = val_opt
+                            && let Some(fn_val) = unwrap_ts_function_value(val)
+                        {
+                            let name = node_text(name_node, src).to_string();
+                            let span = node_span(decl, line_offset);
+                            let id = make_symbol_id(rel_path, &name, span.start_line);
+                            let is_entry = (entry_flags.is_sveltekit_route
+                                && matches!(
+                                    name.as_str(),
+                                    "load"
+                                        | "GET"
+                                        | "POST"
+                                        | "PUT"
+                                        | "DELETE"
+                                        | "PATCH"
+                                        | "actions"
+                                ))
+                                || (!is_test_file
+                                    && exported
+                                    && (entry_flags.is_storybook_story
+                                        || (entry_flags.is_nextjs_app
+                                            && is_nextjs_named_export(&name))));
+                            symbols.push(Symbol {
+                                id: id.clone(),
+                                name: name.clone(),
+                                qualified_name: name.clone(),
+                                kind: SymbolKind::Function,
+                                lang,
+                                file: rel_path.to_string(),
+                                span,
+                                visibility: if exported {
+                                    Visibility::Public
+                                } else {
+                                    Visibility::Private
+                                },
+                                is_test: is_test_file,
+                                is_entrypoint: is_entry,
+                                is_dynamic_candidate: false,
+                                is_generated: false,
+                                package_or_module: rel_path.to_string(),
+                            });
+                            if let Some(ty) = decl.child_by_field_name("type") {
+                                collect_ts_refs_and_bridges(
+                                    ty,
+                                    src,
+                                    line_offset,
+                                    &id,
+                                    ctx,
+                                    &[],
+                                    None,
+                                    refs,
+                                    bridges,
+                                );
+                            }
+                            for field in ["type_parameters", "return_type"] {
+                                if let Some(tn) = fn_val.child_by_field_name(field) {
+                                    collect_ts_refs_and_bridges(
+                                        tn,
+                                        src,
+                                        line_offset,
+                                        &id,
+                                        ctx,
+                                        &[],
+                                        None,
+                                        refs,
+                                        bridges,
+                                    );
+                                }
+                            }
+                            let params = extract_ts_params(fn_val, src);
+                            let mut param_names = HashSet::new();
+                            if let Some(p) = fn_val.child_by_field_name("parameter") {
+                                collect_pattern_bindings(p, src, &mut param_names);
+                            }
+                            if let Some(pnode) = fn_val.child_by_field_name("parameters") {
+                                collect_ts_param_bindings(pnode, src, &mut param_names);
+                                collect_ts_refs_and_bridges(
+                                    pnode,
+                                    src,
+                                    line_offset,
+                                    &id,
+                                    ctx,
+                                    &[],
+                                    None,
+                                    refs,
+                                    bridges,
+                                );
+                            }
+                            if let Some(body) = fn_val.child_by_field_name("body") {
+                                collect_hoisted_var_bindings(body, src, &mut param_names);
+                                collect_ts_refs_and_bridges(
+                                    body,
+                                    src,
+                                    line_offset,
+                                    &id,
+                                    ctx,
+                                    &[param_names],
+                                    None,
+                                    refs,
+                                    bridges,
+                                );
+                                ir_funcs.push(IrFunc {
+                                    symbol_id: id,
+                                    name,
                                     file: rel_path.to_string(),
+                                    lang,
                                     span,
-                                    visibility: if exported {
-                                        Visibility::Public
-                                    } else {
-                                        Visibility::Private
-                                    },
+                                    params,
+                                    body: lower_ts_node(body, src),
+                                    is_doc_fence: false,
                                     is_test: is_test_file,
-                                    is_entrypoint: is_entry,
-                                    is_dynamic_candidate: false,
-                                    is_generated: false,
-                                    package_or_module: rel_path.to_string(),
                                 });
-                                if let Some(ty) = decl.child_by_field_name("type") {
-                                    collect_ts_refs_and_bridges(
-                                        ty,
-                                        src,
-                                        line_offset,
-                                        &id,
-                                        ctx,
-                                        &[],
-                                        None,
-                                        refs,
-                                        bridges,
-                                    );
-                                }
-                                for field in ["type_parameters", "return_type"] {
-                                    if let Some(tn) = fn_val.child_by_field_name(field) {
-                                        collect_ts_refs_and_bridges(
-                                            tn,
-                                            src,
-                                            line_offset,
-                                            &id,
-                                            ctx,
-                                            &[],
-                                            None,
-                                            refs,
-                                            bridges,
-                                        );
-                                    }
-                                }
-                                let params = extract_ts_params(fn_val, src);
-                                let mut param_names = HashSet::new();
-                                if let Some(p) = fn_val.child_by_field_name("parameter") {
-                                    collect_pattern_bindings(p, src, &mut param_names);
-                                }
-                                if let Some(pnode) = fn_val.child_by_field_name("parameters") {
-                                    collect_ts_param_bindings(pnode, src, &mut param_names);
-                                    collect_ts_refs_and_bridges(
-                                        pnode,
-                                        src,
-                                        line_offset,
-                                        &id,
-                                        ctx,
-                                        &[],
-                                        None,
-                                        refs,
-                                        bridges,
-                                    );
-                                }
-                                if let Some(body) = fn_val.child_by_field_name("body") {
-                                    collect_hoisted_var_bindings(body, src, &mut param_names);
-                                    collect_ts_refs_and_bridges(
-                                        body,
-                                        src,
-                                        line_offset,
-                                        &id,
-                                        ctx,
-                                        &[param_names],
-                                        None,
-                                        refs,
-                                        bridges,
-                                    );
+                            }
+                        } else if lang != Language::Svelte && name_node.kind() == "identifier" {
+                            let name = node_text(name_node, src).to_string();
+                            let span = node_span(decl, line_offset);
+                            let id = make_symbol_id(rel_path, &name, span.start_line);
+                            let is_entry = (entry_flags.is_sveltekit_route
+                                && exported
+                                && matches!(
+                                    name.as_str(),
+                                    "load"
+                                        | "GET"
+                                        | "POST"
+                                        | "PUT"
+                                        | "DELETE"
+                                        | "PATCH"
+                                        | "actions"
+                                        | "prerender"
+                                        | "ssr"
+                                        | "csr"
+                                        | "trailingSlash"
+                                        | "config"
+                                ))
+                                || (!is_test_file
+                                    && exported
+                                    && (entry_flags.is_storybook_story
+                                        || (entry_flags.is_nextjs_app
+                                            && is_nextjs_named_export(&name))));
+                            let pure_react_wrapper =
+                                val_opt.is_some_and(|v| is_pure_react_wrapper_call(v, src));
+                            let react_hoc_fn =
+                                val_opt.and_then(|v| unwrap_react_hoc_inner_fn(v, src));
+                            let is_module_init_call = !is_test_file
+                                && !pure_react_wrapper
+                                && val_opt.is_some_and(contains_ts_call_outside_fn);
+                            let sym_kind = if react_hoc_fn.is_some() {
+                                SymbolKind::Function
+                            } else if is_const_decl {
+                                SymbolKind::Const
+                            } else {
+                                SymbolKind::Var
+                            };
+                            symbols.push(Symbol {
+                                id: id.clone(),
+                                name: name.clone(),
+                                qualified_name: name.clone(),
+                                kind: sym_kind,
+                                lang,
+                                file: rel_path.to_string(),
+                                span,
+                                visibility: if exported {
+                                    Visibility::Public
+                                } else {
+                                    Visibility::Private
+                                },
+                                is_test: is_test_file,
+                                is_entrypoint: is_entry || is_module_init_call,
+                                is_dynamic_candidate: false,
+                                is_generated: false,
+                                package_or_module: rel_path.to_string(),
+                            });
+                            if let Some(ty) = decl.child_by_field_name("type") {
+                                collect_ts_refs_and_bridges(
+                                    ty,
+                                    src,
+                                    line_offset,
+                                    &id,
+                                    ctx,
+                                    &[],
+                                    None,
+                                    refs,
+                                    bridges,
+                                );
+                            }
+                            if let Some(val) = val_opt {
+                                collect_ts_refs_and_bridges(
+                                    val,
+                                    src,
+                                    line_offset,
+                                    &id,
+                                    ctx,
+                                    &[],
+                                    None,
+                                    refs,
+                                    bridges,
+                                );
+                                if let Some(inner_fn) = react_hoc_fn
+                                    && let Some(body) = inner_fn.child_by_field_name("body")
+                                {
+                                    let params = extract_ts_params(inner_fn, src);
                                     ir_funcs.push(IrFunc {
                                         symbol_id: id,
                                         name,
@@ -2019,107 +2117,6 @@ fn walk_ts_nodes(
                                         is_doc_fence: false,
                                         is_test: is_test_file,
                                     });
-                                }
-                            } else if lang != Language::Svelte && name_node.kind() == "identifier" {
-                                let name = node_text(name_node, src).to_string();
-                                let span = node_span(decl, line_offset);
-                                let id = make_symbol_id(rel_path, &name, span.start_line);
-                                let is_entry = (entry_flags.is_sveltekit_route
-                                    && exported
-                                    && matches!(
-                                        name.as_str(),
-                                        "load"
-                                            | "GET"
-                                            | "POST"
-                                            | "PUT"
-                                            | "DELETE"
-                                            | "PATCH"
-                                            | "actions"
-                                            | "prerender"
-                                            | "ssr"
-                                            | "csr"
-                                            | "trailingSlash"
-                                            | "config"
-                                    ))
-                                    || (!is_test_file
-                                        && exported
-                                        && (entry_flags.is_storybook_story
-                                            || (entry_flags.is_nextjs_app
-                                                && is_nextjs_named_export(&name))));
-                                let pure_react_wrapper =
-                                    val_opt.is_some_and(|v| is_pure_react_wrapper_call(v, src));
-                                let react_hoc_fn =
-                                    val_opt.and_then(|v| unwrap_react_hoc_inner_fn(v, src));
-                                let is_module_init_call = !is_test_file
-                                    && !pure_react_wrapper
-                                    && val_opt.is_some_and(contains_ts_call_outside_fn);
-                                let sym_kind = if react_hoc_fn.is_some() {
-                                    SymbolKind::Function
-                                } else if is_const_decl {
-                                    SymbolKind::Const
-                                } else {
-                                    SymbolKind::Var
-                                };
-                                symbols.push(Symbol {
-                                    id: id.clone(),
-                                    name: name.clone(),
-                                    qualified_name: name.clone(),
-                                    kind: sym_kind,
-                                    lang,
-                                    file: rel_path.to_string(),
-                                    span,
-                                    visibility: if exported {
-                                        Visibility::Public
-                                    } else {
-                                        Visibility::Private
-                                    },
-                                    is_test: is_test_file,
-                                    is_entrypoint: is_entry || is_module_init_call,
-                                    is_dynamic_candidate: false,
-                                    is_generated: false,
-                                    package_or_module: rel_path.to_string(),
-                                });
-                                if let Some(ty) = decl.child_by_field_name("type") {
-                                    collect_ts_refs_and_bridges(
-                                        ty,
-                                        src,
-                                        line_offset,
-                                        &id,
-                                        ctx,
-                                        &[],
-                                        None,
-                                        refs,
-                                        bridges,
-                                    );
-                                }
-                                if let Some(val) = val_opt {
-                                    collect_ts_refs_and_bridges(
-                                        val,
-                                        src,
-                                        line_offset,
-                                        &id,
-                                        ctx,
-                                        &[],
-                                        None,
-                                        refs,
-                                        bridges,
-                                    );
-                                    if let Some(inner_fn) = react_hoc_fn
-                                        && let Some(body) = inner_fn.child_by_field_name("body")
-                                    {
-                                        let params = extract_ts_params(inner_fn, src);
-                                        ir_funcs.push(IrFunc {
-                                            symbol_id: id,
-                                            name,
-                                            file: rel_path.to_string(),
-                                            lang,
-                                            span,
-                                            params,
-                                            body: lower_ts_node(body, src),
-                                            is_doc_fence: false,
-                                            is_test: is_test_file,
-                                        });
-                                    }
                                 }
                             }
                         }
@@ -2231,98 +2228,96 @@ fn walk_ts_nodes(
                                     bridges,
                                 );
                             }
-                            if member.kind() == "method_definition" {
-                                if let Some(mname) = member.child_by_field_name("name") {
-                                    let m = node_text(mname, src).to_string();
-                                    let qname = format!("{}.{}", cls, m);
-                                    let mspan = node_span(member, line_offset);
-                                    let mid = make_symbol_id(rel_path, &qname, mspan.start_line);
-                                    symbols.push(Symbol {
-                                        id: mid.clone(),
-                                        name: m.clone(),
-                                        qualified_name: qname.clone(),
-                                        kind: SymbolKind::Method,
-                                        lang,
-                                        file: rel_path.to_string(),
-                                        span: mspan,
-                                        visibility: Visibility::Public,
-                                        is_test: is_test_file,
-                                        is_entrypoint: m == "constructor"
-                                            || (is_worklet
-                                                && m == "process"
-                                                && !has_child_kind(member, "static")),
-                                        is_dynamic_candidate: true,
-                                        is_generated: false,
-                                        package_or_module: rel_path.to_string(),
-                                    });
-                                    for field in ["type_parameters", "return_type"] {
-                                        if let Some(tn) = member.child_by_field_name(field) {
-                                            collect_ts_refs_and_bridges(
-                                                tn,
-                                                src,
-                                                line_offset,
-                                                &mid,
-                                                ctx,
-                                                &[],
-                                                Some(&cls_info),
-                                                refs,
-                                                bridges,
-                                            );
-                                        }
-                                    }
-                                    if let Some(mbody) = member.child_by_field_name("body") {
-                                        let static_cls_info;
-                                        let method_cls_info = if has_child_kind(member, "static") {
-                                            static_cls_info = EnclosingClassInfo {
-                                                in_static_method: true,
-                                                ..cls_info.clone()
-                                            };
-                                            &static_cls_info
-                                        } else {
-                                            &cls_info
-                                        };
-                                        let params = extract_ts_params(member, src);
-                                        let mut param_names = HashSet::new();
-                                        if let Some(pnode) =
-                                            member.child_by_field_name("parameters")
-                                        {
-                                            collect_ts_param_bindings(pnode, src, &mut param_names);
-                                            collect_ts_refs_and_bridges(
-                                                pnode,
-                                                src,
-                                                line_offset,
-                                                &mid,
-                                                ctx,
-                                                &[],
-                                                Some(method_cls_info),
-                                                refs,
-                                                bridges,
-                                            );
-                                        }
-                                        collect_hoisted_var_bindings(mbody, src, &mut param_names);
+                            if member.kind() == "method_definition"
+                                && let Some(mname) = member.child_by_field_name("name")
+                            {
+                                let m = node_text(mname, src).to_string();
+                                let qname = format!("{}.{}", cls, m);
+                                let mspan = node_span(member, line_offset);
+                                let mid = make_symbol_id(rel_path, &qname, mspan.start_line);
+                                symbols.push(Symbol {
+                                    id: mid.clone(),
+                                    name: m.clone(),
+                                    qualified_name: qname.clone(),
+                                    kind: SymbolKind::Method,
+                                    lang,
+                                    file: rel_path.to_string(),
+                                    span: mspan,
+                                    visibility: Visibility::Public,
+                                    is_test: is_test_file,
+                                    is_entrypoint: m == "constructor"
+                                        || (is_worklet
+                                            && m == "process"
+                                            && !has_child_kind(member, "static")),
+                                    is_dynamic_candidate: true,
+                                    is_generated: false,
+                                    package_or_module: rel_path.to_string(),
+                                });
+                                for field in ["type_parameters", "return_type"] {
+                                    if let Some(tn) = member.child_by_field_name(field) {
                                         collect_ts_refs_and_bridges(
-                                            mbody,
+                                            tn,
                                             src,
                                             line_offset,
                                             &mid,
                                             ctx,
-                                            &[param_names],
+                                            &[],
+                                            Some(&cls_info),
+                                            refs,
+                                            bridges,
+                                        );
+                                    }
+                                }
+                                if let Some(mbody) = member.child_by_field_name("body") {
+                                    let static_cls_info;
+                                    let method_cls_info = if has_child_kind(member, "static") {
+                                        static_cls_info = EnclosingClassInfo {
+                                            in_static_method: true,
+                                            ..cls_info.clone()
+                                        };
+                                        &static_cls_info
+                                    } else {
+                                        &cls_info
+                                    };
+                                    let params = extract_ts_params(member, src);
+                                    let mut param_names = HashSet::new();
+                                    if let Some(pnode) = member.child_by_field_name("parameters") {
+                                        collect_ts_param_bindings(pnode, src, &mut param_names);
+                                        collect_ts_refs_and_bridges(
+                                            pnode,
+                                            src,
+                                            line_offset,
+                                            &mid,
+                                            ctx,
+                                            &[],
                                             Some(method_cls_info),
                                             refs,
                                             bridges,
                                         );
-                                        ir_funcs.push(IrFunc {
-                                            symbol_id: mid,
-                                            name: qname,
-                                            file: rel_path.to_string(),
-                                            lang,
-                                            span: mspan,
-                                            params,
-                                            body: lower_ts_node(mbody, src),
-                                            is_doc_fence: false,
-                                            is_test: is_test_file,
-                                        });
                                     }
+                                    collect_hoisted_var_bindings(mbody, src, &mut param_names);
+                                    collect_ts_refs_and_bridges(
+                                        mbody,
+                                        src,
+                                        line_offset,
+                                        &mid,
+                                        ctx,
+                                        &[param_names],
+                                        Some(method_cls_info),
+                                        refs,
+                                        bridges,
+                                    );
+                                    ir_funcs.push(IrFunc {
+                                        symbol_id: mid,
+                                        name: qname,
+                                        file: rel_path.to_string(),
+                                        lang,
+                                        span: mspan,
+                                        params,
+                                        body: lower_ts_node(mbody, src),
+                                        is_doc_fence: false,
+                                        is_test: is_test_file,
+                                    });
                                 }
                             }
                         }
@@ -3337,24 +3332,22 @@ fn walk_ts_expr_refs(
                 }
                 return;
             }
-            if !is_inside_ts_type(n) {
-                if let Some(prop) = n.child_by_field_name("property") {
-                    let prop_name = node_text(prop, src);
-                    let (target_name, qualifier) = n
-                        .child_by_field_name("object")
-                        .map(|o| {
-                            resolve_member_target(o, prop_name, src, ctx, scopes, enclosing_class)
-                        })
-                        .unwrap_or_else(|| (prop_name.to_string(), None));
-                    refs.push(RawRef {
-                        from_symbol_id: from_id.to_string(),
-                        target_name,
-                        qualifier,
-                        kind: EdgeKind::Calls,
-                        line,
-                        receiver_chain: None,
-                    });
-                }
+            if !is_inside_ts_type(n)
+                && let Some(prop) = n.child_by_field_name("property")
+            {
+                let prop_name = node_text(prop, src);
+                let (target_name, qualifier) = n
+                    .child_by_field_name("object")
+                    .map(|o| resolve_member_target(o, prop_name, src, ctx, scopes, enclosing_class))
+                    .unwrap_or_else(|| (prop_name.to_string(), None));
+                refs.push(RawRef {
+                    from_symbol_id: from_id.to_string(),
+                    target_name,
+                    qualifier,
+                    kind: EdgeKind::Calls,
+                    line,
+                    receiver_chain: None,
+                });
             }
             if let Some(obj) = n.child_by_field_name("object") {
                 walk_ts_expr_refs(
@@ -3646,20 +3639,18 @@ pub fn lower_ts_node(node: Node<'_>, src: &str) -> IrNode {
                 node.child_by_field_name("initializer"),
                 node.child_by_field_name("condition"),
                 node.child_by_field_name("increment"),
-            ) {
-                if let Some((var, start, end, step)) =
-                    extract_ts_counting_loop(init, cond, inc, src)
-                {
-                    return IrNode::Loop {
-                        kind: LoopKind::IterRange {
-                            start: Box::new(start),
-                            end: Box::new(end),
-                            step: Box::new(step),
-                        },
-                        var: Some(var),
-                        body: Box::new(body),
-                    };
-                }
+            ) && let Some((var, start, end, step)) =
+                extract_ts_counting_loop(init, cond, inc, src)
+            {
+                return IrNode::Loop {
+                    kind: LoopKind::IterRange {
+                        start: Box::new(start),
+                        end: Box::new(end),
+                        step: Box::new(step),
+                    },
+                    var: Some(var),
+                    body: Box::new(body),
+                };
             }
             let cond = node
                 .child_by_field_name("condition")
@@ -3791,13 +3782,13 @@ pub fn lower_ts_node(node: Node<'_>, src: &str) -> IrNode {
                     args: catch_stmts,
                 });
             }
-            if let Some(finalizer) = node.child_by_field_name("finalizer") {
-                if let Some(fbody) = finalizer.child_by_field_name("body") {
-                    args.push(IrNode::Call {
-                        callee: "finally".into(),
-                        args: vec![lower_ts_node(fbody, src)],
-                    });
-                }
+            if let Some(finalizer) = node.child_by_field_name("finalizer")
+                && let Some(fbody) = finalizer.child_by_field_name("body")
+            {
+                args.push(IrNode::Call {
+                    callee: "finally".into(),
+                    args: vec![lower_ts_node(fbody, src)],
+                });
             }
             IrNode::Call {
                 callee: "try".into(),

@@ -142,144 +142,140 @@ pub fn extract_with_control(
         }
 
         // Recipe header: name [params...]: [deps...]
-        if !line.starts_with(' ') && !line.starts_with('\t') {
-            if let Some((lhs, rhs)) = trimmed.split_once(':') {
-                let mut tokens = lhs.split_whitespace();
-                if let Some(raw_name) = tokens.next() {
-                    let name = raw_name.trim_start_matches('@').to_string();
-                    if is_valid_recipe_name(&name) {
-                        let is_private = pending_private || name.starts_with('_');
-                        let is_first_recipe = !seen_first_recipe;
-                        seen_first_recipe = true;
-                        let is_default_recipe = pending_default || is_first_recipe;
-                        let start_line = line_num;
-                        let mut last_body_line = start_line;
-                        let mut body_lines = Vec::new();
-                        let mut j = i + 1;
-                        while j < lines.len() {
-                            let bl = lines[j];
-                            if bl.starts_with(' ') || bl.starts_with('\t') || bl.trim().is_empty() {
-                                body_lines.push(bl.trim_start().trim_start_matches('@'));
-                                if !bl.trim().is_empty() {
-                                    last_body_line = j + 1;
-                                }
-                                j += 1;
-                            } else {
-                                break;
+        if !line.starts_with(' ')
+            && !line.starts_with('\t')
+            && let Some((lhs, rhs)) = trimmed.split_once(':')
+        {
+            let mut tokens = lhs.split_whitespace();
+            if let Some(raw_name) = tokens.next() {
+                let name = raw_name.trim_start_matches('@').to_string();
+                if is_valid_recipe_name(&name) {
+                    let is_private = pending_private || name.starts_with('_');
+                    let is_first_recipe = !seen_first_recipe;
+                    seen_first_recipe = true;
+                    let is_default_recipe = pending_default || is_first_recipe;
+                    let start_line = line_num;
+                    let mut last_body_line = start_line;
+                    let mut body_lines = Vec::new();
+                    let mut j = i + 1;
+                    while j < lines.len() {
+                        let bl = lines[j];
+                        if bl.starts_with(' ') || bl.starts_with('\t') || bl.trim().is_empty() {
+                            body_lines.push(bl.trim_start().trim_start_matches('@'));
+                            if !bl.trim().is_empty() {
+                                last_body_line = j + 1;
                             }
+                            j += 1;
+                        } else {
+                            break;
                         }
-                        let end_line = last_body_line;
-                        let id = make_symbol_id(rel_path, &name, start_line);
-                        symbols.push(Symbol {
-                            id: id.clone(),
-                            name: name.clone(),
-                            qualified_name: name.clone(),
-                            kind: SymbolKind::Recipe,
-                            lang: Language::Just,
-                            file: rel_path.to_string(),
-                            span: Span {
-                                start_line,
-                                end_line,
-                            },
-                            visibility: if is_private {
-                                Visibility::Private
-                            } else {
-                                Visibility::Public
-                            },
-                            is_test: name.contains("test"),
-                            is_entrypoint: !is_private || is_default_recipe,
-                            is_dynamic_candidate: false,
-                            is_generated: false,
-                            package_or_module: "justfile".to_string(),
-                        });
-                        bridges.push(BridgeHint {
-                            from_symbol_id: id.clone(),
-                            bridge_kind: BridgeKind::ExecTarget,
-                            key: format!("just:{}", name),
-                            role: BridgeRole::Producer,
-                            line: start_line,
-                            confidence: Confidence::Resolved,
-                        });
-                        // Parse dependencies on RHS of ':'
-                        for dep in rhs.split_whitespace() {
-                            let dep_clean = dep.trim_matches(|c| c == '(' || c == ')');
-                            if is_valid_recipe_name(dep_clean) && !dep_clean.starts_with('$') {
-                                refs.push(RawRef {
-                                    from_symbol_id: id.clone(),
-                                    target_name: dep_clean.to_string(),
-                                    qualifier: None,
-                                    kind: EdgeKind::RecipeDep,
-                                    line: start_line,
-                                    receiver_chain: None,
-                                });
+                    }
+                    let end_line = last_body_line;
+                    let id = make_symbol_id(rel_path, &name, start_line);
+                    symbols.push(Symbol {
+                        id: id.clone(),
+                        name: name.clone(),
+                        qualified_name: name.clone(),
+                        kind: SymbolKind::Recipe,
+                        lang: Language::Just,
+                        file: rel_path.to_string(),
+                        span: Span {
+                            start_line,
+                            end_line,
+                        },
+                        visibility: if is_private {
+                            Visibility::Private
+                        } else {
+                            Visibility::Public
+                        },
+                        is_test: name.contains("test"),
+                        is_entrypoint: !is_private || is_default_recipe,
+                        is_dynamic_candidate: false,
+                        is_generated: false,
+                        package_or_module: "justfile".to_string(),
+                    });
+                    bridges.push(BridgeHint {
+                        from_symbol_id: id.clone(),
+                        bridge_kind: BridgeKind::ExecTarget,
+                        key: format!("just:{}", name),
+                        role: BridgeRole::Producer,
+                        line: start_line,
+                        confidence: Confidence::Resolved,
+                    });
+                    // Parse dependencies on RHS of ':'
+                    for dep in rhs.split_whitespace() {
+                        let dep_clean = dep.trim_matches(|c| c == '(' || c == ')');
+                        if is_valid_recipe_name(dep_clean) && !dep_clean.starts_with('$') {
+                            refs.push(RawRef {
+                                from_symbol_id: id.clone(),
+                                target_name: dep_clean.to_string(),
+                                qualifier: None,
+                                kind: EdgeKind::RecipeDep,
+                                line: start_line,
+                                receiver_chain: None,
+                            });
+                        }
+                    }
+                    // Delegate recipe body to bash extractor (replacing {{ ... }} templates)
+                    let body_src = body_lines
+                        .join("\n")
+                        .replace("{{", "$JUST_")
+                        .replace("}}", "");
+                    if !body_src.trim().is_empty() {
+                        if control.is_cancelled() {
+                            return Err(CancelledError.into());
+                        }
+                        match bash::extract_with_control(
+                            rel_path,
+                            &body_src,
+                            String::new(),
+                            start_line,
+                            Some(&id),
+                            control,
+                        ) {
+                            Ok(sub) => {
+                                refs.extend(sub.refs);
+                                bridges.extend(sub.bridges);
+                                md_imports.extend(sub.md_imports);
                             }
-                        }
-                        // Delegate recipe body to bash extractor (replacing {{ ... }} templates)
-                        let body_src = body_lines
-                            .join("\n")
-                            .replace("{{", "$JUST_")
-                            .replace("}}", "");
-                        if !body_src.trim().is_empty() {
-                            if control.is_cancelled() {
+                            Err(err) if err.is::<CancelledError>() || control.is_cancelled() => {
                                 return Err(CancelledError.into());
                             }
-                            match bash::extract_with_control(
-                                rel_path,
-                                &body_src,
-                                String::new(),
-                                start_line,
-                                Some(&id),
-                                control,
-                            ) {
-                                Ok(sub) => {
-                                    refs.extend(sub.refs);
-                                    bridges.extend(sub.bridges);
-                                    md_imports.extend(sub.md_imports);
+                            Err(_) => {}
+                        }
+                        let mut parser = tree_sitter::Parser::new();
+                        if parser
+                            .set_language(&tree_sitter_bash::LANGUAGE.into())
+                            .is_ok()
+                        {
+                            match parse_with_control(&mut parser, &body_src, control) {
+                                Ok(tree) => {
+                                    ir_funcs.push(IrFunc {
+                                        symbol_id: id.clone(),
+                                        name: name.clone(),
+                                        file: rel_path.to_string(),
+                                        lang: Language::Just,
+                                        span: Span {
+                                            start_line,
+                                            end_line,
+                                        },
+                                        params: Vec::new(),
+                                        body: bash::lower_bash_node(tree.root_node(), &body_src),
+                                        is_doc_fence: false,
+                                        is_test: name.contains("test"),
+                                    });
                                 }
-                                Err(err)
-                                    if err.is::<CancelledError>() || control.is_cancelled() =>
-                                {
+                                Err(ParseFailure::Cancelled) => {
                                     return Err(CancelledError.into());
                                 }
                                 Err(_) => {}
                             }
-                            let mut parser = tree_sitter::Parser::new();
-                            if parser
-                                .set_language(&tree_sitter_bash::LANGUAGE.into())
-                                .is_ok()
-                            {
-                                match parse_with_control(&mut parser, &body_src, control) {
-                                    Ok(tree) => {
-                                        ir_funcs.push(IrFunc {
-                                            symbol_id: id.clone(),
-                                            name: name.clone(),
-                                            file: rel_path.to_string(),
-                                            lang: Language::Just,
-                                            span: Span {
-                                                start_line,
-                                                end_line,
-                                            },
-                                            params: Vec::new(),
-                                            body: bash::lower_bash_node(
-                                                tree.root_node(),
-                                                &body_src,
-                                            ),
-                                            is_doc_fence: false,
-                                            is_test: name.contains("test"),
-                                        });
-                                    }
-                                    Err(ParseFailure::Cancelled) => {
-                                        return Err(CancelledError.into());
-                                    }
-                                    Err(_) => {}
-                                }
-                            }
                         }
-                        pending_private = false;
-                        pending_default = false;
-                        i = j;
-                        continue;
                     }
+                    pending_private = false;
+                    pending_default = false;
+                    i = j;
+                    continue;
                 }
             }
         }
@@ -330,7 +326,7 @@ fn is_valid_recipe_name(s: &str) -> bool {
     !s.is_empty()
         && s.chars()
             .next()
-            .map_or(false, |c| c.is_ascii_alphabetic() || c == '_')
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }

@@ -433,7 +433,7 @@ test_paths = ["**/custom_tests.rs"]
     assert!(
         !doc_pairs
             .iter()
-            .any(|(s, r)| (*s == "../.." || *s == "") && *r == "broken_link"),
+            .any(|(s, r)| (*s == "../.." || s.is_empty()) && *r == "broken_link"),
         "virtual link to repo root must not be broken_link: {:?}",
         doc_pairs
     );

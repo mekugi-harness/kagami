@@ -466,7 +466,7 @@ pub fn looks_like_wire_method(s: &str) -> bool {
         return false;
     }
     // Exclude common MIME types / file paths with extensions
-    if parts.last().map_or(false, |p| p.contains('.')) {
+    if parts.last().is_some_and(|p| p.contains('.')) {
         return false;
     }
     let first = parts[0];
@@ -493,7 +493,7 @@ pub fn looks_like_wire_method(s: &str) -> bool {
     }
     parts.iter().all(|p| {
         !p.is_empty()
-            && p.chars().next().map_or(false, |c| c.is_ascii_alphabetic())
+            && p.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
             && p.chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     })
@@ -528,38 +528,38 @@ fn extract_json_schema(rel_path: &str, src: &str, blake3_hex: String) -> Result<
     };
     let mut symbols = Vec::new();
     let mut bridges = Vec::new();
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(src) {
-        if let Some(title) = val.get("title").and_then(|v| v.as_str()) {
-            let sym_id = make_symbol_id(rel_path, title, sym_start);
-            symbols.push(Symbol {
-                id: sym_id.clone(),
-                name: title.to_string(),
-                qualified_name: title.to_string(),
-                kind: SymbolKind::WireContract,
-                lang: Language::JsonSchema,
-                file: rel_path.to_string(),
-                span: Span {
-                    start_line: sym_start,
-                    end_line: sym_end,
-                },
-                visibility: Visibility::Public,
-                is_test: false,
-                is_entrypoint: true,
-                is_dynamic_candidate: false,
-                is_generated: false,
-                package_or_module: "schema".to_string(),
-            });
-            bridges.push(BridgeHint {
-                from_symbol_id: sym_id.clone(),
-                bridge_kind: BridgeKind::WireContract,
-                key: format!("type:{}", title),
-                role: BridgeRole::Producer,
-                line: sym_start,
-                confidence: Confidence::Resolved,
-            });
-            // Collect any const method strings in JSON schema
-            collect_json_wire_methods(&val, &sym_id, &mut bridges);
-        }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(src)
+        && let Some(title) = val.get("title").and_then(|v| v.as_str())
+    {
+        let sym_id = make_symbol_id(rel_path, title, sym_start);
+        symbols.push(Symbol {
+            id: sym_id.clone(),
+            name: title.to_string(),
+            qualified_name: title.to_string(),
+            kind: SymbolKind::WireContract,
+            lang: Language::JsonSchema,
+            file: rel_path.to_string(),
+            span: Span {
+                start_line: sym_start,
+                end_line: sym_end,
+            },
+            visibility: Visibility::Public,
+            is_test: false,
+            is_entrypoint: true,
+            is_dynamic_candidate: false,
+            is_generated: false,
+            package_or_module: "schema".to_string(),
+        });
+        bridges.push(BridgeHint {
+            from_symbol_id: sym_id.clone(),
+            bridge_kind: BridgeKind::WireContract,
+            key: format!("type:{}", title),
+            role: BridgeRole::Producer,
+            line: sym_start,
+            confidence: Confidence::Resolved,
+        });
+        // Collect any const method strings in JSON schema
+        collect_json_wire_methods(&val, &sym_id, &mut bridges);
     }
     Ok(FileExtract {
         file: rel_path.to_string(),

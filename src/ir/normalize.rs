@@ -149,45 +149,37 @@ fn desugar_node(node: IrNode, allow_bare_err_return: bool) -> IrNode {
 
 fn desugar_seq_patterns(items: Vec<IrNode>) -> Vec<IrNode> {
     let mut out = Vec::with_capacity(items.len());
-    let mut i = 0;
-    while i < items.len() {
-        if i + 1 < items.len() {
-            if let (IrNode::Assign { dst, val }, IrNode::PropagateErr(inner)) =
-                (&items[i], &items[i + 1])
-            {
-                if matches!(inner.as_ref(), IrNode::Var(v) if v == dst || v == "err") {
-                    out.push(IrNode::PropagateErr(val.clone()));
-                    i += 2;
-                    continue;
-                }
-            }
+    let mut remaining = items.into_iter();
+    while let Some(item) = remaining.next() {
+        if let (IrNode::Assign { dst, val }, Some(IrNode::PropagateErr(inner))) =
+            (&item, remaining.as_slice().first())
+            && matches!(inner.as_ref(), IrNode::Var(v) if v == dst || v == "err")
+        {
+            out.push(IrNode::PropagateErr(val.clone()));
+            remaining.next();
+            continue;
         }
-        if i + 1 < items.len() {
-            if let IrNode::Branch {
+        if !remaining.as_slice().is_empty()
+            && let IrNode::Branch {
                 cond,
                 then_br,
                 else_br: None,
-            } = &items[i]
-            {
-                if is_return_only(then_br) {
-                    if let IrNode::UnOp {
-                        op: UnOpClass::Not,
-                        expr,
-                    } = cond.as_ref()
-                    {
-                        let rest = flatten_seq(items[i + 1..].to_vec());
-                        out.push(IrNode::Branch {
-                            cond: expr.clone(),
-                            then_br: Box::new(rest),
-                            else_br: Some(then_br.clone()),
-                        });
-                        return out;
-                    }
-                }
-            }
+            } = &item
+            && is_return_only(then_br)
+            && let IrNode::UnOp {
+                op: UnOpClass::Not,
+                expr,
+            } = cond.as_ref()
+        {
+            let rest = flatten_seq(remaining.collect());
+            out.push(IrNode::Branch {
+                cond: expr.clone(),
+                then_br: Box::new(rest),
+                else_br: Some(then_br.clone()),
+            });
+            return out;
         }
-        out.push(items[i].clone());
-        i += 1;
+        out.push(item);
     }
     out
 }
@@ -245,7 +237,7 @@ fn is_err_return(node: &IrNode, allow_bare: bool) -> bool {
     }
 }
 
-fn extract_eq_scrutinee<'a>(cond: &'a IrNode) -> Option<(&'a IrNode, &'a IrNode)> {
+fn extract_eq_scrutinee(cond: &IrNode) -> Option<(&IrNode, &IrNode)> {
     if let IrNode::BinOp {
         op: OpClass::Eq,
         lhs,
@@ -288,12 +280,12 @@ fn try_lift_if_chain_to_multibranch(
                 then_br: t2,
                 else_br: e2,
             } => {
-                if let Some((s2, p2)) = extract_eq_scrutinee(c2) {
-                    if s2 == scrutinee {
-                        arms.push((p2.clone(), (**t2).clone()));
-                        cur = e2.as_deref();
-                        continue;
-                    }
+                if let Some((s2, p2)) = extract_eq_scrutinee(c2)
+                    && s2 == scrutinee
+                {
+                    arms.push((p2.clone(), (**t2).clone()));
+                    cur = e2.as_deref();
+                    continue;
                 }
                 return None;
             }
