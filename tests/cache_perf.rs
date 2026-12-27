@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 
 fn dead_opts(kinds: DeadKinds) -> DeadOptions {
@@ -174,6 +174,15 @@ fn corrupt_and_stale_version_cache_recovery() {
     );
 }
 
+// Put the file far enough in the past to detect a rewrite even on a
+// coarse-grained filesystem. Read back the timestamp the filesystem stored.
+fn backdate(path: &Path) -> SystemTime {
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_modified(SystemTime::now() - Duration::from_secs(3600))
+        .unwrap();
+    file.metadata().unwrap().modified().unwrap()
+}
+
 #[test]
 fn unchanged_cache_zero_rewrite() {
     let dir = setup_polyglot_repo();
@@ -182,20 +191,9 @@ fn unchanged_cache_zero_rewrite() {
     let store = CacheStore::new(root);
 
     let _ = CodeGraph::build_for_graph(root, &files, true).unwrap();
-    let cache_mtime_1 = fs::metadata(store.cache_path())
-        .unwrap()
-        .modified()
-        .unwrap();
-    let manifest_mtime_1 = fs::metadata(store.manifest_path())
-        .unwrap()
-        .modified()
-        .unwrap();
-    let graph_mtime_1 = fs::metadata(store.graph_path())
-        .unwrap()
-        .modified()
-        .unwrap();
-
-    thread::sleep(Duration::from_millis(25));
+    let cache_mtime_1 = backdate(store.cache_path());
+    let manifest_mtime_1 = backdate(store.manifest_path());
+    let graph_mtime_1 = backdate(store.graph_path());
 
     let _ = CodeGraph::build_for_graph(root, &files, true).unwrap();
     let cache_mtime_2 = fs::metadata(store.cache_path())
@@ -246,15 +244,9 @@ fn mtime_fast_path_touch_and_content_change_invalidation() {
     let r1 = analyze_dead(&g1, &dead_opts(DeadKinds::Callables));
     assert!(r1.symbols.iter().any(|s| s.symbol == "deadGo"));
 
-    let graph_mtime_1 = fs::metadata(store.graph_path())
-        .unwrap()
-        .modified()
-        .unwrap();
-    thread::sleep(Duration::from_millis(25));
-
+    let graph_mtime_1 = backdate(store.graph_path());
     let go_path = root.join("pkg/app.go");
-    let orig_go = fs::read(&go_path).unwrap();
-    fs::write(&go_path, &orig_go).unwrap();
+    backdate(&go_path);
 
     let g2 = CodeGraph::build_for_graph(root, &files, true).unwrap();
     let graph_mtime_2 = fs::metadata(store.graph_path())
@@ -270,7 +262,6 @@ fn mtime_fast_path_touch_and_content_change_invalidation() {
         serde_json::to_string(&analyze_dead(&g2, &dead_opts(DeadKinds::Callables))).unwrap()
     );
 
-    thread::sleep(Duration::from_millis(25));
     fs::write(
         &go_path,
         "package main\nfunc main() { liveGo(); deadGo() }\nfunc liveGo() {}\nfunc deadGo() {}\n",
@@ -293,23 +284,37 @@ fn mtime_fast_path_touch_and_content_change_invalidation() {
 
 #[test]
 fn cargo_toml_change_invalidates_graph_cache() {
-    let dir = setup_polyglot_repo();
+    let dir = TempDir::new().unwrap();
     let root = dir.path();
+    let manifest = root.join("Cargo.toml");
+    fs::write(
+        &manifest,
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/lib.rs"), "").unwrap();
+    fs::write(
+        root.join("src/api.rs"),
+        "pub struct Api; impl Api { pub fn export(&self) {} }",
+    )
+    .unwrap();
     let files = discover_all(root);
 
     let g1 = CodeGraph::build_for_graph(root, &files, true).unwrap();
     let r1 = analyze_dead(&g1, &dead_opts(DeadKinds::Callables));
-    assert!(!r1.symbols.iter().any(|s| s.symbol == "used_helper"));
+    assert!(r1.symbols.iter().any(|s| s.symbol == "Api::export"));
+    assert!(CodeGraph::try_load_cached_snapshot(root, &files).is_some());
 
-    thread::sleep(Duration::from_millis(25));
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"renamed_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    )
-    .unwrap();
+    // Change only the library root. Its public methods become entrypoints.
+    let mut content = fs::read_to_string(&manifest).unwrap();
+    content.push_str("\n[lib]\npath = \"src/api.rs\"\n");
+    fs::write(manifest, content).unwrap();
 
+    assert!(CodeGraph::try_load_cached_snapshot(root, &files).is_none());
     let g2 = CodeGraph::build_for_graph(root, &files, true).unwrap();
     let r2 = analyze_dead(&g2, &dead_opts(DeadKinds::Callables));
+    assert!(!r2.symbols.iter().any(|s| s.symbol == "Api::export"));
     let uncached = CodeGraph::build(root, &files, false).unwrap();
     let r_uncached = analyze_dead(&uncached, &dead_opts(DeadKinds::Callables));
     assert_eq!(
@@ -331,7 +336,6 @@ fn scoped_build_preserves_whole_repo_cache() {
     assert!(original.files.len() >= 3);
 
     // Edit pkg/app.go so the scoped build actually rewrites cache.bin
-    thread::sleep(Duration::from_millis(25));
     fs::write(
         root.join("pkg/app.go"),
         "package main\nfunc main() { liveGo(); deadGo() }\nfunc liveGo() {}\nfunc deadGo() {}\n",
@@ -694,8 +698,7 @@ fn similar_uses_ir_sig_cache_without_building_code_graph() {
         "similar must not build or persist graph.bin"
     );
 
-    let sig_mtime_1 = fs::metadata(store.ir_sig_path()).unwrap().modified().unwrap();
-    thread::sleep(Duration::from_millis(25));
+    let sig_mtime_1 = backdate(store.ir_sig_path());
     let cached2 = run_similar(&[]);
     assert_eq!(uncached, cached2);
     let sig_mtime_2 = fs::metadata(store.ir_sig_path()).unwrap().modified().unwrap();

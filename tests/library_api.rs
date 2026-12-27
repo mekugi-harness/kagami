@@ -887,10 +887,9 @@ fn test_cooperative_cancellation_and_parse_timeout() {
 
     // 3. Mid-build cancellation from another thread aborts cleanly with CancelledError
     let cancel = Arc::new(AtomicBool::new(false));
-    let mut many_files: Vec<(String, String)> = Vec::new();
-    for i in 0..120 {
-        many_files.push((format!("src/mod_{i}.rs"), big_rust.clone()));
-    }
+    let many_files: Vec<_> = (0..120)
+        .map(|i| (format!("src/mod_{i}.rs"), big_rust.as_str()))
+        .collect();
     let cancel_bg = Arc::clone(&cancel);
     let trigger = thread::spawn(move || {
         thread::sleep(std::time::Duration::from_millis(2));
