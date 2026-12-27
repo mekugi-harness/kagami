@@ -24,7 +24,8 @@ just check        # Run fmt-check, lint, and test
 just self-check   # Run kagami against its own repository
 ```
 
-If you do not have `just` installed, run the equivalent `cargo` commands directly (`cargo test`, `cargo clippy --all-targets`, `cargo fmt --all -- --check`).
+Without `just`, use `cargo fmt --all -- --check`,
+`cargo clippy --all-targets -- -D warnings`, and `cargo test`.
 
 For embedded graph performance, run `just profile-sources ../checkout`
 on a clean, trusted Git checkout. The example loads tracked sources,

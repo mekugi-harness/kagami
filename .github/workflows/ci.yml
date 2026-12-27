@@ -25,14 +25,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # Advisory until pre-existing formatting drift in src/ is formatted in a dedicated cleanup PR.
-      - name: Check formatting (advisory)
-        continue-on-error: true
+      - name: Check formatting
         run: cargo fmt --all -- --check
 
-      # Note: `-D warnings` can be added once pre-existing Clippy warnings in src/ are cleaned up.
       - name: Run Clippy
-        run: cargo clippy --all-targets
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Run tests
         run: cargo test

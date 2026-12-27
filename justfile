@@ -26,17 +26,13 @@ fmt:
 fmt-check:
     cargo fmt --all -- --check
 
-# Note: `-D warnings` is intentionally omitted until pre-existing warnings in `src/` are resolved.
-
 # Run Clippy across all targets
 lint:
-    cargo clippy --all-targets
+    cargo clippy --all-targets -- -D warnings
 
-# Note: `fmt-check` is advisory here until pre-existing formatting drift in `src/` is resolved.
-
-# Run formatting (advisory), lint, and test checks
+# Require formatting, lint, and tests to pass
 check:
-    -just fmt-check
+    just fmt-check
     just lint
     just test
 

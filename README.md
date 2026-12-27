@@ -186,10 +186,10 @@ Requires Rust (stable, edition 2024) and optionally
 [`just`](https://github.com/casey/just):
 
 ```bash
-just check        # Run fmt-check (advisory), lint, and test
+just check        # Require clean formatting, lint, and tests
 just test         # Run unit and integration tests
 just self-check   # Run kagami against its own repository
-just lint         # Run cargo clippy --all-targets
+just lint         # Run cargo clippy --all-targets -- -D warnings
 just fmt          # Format Rust sources
 just release      # Build optimized release binary
 ```
