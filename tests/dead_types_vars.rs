@@ -1749,3 +1749,99 @@ fn main() {
         dead
     );
 }
+
+#[test]
+fn test_ts_ambient_declare_global_and_module_refs_keep_types_live() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    fs::write(
+        root.join("src/types.ts"),
+        r#"export interface ImportedWindowApi {
+    open(): void;
+}
+
+export interface NamespacedPayload {
+    id: string;
+}
+
+export interface ModuleAugmentExt {
+    tag: string;
+}
+
+export interface UnusedImportedType {
+    nope: boolean;
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("src/globals.ts"),
+        r#"import type { ImportedWindowApi, ModuleAugmentExt } from "./types";
+import type * as ns from "./types";
+
+export interface LocalWindowBridge {
+    ready: boolean;
+}
+
+export interface ExportedAmbientTarget {
+    version: number;
+}
+
+export interface DeadLocalInterface {
+    unused: string;
+}
+
+const runtimeConfig = { debug: false };
+
+declare global {
+    interface Window {
+        __bridge?: LocalWindowBridge;
+        __api?: ImportedWindowApi;
+        __payload?: ns.NamespacedPayload;
+        __cfg?: typeof runtimeConfig;
+    }
+}
+
+declare module "external-lib" {
+    interface ExternalOptions {
+        ext?: ModuleAugmentExt;
+    }
+}
+
+export declare const AMBIENT_TARGET: ExportedAmbientTarget;
+"#,
+    )
+    .unwrap();
+
+    let dead = run_dead(root, DeadKinds::All, DeadScope::Prod);
+    let has = |name: &str| dead.iter().any(|(_, s, _)| s == name);
+
+    for live in [
+        "LocalWindowBridge",
+        "ImportedWindowApi",
+        "NamespacedPayload",
+        "ModuleAugmentExt",
+        "ExportedAmbientTarget",
+        "runtimeConfig",
+    ] {
+        assert!(
+            !has(live),
+            "{live} referenced inside ambient declaration must stay live: {:?}",
+            dead
+        );
+    }
+
+    assert!(
+        has("DeadLocalInterface"),
+        "DeadLocalInterface should remain dead: {:?}",
+        dead
+    );
+    assert!(
+        has("UnusedImportedType"),
+        "UnusedImportedType should remain dead: {:?}",
+        dead
+    );
+}

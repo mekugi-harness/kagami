@@ -807,6 +807,20 @@ fn extract_with_context_inner(
                         has_top_level_exec = true;
                     }
                 }
+                "ambient_declaration" => {
+                    has_top_level_exec = true;
+                    collect_ts_refs_and_bridges(
+                        ch,
+                        src,
+                        line_offset,
+                        &mod_id,
+                        &ctx,
+                        &[],
+                        None,
+                        &mut refs,
+                        &mut bridges,
+                    );
+                }
                 "export_statement" => {
                     let mut ec = ch.walk();
                     for ech in ch.children(&mut ec) {
@@ -823,6 +837,19 @@ fn extract_with_context_inner(
                             )
                         {
                             has_top_level_exec = true;
+                        } else if ech.kind() == "ambient_declaration" {
+                            has_top_level_exec = true;
+                            collect_ts_refs_and_bridges(
+                                ech,
+                                src,
+                                line_offset,
+                                &mod_id,
+                                &ctx,
+                                &[],
+                                None,
+                                &mut refs,
+                                &mut bridges,
+                            );
                         }
                     }
                 }
