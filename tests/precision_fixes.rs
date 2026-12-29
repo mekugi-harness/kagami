@@ -4171,6 +4171,57 @@ new Consumer().run();
 }
 
 #[test]
+fn bash_group_here_string_preserves_later_callers() {
+    // With the preceding conditional and heredoc, tree-sitter-bash can
+    // consume the rest of the file as a second heredoc starting at <<<.
+    let script = r#"#!/usr/bin/env bash
+row() { echo data; }
+leaf() { echo live; }
+helper() { leaf; }
+unused() { echo dead; }
+show() {
+  if [ -n "${mode:-}" ] \
+    && [ "${name:-default}" = "${value:-}" ]; then
+    if check "$@"; then
+      return 0
+    else
+      [ "$?" -eq 2 ] || return 1
+    fi
+  fi
+  cat - "$input" "$@" <<'END'
+unused
+END
+}
+
+read_row() {
+  { read -r field; } <<<"$(row)"
+}
+cycle_a() { cycle_b; }
+cycle_b() { cycle_a; }
+run() { read_row; helper; show; }
+run
+"#;
+    let graph =
+        CodeGraph::build_from_sources(&[("run.sh", script.as_bytes())], &Default::default())
+            .unwrap();
+    let report = analyze_dead(&graph, &DeadOptions::default());
+    let mut dead: Vec<_> = report
+        .symbols
+        .iter()
+        .map(|s| (s.symbol.as_str(), s.reason.as_str()))
+        .collect();
+    dead.sort_unstable();
+    assert_eq!(
+        dead,
+        [
+            ("cycle_a", "unreachable_cluster"),
+            ("cycle_b", "unreachable_cluster"),
+            ("unused", "unreferenced"),
+        ]
+    );
+}
+
+#[test]
 fn test_bash_trap_just_default_and_dead_sort_order() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

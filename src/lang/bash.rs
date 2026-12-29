@@ -1,7 +1,7 @@
 use crate::ir::{IrFunc, IrNode, LoopKind};
 use crate::lang::{
-    ParseControl, is_markdown_path, literal_node, make_symbol_id, node_span, node_text,
-    parse_failure_to_anyhow, parse_with_control, strip_quotes,
+    ParseControl, ParseFailure, is_markdown_path, literal_node, make_symbol_id, node_span,
+    node_text, parse_failure_to_anyhow, parse_with_control, strip_quotes,
 };
 use crate::model::{
     BridgeHint, BridgeKind, BridgeRole, Confidence, EdgeKind, FileExtract, Language,
@@ -9,7 +9,42 @@ use crate::model::{
 };
 use anyhow::Result;
 use std::path::Path;
-use tree_sitter::{Node, Parser};
+use tree_sitter::{Node, Parser, Tree};
+
+fn parse_bash(
+    parser: &mut Parser,
+    src: &str,
+    control: ParseControl<'_>,
+) -> Result<Tree, ParseFailure> {
+    let mut tree = parse_with_control(parser, src, control)?;
+    // After a brace group, tree-sitter-bash can parse <<< as << with a
+    // delimiter starting with '<', swallowing later commands as heredoc data.
+    // Model just those operators as input redirects. Keep byte offsets intact
+    // so extraction can still read the original source, including substitutions.
+    let mut input = std::borrow::Cow::Borrowed(src);
+    // One bad heredoc can hide another. Bound retries for large scripts.
+    const MAX_RECOVERY_PASSES: usize = 8;
+    for _ in 0..MAX_RECOVERY_PASSES {
+        let root = tree.root_node();
+        let mut changed = false;
+        for (start, _) in src.match_indices("<<<") {
+            if let Some(token) = root.descendant_for_byte_range(start, start + 2)
+                && token.kind() == "<<"
+                && token
+                    .parent()
+                    .is_some_and(|p| p.kind() == "heredoc_redirect")
+            {
+                input.to_mut().replace_range(start..start + 3, "<  ");
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+        tree = parse_with_control(parser, &input, control)?;
+    }
+    Ok(tree)
+}
 
 pub fn extract(
     rel_path: &str,
@@ -38,7 +73,7 @@ pub fn extract_with_control(
 ) -> Result<FileExtract> {
     let mut parser = Parser::new();
     parser.set_language(&tree_sitter_bash::LANGUAGE.into())?;
-    let tree = parse_with_control(&mut parser, src, control)
+    let tree = parse_bash(&mut parser, src, control)
         .map_err(|err| parse_failure_to_anyhow(err, "bash", rel_path, control))?;
 
     let mut symbols = Vec::new();
@@ -332,7 +367,7 @@ fn extract_bash_trap_refs(
     if parser
         .set_language(&tree_sitter_bash::LANGUAGE.into())
         .is_ok()
-        && let Ok(tree) = parse_with_control(&mut parser, action, control)
+        && let Ok(tree) = parse_bash(&mut parser, action, control)
     {
         collect_bash_command_names(tree.root_node(), action, from_id, line, refs);
     }
