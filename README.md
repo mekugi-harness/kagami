@@ -30,8 +30,8 @@ just install        # or: cargo install --path .
 
 ### Prebuilt Binaries
 
-Download release tarballs and SHA256 checksums for `x86_64-unknown-linux-gnu`,
-`aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin` from
+Download release tarballs and SHA256 checksums for
+`x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` from
 [GitHub Releases](https://github.com/mekugi-harness/kagami/releases).
 
 ## Quickstart
